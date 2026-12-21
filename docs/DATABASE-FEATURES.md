@@ -90,6 +90,31 @@ does not depend on a scan. `EXPLAIN` is not supported.
 | The isolation level is reported | `DbTransaction.IsolationLevel` | `Transaction_ReportsItsIsolationLevel` |
 | One writer at a time | A writer takes the database's writer lock; a second writer waits for the lock timeout (30 seconds by default, see `SetLockTimeout`), then fails with `LockTimeout` | `ConcurrentWriter_WhileAnotherTransactionWritesTheSameTable_IsRejected` |
 
+## Schema statements (DDL)
+
+The engine reads SQLite-style DDL, and the schema it writes to a backup is the same DDL, so a backup restores by running it.
+
+| Feature | How it is enforced | Tests |
+|---------|--------------------|-------|
+| `CREATE TABLE IF NOT EXISTS`, `CREATE INDEX IF NOT EXISTS`, `DROP INDEX [IF EXISTS]` | Skipped or dropped when present or missing | `CreateTable_IfNotExists_KeepsExistingTableAndRows`, `CreateIndex_IfNotExists_CanBeRepeated`, `DropIndex_RemovesIndexFromSchema_AndItsUniqueRule`, `DropIndex_IfExists_IsNoOp_WhenMissing` |
+| A single `INTEGER` primary key generates its value | Rowid alias, as in SQLite; `AUTOINCREMENT` also keeps deleted ids from being reused | `IntegerPrimaryKey_GeneratesIds_WhenValueIsOmitted`, `IntegerPrimaryKey_DeclaredAsTableConstraint_GeneratesIds`, `EfStyleColumnConstraints_NamedPrimaryKey_WithAutoincrement_GeneratesIds` |
+| Column-level `CONSTRAINT name ...`, `UNIQUE`, `REFERENCES` | Named column constraints; `UNIQUE` becomes a unique index; `REFERENCES` becomes a foreign key | `ColumnLevelUnique_IsEnforced_AndListedAsUniqueIndex`, `ColumnLevelReferences_IsEnforced_AndKeepsOnDeleteAction`, `ReferencesWithoutColumnList_ResolvesToPrincipalPrimaryKey` |
+| Named table constraints and checks | The name is kept in the schema | `NamedTableConstraints_KeepTheirNames_InSchema`, `NamedCheckConstraint_KeepsItsName_InBackup_AndStillEnforces` |
+| Type arguments such as `VARCHAR(20)` or `DECIMAL(10, 2)` | Arguments are skipped; affinity comes from the type name | `ParameterizedTypeNames_AreAccepted_WithTheirAffinity` |
+| `DROP TABLE` of a table that rows still reference | `ForeignKeyViolation` while enforcement is on; the table stays. Cascades are not run for a drop | `DropTable_ReferencedByRows_IsForeignKeyViolation_AndTableRemains`, `DropTable_OfReferencedTable_SucceedsOnceReferencingRowsAreGone`, `DropTable_OfReferencedTable_IsAllowed_WhenForeignKeysAreOff` |
+| Schema survives a backup and restore | The restored keys, indexes and foreign keys match the source | `SchemaRoundTrip_RestoresEveryDeclaredForm` |
+
+Definitions are checked when they are created. Errors use these codes:
+
+| Case | Code | Tests |
+|------|------|-------|
+| Table already exists; index name already used by an index or table | `NotSupported` | `CreateTable_DuplicateName_IsRejected_AndLeavesTheExistingTable`, `CreateTable_IndexNameAlreadyUsedByAnotherTable_IsRejected`, `CreateIndex_DuplicateName_IsRejected`, `CreateIndex_NameOfAnExistingTable_IsRejected` |
+| Duplicate column; two primary keys; malformed clause | `SyntaxError` | `CreateTable_DuplicateColumn_IsSyntaxError`, `CreateTable_TwoPrimaryKeys_IsSyntaxError_AndNoTableIsCreated`, `CreateTable_UnterminatedTypeArguments_IsSyntaxError`, `CreateTable_ConstraintNameWithoutAConstraint_IsSyntaxError`, `CreateTable_Unbalanced_IsSyntaxError` |
+| Key, index or foreign key names a missing column; table or index missing | `NotFound` | `CreateTable_PrimaryKeyOnUnknownColumn_IsNotFound`, `CreateTable_UniqueConstraintOnUnknownColumn_IsNotFound`, `CreateTable_ForeignKeyFromUnknownColumn_IsNotFound`, `CreateTable_ForeignKeyToUnknownPrincipalColumn_IsNotFound`, `CreateIndex_OnMissingTable_IsNotFound`, `CreateIndex_OnMissingColumn_IsNotFound`, `DropTable_Missing_IsNotFound_AndIfExistsIsNoOp`, `DropIndex_Missing_IsNotFound` |
+| Foreign key column count differs from the principal's; principal has no primary key | `InvalidValue` | `CreateTable_ForeignKeyColumnCountMismatch_IsInvalidValue`, `CreateTable_ReferencesWithoutColumnList_ToTableWithoutKey_IsInvalidValue` |
+| Statements outside the subset: `ALTER`, `CREATE VIEW`, `CREATE TRIGGER`, `CREATE TEMP`/`VIRTUAL TABLE`, column `DEFAULT` | `NotSupported` | `AlterTable_IsNotSupported`, `CreateView_AndTrigger_AreNotSupported`, `CreateTable_TemporaryOrVirtual_IsNotSupported`, `CreateTable_DefaultValue_IsNotSupported` |
+| A failed statement leaves nothing behind, and a transaction's DDL rolls back | Definitions are validated before the table is added | `CreateTable_DuplicateName_IsRejected_AndLeavesTheExistingTable`, `Schema_Failures_RollBackWithTheTransaction` |
+
 ## Backup and restore
 
 | Feature | Tests |

@@ -154,6 +154,11 @@ internal sealed class Parser
             return Drop();
         }
 
+        if (IsWord("ALTER"))
+        {
+            throw NotSupported("ALTER is not supported.");
+        }
+
         if (IsWord("PRAGMA"))
         {
             return Pragma();
@@ -489,18 +494,46 @@ internal sealed class Parser
             throw Error("Expected INDEX after UNIQUE");
         }
 
+        if (IsWord("VIEW") || IsWord("TRIGGER") || IsWord("VIRTUAL") || IsWord("TEMP") || IsWord("TEMPORARY"))
+        {
+            throw NotSupported($"CREATE {Peek().Text.ToUpperInvariant()} is not supported.");
+        }
+
         ExpectWord("TABLE");
-        return CreateTable();
+        return CreateTable(AcceptIfNotExists());
+    }
+
+    private static RelationalInMemoryException NotSupported(string message) =>
+        new(RelationalInMemoryErrorCode.NotSupported, message);
+
+    /// <summary>Accepts IF NOT EXISTS. The statement then does nothing when the object is already there.</summary>
+    private bool AcceptIfNotExists()
+    {
+        if (!AcceptWord("IF"))
+        {
+            return false;
+        }
+
+        ExpectWord("NOT");
+        ExpectWord("EXISTS");
+        return true;
+    }
+
+    /// <summary>Accepts IF EXISTS. The statement then does nothing when the object is missing.</summary>
+    private bool AcceptIfExists()
+    {
+        if (!AcceptWord("IF"))
+        {
+            return false;
+        }
+
+        ExpectWord("EXISTS");
+        return true;
     }
 
     private CreateIndexStmt CreateIndex(bool unique)
     {
-        if (AcceptWord("IF"))
-        {
-            ExpectWord("NOT");
-            ExpectWord("EXISTS");
-        }
-
+        var ifNotExists = AcceptIfNotExists();
         var name = Identifier();
         ExpectWord("ON");
         var table = Identifier();
@@ -514,69 +547,99 @@ internal sealed class Parser
             filterSql = SourceSince(start);
         }
 
-        return new CreateIndexStmt(new IndexDef(name, columns, unique, filterSql) { Filter = filter }, table);
+        return new CreateIndexStmt(new IndexDef(name, columns, unique, filterSql) { Filter = filter }, table, ifNotExists);
     }
 
-    private CreateTableStmt CreateTable()
+    /// <summary>The clauses of a CREATE TABLE statement, collected while they are read.</summary>
+    private sealed class TableParts(string name)
     {
-        var name = Identifier();
-        ExpectSymbol("(");
+        public string Name { get; } = name;
 
-        var columns = new List<ColumnDef>();
-        var primaryKey = (string[]?)null;
-        var foreignKeys = new List<ForeignKeyDef>();
-        var checks = new List<CheckDef>();
-        var indexes = new List<IndexDef>();
+        public List<ColumnDef> Columns { get; } = [];
+
+        public string[]? PrimaryKey { get; set; }
+
+        public List<ForeignKeyDef> ForeignKeys { get; } = [];
+
+        public List<CheckDef> Checks { get; } = [];
+
+        public List<IndexDef> Indexes { get; } = [];
+
+        /// <summary>Columns declared with exactly the type name INTEGER. Only these become the rowid alias.</summary>
+        public HashSet<string> IntegerColumns { get; } = new(StringComparer.OrdinalIgnoreCase);
+    }
+
+    private CreateTableStmt CreateTable(bool ifNotExists)
+    {
+        var parts = new TableParts(Identifier());
+        ExpectSymbol("(");
 
         do
         {
-            if (IsWord("CONSTRAINT"))
+            string? constraintName = null;
+            if (AcceptWord("CONSTRAINT"))
             {
-                Advance();
-                Identifier();
+                constraintName = Identifier();
             }
 
             if (AcceptWord("PRIMARY"))
             {
                 ExpectWord("KEY");
-                primaryKey = IdentifierList();
+                SetPrimaryKey(parts, IdentifierList());
             }
             else if (AcceptWord("FOREIGN"))
             {
                 ExpectWord("KEY");
                 var fkColumns = IdentifierList();
                 ExpectWord("REFERENCES");
-                var principal = Identifier();
-                var principalColumns = IdentifierList();
-                foreignKeys.Add(new ForeignKeyDef(fkColumns, principal, principalColumns, ForeignKeyAction()));
+                parts.ForeignKeys.Add(References(fkColumns));
             }
             else if (AcceptWord("UNIQUE"))
             {
-                indexes.Add(new IndexDef($"UQ_{name}_{indexes.Count}", IdentifierList(), true, null));
+                parts.Indexes.Add(new IndexDef(constraintName ?? UniqueName(parts), IdentifierList(), true, null));
             }
             else if (AcceptWord("CHECK"))
             {
-                AddCheck(checks);
+                AddCheck(parts, constraintName);
+            }
+            else if (constraintName is not null)
+            {
+                throw Error("Expected PRIMARY KEY, FOREIGN KEY, UNIQUE or CHECK after CONSTRAINT");
             }
             else
             {
-                columns.Add(ColumnDefinition(ref primaryKey, checks));
+                ColumnDefinition(parts);
             }
         }
         while (AcceptSymbol(","));
 
         ExpectSymbol(")");
 
-        var definition = new TableDef(name, columns, primaryKey, foreignKeys, checks, indexes);
-        return new CreateTableStmt(definition);
+        // As in SQLite, a single INTEGER primary key is the rowid alias: a missing value is generated.
+        if (parts.PrimaryKey is [var keyColumn])
+        {
+            var position = parts.Columns.FindIndex(c => string.Equals(c.Name, keyColumn, StringComparison.OrdinalIgnoreCase));
+            if (position >= 0 && parts.IntegerColumns.Contains(parts.Columns[position].Name))
+            {
+                parts.Columns[position] = parts.Columns[position] with { Autoincrement = true };
+            }
+        }
+
+        var definition = new TableDef(parts.Name, parts.Columns, parts.PrimaryKey, parts.ForeignKeys, parts.Checks, parts.Indexes);
+        return new CreateTableStmt(definition, ifNotExists);
     }
 
-    private ColumnDef ColumnDefinition(ref string[]? primaryKey, List<CheckDef> checks)
+    private void ColumnDefinition(TableParts parts)
     {
         var name = Identifier();
-        var typeName = Peek().Kind == TokenKind.Word && !IsWord("NOT") && !IsWord("PRIMARY") && !IsWord("CHECK") && !IsWord("CONSTRAINT")
+        var typeName = Peek().Kind == TokenKind.Word && !IsColumnConstraintWord()
             ? Advance().Text
             : string.Empty;
+        if (typeName.Length > 0 && IsSymbol("("))
+        {
+            SkipTypeArguments();
+        }
+
         var affinity = AffinityOf(typeName);
 
         var notNull = false;
@@ -584,10 +647,20 @@ internal sealed class Parser
         var isPrimaryKey = false;
         while (true)
         {
+            string? constraintName = null;
+            if (AcceptWord("CONSTRAINT"))
+            {
+                constraintName = Identifier();
+            }
+
             if (AcceptWord("NOT"))
             {
                 ExpectWord("NULL");
                 notNull = true;
+            }
+            else if (AcceptWord("NULL"))
+            {
+                notNull = false;
             }
             else if (AcceptWord("PRIMARY"))
             {
@@ -604,17 +677,25 @@ internal sealed class Parser
             {
                 autoincrement = true;
             }
-            else if (AcceptWord("NULL"))
-            {
-                notNull = false;
-            }
             else if (AcceptWord("CHECK"))
             {
-                AddCheck(checks);
+                AddCheck(parts, constraintName);
             }
             else if (AcceptWord("UNIQUE"))
             {
-                throw Error("Column-level UNIQUE is not supported; use CREATE UNIQUE INDEX");
+                parts.Indexes.Add(new IndexDef(constraintName ?? UniqueName(parts), [name], true, null));
+            }
+            else if (AcceptWord("REFERENCES"))
+            {
+                parts.ForeignKeys.Add(References([name]));
+            }
+            else if (AcceptWord("DEFAULT"))
+            {
+                throw NotSupported("DEFAULT values are not supported.");
+            }
+            else if (constraintName is not null)
+            {
+                throw Error("Expected a column constraint after CONSTRAINT");
             }
             else
             {
@@ -622,23 +703,77 @@ internal sealed class Parser
             }
         }
 
-        if (isPrimaryKey)
+        if (parts.Columns.Any(c => string.Equals(c.Name, name, StringComparison.OrdinalIgnoreCase)))
         {
-            primaryKey = [name];
-            notNull = true;
+            throw Error($"Duplicate column name: {name}");
         }
 
-        return new ColumnDef(name, affinity, notNull, autoincrement);
+        if (isPrimaryKey)
+        {
+            notNull = true;
+            SetPrimaryKey(parts, [name]);
+        }
+
+        if (string.Equals(typeName, "INTEGER", StringComparison.OrdinalIgnoreCase))
+        {
+            parts.IntegerColumns.Add(name);
+        }
+
+        parts.Columns.Add(new ColumnDef(name, affinity, notNull, autoincrement));
     }
 
-    private void AddCheck(List<CheckDef> checks)
+    /// <summary>True when the word starts a column constraint rather than a type name.</summary>
+    private bool IsColumnConstraintWord() =>
+        IsWord("NOT") || IsWord("NULL") || IsWord("PRIMARY") || IsWord("CHECK") || IsWord("CONSTRAINT")
+        || IsWord("UNIQUE") || IsWord("REFERENCES") || IsWord("AUTOINCREMENT") || IsWord("DEFAULT");
+
+    /// <summary>Skips the size arguments of a type name, such as the (255) in VARCHAR(255) or (10, 2) in DECIMAL(10, 2).</summary>
+    private void SkipTypeArguments()
+    {
+        ExpectSymbol("(");
+        while (!AcceptSymbol(")"))
+        {
+            if (Peek().Kind == TokenKind.End)
+            {
+                throw Error("Expected ')'");
+            }
+
+            Advance();
+        }
+    }
+
+    private void SetPrimaryKey(TableParts parts, string[] columns)
+    {
+        if (parts.PrimaryKey is not null)
+        {
+            throw Error($"Table {parts.Name} has more than one primary key");
+        }
+
+        parts.PrimaryKey = columns;
+    }
+
+    /// <summary>The name of an unnamed UNIQUE constraint. The index is named after its table and position.</summary>
+    private static string UniqueName(TableParts parts) => $"UQ_{parts.Name}_{parts.Indexes.Count}";
+
+    /// <summary>
+    /// REFERENCES principal [(columns)] [ON DELETE action] [ON UPDATE action], after the referencing columns.
+    /// Without a column list the foreign key refers to the principal's primary key; the executor resolves it.
+    /// </summary>
+    private ForeignKeyDef References(string[] columns)
+    {
+        var principal = Identifier();
+        var principalColumns = IsSymbol("(") ? IdentifierList() : Array.Empty<string>();
+        return new ForeignKeyDef(columns, principal, principalColumns, ForeignKeyAction());
+    }
+
+    private void AddCheck(TableParts parts, string? name)
     {
         ExpectSymbol("(");
         var start = Peek().Start;
         var expr = Expression();
         var sql = SourceSince(start).TrimEnd();
         ExpectSymbol(")");
-        checks.Add(new CheckDef($"CK_{checks.Count}", sql) { Expression = expr });
+        parts.Checks.Add(new CheckDef(name ?? $"CK_{parts.Checks.Count}", sql) { Expression = expr });
     }
 
     private string SourceSince(int start)
@@ -763,17 +898,17 @@ internal sealed class Parser
         return names.ToArray();
     }
 
-    private DropTableStmt Drop()
+    private Statement Drop()
     {
         ExpectWord("DROP");
-        ExpectWord("TABLE");
-        var ifExists = false;
-        if (AcceptWord("IF"))
+        if (AcceptWord("INDEX"))
         {
-            ExpectWord("EXISTS");
-            ifExists = true;
+            var ifIndexExists = AcceptIfExists();
+            return new DropIndexStmt(Identifier(), ifIndexExists);
         }
 
+        ExpectWord("TABLE");
+        var ifExists = AcceptIfExists();
         return new DropTableStmt(Identifier(), ifExists);
     }
 

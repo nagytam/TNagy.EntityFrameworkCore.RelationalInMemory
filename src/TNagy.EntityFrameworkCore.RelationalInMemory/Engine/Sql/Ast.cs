@@ -91,14 +91,17 @@ internal sealed record UpdateStmt(
 /// <summary>DELETE FROM table [WHERE ...] [RETURNING ...].</summary>
 internal sealed record DeleteStmt(string Table, string? Alias, Expr? Where, IReadOnlyList<SelectItem>? Returning) : Statement;
 
-/// <summary>CREATE TABLE. The definition holds the compiled check expressions.</summary>
-internal sealed record CreateTableStmt(TableDef Definition) : Statement;
+/// <summary>CREATE TABLE [IF NOT EXISTS]. The definition holds the compiled check expressions.</summary>
+internal sealed record CreateTableStmt(TableDef Definition, bool IfNotExists) : Statement;
 
-/// <summary>CREATE [UNIQUE] INDEX name ON table (columns) [WHERE filter].</summary>
-internal sealed record CreateIndexStmt(IndexDef Definition, string Table) : Statement;
+/// <summary>CREATE [UNIQUE] INDEX [IF NOT EXISTS] name ON table (columns) [WHERE filter].</summary>
+internal sealed record CreateIndexStmt(IndexDef Definition, string Table, bool IfNotExists) : Statement;
 
 /// <summary>DROP TABLE [IF EXISTS] name.</summary>
 internal sealed record DropTableStmt(string Table, bool IfExists) : Statement;
+
+/// <summary>DROP INDEX [IF EXISTS] name.</summary>
+internal sealed record DropIndexStmt(string Name, bool IfExists) : Statement;
 
 /// <summary>BEGIN, COMMIT, ROLLBACK, ROLLBACK TO, SAVEPOINT or RELEASE. <see cref="Kind"/> is the normalised keyword.</summary>
 internal sealed record TransactionStmt(string Kind, string? Name, string? Isolation) : Statement;
