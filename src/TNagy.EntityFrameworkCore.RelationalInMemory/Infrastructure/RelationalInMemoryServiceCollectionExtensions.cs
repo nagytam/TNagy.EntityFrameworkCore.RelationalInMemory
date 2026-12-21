@@ -51,7 +51,10 @@ public static class RelationalInMemoryServiceCollectionExtensions
             .TryAdd<IMigrationsAnnotationProvider, MigrationsAnnotationProvider>()
             .TryAdd<IProviderConventionSetBuilder, RelationalInMemoryConventionSetBuilder>()
             .TryAdd<IModelRuntimeInitializer, RelationalModelRuntimeInitializer>()
-            .TryAdd<IModelValidator, RelationalModelValidator>();
+            .TryAdd<IModelValidator, RelationalModelValidator>()
+            // Migrations: the history table and the SQL that each operation becomes.
+            .TryAdd<IHistoryRepository, RelationalInMemoryHistoryRepository>()
+            .TryAdd<IMigrationsSqlGenerator, RelationalInMemoryMigrationsSqlGenerator>();
 
         builder.TryAddCoreServices();
 

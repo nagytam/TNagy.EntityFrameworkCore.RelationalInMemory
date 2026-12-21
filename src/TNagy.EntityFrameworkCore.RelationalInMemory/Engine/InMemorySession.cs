@@ -10,13 +10,15 @@ internal sealed class InMemorySession : IDisposable
 {
     private readonly InMemoryDatabase _database;
     private readonly RelationalInMemoryCompatibility _compatibility;
+    private readonly TimeProvider? _clock;
     private Transaction? _transaction;
 
-    public InMemorySession(InMemoryDatabase database, bool foreignKeys, RelationalInMemoryCompatibility compatibility)
+    public InMemorySession(InMemoryDatabase database, bool foreignKeys, RelationalInMemoryCompatibility compatibility, TimeProvider? clock = null)
     {
         _database = database;
         ForeignKeys = foreignKeys;
         _compatibility = compatibility;
+        _clock = clock;
     }
 
     public bool ForeignKeys { get; set; }
@@ -26,7 +28,7 @@ internal sealed class InMemorySession : IDisposable
     /// <summary>Parses and runs one statement with the given parameters (names without a prefix).</summary>
     public QueryResult Execute(string sql, IReadOnlyDictionary<string, object?> parameters)
     {
-        using var dialect = DialectScope.Enter(_compatibility);
+        using var dialect = DialectScope.Enter(_compatibility, _clock);
         try
         {
             return ExecuteStatement(sql, parameters);
@@ -169,6 +171,9 @@ internal sealed class InMemorySession : IDisposable
     }
 
     public void Dispose() => Rollback();
+
+    /// <summary>Whether a table exists. Reflects this session's transaction, if any.</summary>
+    internal bool HasTable(string name) => ReadCatalog().Contains(name);
 
     /// <summary>The tables and indexes as DDL, tables first. Reflects this session's transaction, if any.</summary>
     internal IReadOnlyList<SchemaObject> SchemaObjects()

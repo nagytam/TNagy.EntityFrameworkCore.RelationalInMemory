@@ -54,6 +54,7 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
         CreateIndexStmt index => CreateIndex(index),
         DropTableStmt drop => DropTable(drop),
         DropIndexStmt dropIndex => DropIndex(dropIndex),
+        AlterTableStmt alter => AlterTable(alter),
         PragmaStmt pragma => Pragma(pragma),
         _ => throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotSupported, "Statement not supported here."),
     };
@@ -1633,7 +1634,7 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
     /// <summary>The time of this statement, read once, which is the period boundary of every row it writes.</summary>
     private string? _statementTime;
 
-    private string StatementTime => _statementTime ??= DateTime.UtcNow.ToString(TemporalFormat, CultureInfo.InvariantCulture);
+    private string StatementTime => _statementTime ??= DialectScope.Clock.GetUtcNow().UtcDateTime.ToString(TemporalFormat, CultureInfo.InvariantCulture);
 
     /// <summary>Replaces a row. In a system-versioned table the replaced version moves to the history table first.</summary>
     private void WriteUpdate(TableData table, long rowId, object?[] row)
@@ -2130,6 +2131,12 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
             _catalog.SetObject(key, null);
         }
 
+        return QueryResult.Empty();
+    }
+
+    private QueryResult AlterTable(AlterTableStmt s)
+    {
+        new AlterTableRunner(_catalog, _foreignKeys).Run(s);
         return QueryResult.Empty();
     }
 

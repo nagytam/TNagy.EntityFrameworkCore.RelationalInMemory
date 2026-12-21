@@ -100,8 +100,30 @@ public sealed class RelationalInMemoryDataReader : DbDataReader
     /// <inheritdoc />
     public override string GetName(int ordinal) => _result.Columns[ordinal];
 
+    /// <summary>
+    /// The value that describes a column's type: the current row's value, or before the first row (as a buffering reader asks
+    /// for metadata up front) the first non-null value of the column.
+    /// </summary>
+    private object? TypeSample(int ordinal)
+    {
+        if (_position >= 0 && _position < _result.Rows.Count)
+        {
+            return _result.Rows[_position][ordinal];
+        }
+
+        foreach (var row in _result.Rows)
+        {
+            if (row[ordinal] is { } value)
+            {
+                return value;
+            }
+        }
+
+        return null;
+    }
+
     /// <inheritdoc />
-    public override string GetDataTypeName(int ordinal) => CurrentRow()[ordinal] switch
+    public override string GetDataTypeName(int ordinal) => TypeSample(ordinal) switch
     {
         long => "INTEGER",
         double => "REAL",
@@ -111,7 +133,7 @@ public sealed class RelationalInMemoryDataReader : DbDataReader
     };
 
     /// <inheritdoc />
-    public override Type GetFieldType(int ordinal) => CurrentRow()[ordinal] switch
+    public override Type GetFieldType(int ordinal) => TypeSample(ordinal) switch
     {
         long => typeof(long),
         double => typeof(double),

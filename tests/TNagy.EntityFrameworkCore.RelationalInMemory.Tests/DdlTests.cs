@@ -506,12 +506,12 @@ public class DdlErrorTests : DdlTestBase
     }
 
     [TestMethod]
-    public void AlterTable_IsNotSupported()
+    public void AlterTable_UnknownAction_IsRejected()
     {
         using var context = EmptyContext();
         context.Database.ExecuteSqlRaw("CREATE TABLE T (Id INTEGER PRIMARY KEY)");
 
-        Assert.AreEqual(RelationalInMemoryErrorCode.NotSupported, FailureOf(context, "ALTER TABLE T ADD COLUMN Extra TEXT"));
+        Assert.AreEqual(RelationalInMemoryErrorCode.SyntaxError, FailureOf(context, "ALTER TABLE T FROBNICATE Extra"));
     }
 
     [TestMethod]

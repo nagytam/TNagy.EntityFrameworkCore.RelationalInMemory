@@ -41,6 +41,15 @@ public enum RelationalInMemoryErrorCode
 
     /// <summary>The disk is full, so the database cannot store the write or the commit. Raised by <see cref="DiskFullSimulation"/>.</summary>
     DiskFull = 12,
+
+    /// <summary>A transaction was chosen as the victim of a deadlock and must be retried. Raised by <see cref="FaultInjector"/>.</summary>
+    Deadlock = 13,
+
+    /// <summary>The connection to the database was lost. The connection is closed. Raised by <see cref="FaultInjector"/>.</summary>
+    ConnectionLost = 14,
+
+    /// <summary>A statement did not finish within <see cref="System.Data.Common.DbCommand.CommandTimeout"/>.</summary>
+    CommandTimeout = 15,
 }
 
 /// <summary>An error raised by the in-memory engine. Derives from <see cref="DbException"/> so EF Core wraps it in <c>DbUpdateException</c>.</summary>
@@ -59,6 +68,14 @@ public class RelationalInMemoryException : DbException
 
     /// <summary>The engine's error category.</summary>
     public RelationalInMemoryErrorCode Code { get; }
+
+    /// <summary>
+    /// Whether the failure is transient: a retry of the whole transaction can succeed. Deadlocks, lost connections and
+    /// write conflicts are transient; a lock timeout or a full disk is not.
+    /// </summary>
+    public override bool IsTransient => Code is RelationalInMemoryErrorCode.Deadlock
+        or RelationalInMemoryErrorCode.ConnectionLost
+        or RelationalInMemoryErrorCode.WriteConflict;
 
     /// <summary>
     /// The native error number of the emulated database, such as 2627 for a duplicate key in SQL Server or 1062 in MySQL.

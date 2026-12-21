@@ -181,7 +181,7 @@ internal sealed class Parser
 
         if (IsWord("ALTER"))
         {
-            throw NotSupported("ALTER is not supported.");
+            return Alter();
         }
 
         if (IsWord("TRUNCATE"))
@@ -1597,7 +1597,8 @@ internal sealed class Parser
                 ExpectWord("KEY");
                 var fkColumns = IdentifierList();
                 ExpectWord("REFERENCES");
-                parts.ForeignKeys.Add(References(fkColumns));
+                var foreignKey = References(fkColumns);
+                parts.ForeignKeys.Add(constraintName is null ? foreignKey : foreignKey with { Name = constraintName });
             }
             else if (AcceptWord("UNIQUE"))
             {
@@ -2177,6 +2178,226 @@ internal sealed class Parser
         return names.ToArray();
     }
 
+    /// <summary>ALTER TABLE name action [, action ...], after the keywords ALTER TABLE.</summary>
+    private Statement Alter()
+    {
+        ExpectWord("ALTER");
+        ExpectWord("TABLE");
+        var table = Identifier();
+        var actions = new List<AlterAction>();
+        do
+        {
+            AlterActions(table, actions);
+        }
+        while (AcceptSymbol(","));
+
+        return new AlterTableStmt(table, actions);
+    }
+
+    /// <summary>One action of ALTER TABLE. A column definition may carry inline constraints, which become actions too.</summary>
+    private void AlterActions(string table, List<AlterAction> actions)
+    {
+        if (AcceptWord("ADD"))
+        {
+            if (AcceptWord("CONSTRAINT"))
+            {
+                var name = Identifier();
+                actions.Add(ConstraintAction(table, name));
+                return;
+            }
+
+            if (IsWord("PRIMARY") || IsWord("FOREIGN") || IsWord("UNIQUE") || IsWord("CHECK"))
+            {
+                actions.Add(ConstraintAction(table, null));
+                return;
+            }
+
+            AcceptWord("COLUMN");
+            var ifNotExists = AcceptIfNotExists();
+            var parts = new TableParts(table);
+            ColumnDefinition(parts);
+            actions.Add(new AddColumnAction(parts.Columns[0], ifNotExists));
+            actions.AddRange(parts.ForeignKeys.Select(fk => (AlterAction)new AddForeignKeyAction(fk)));
+            actions.AddRange(parts.Indexes.Select(index => (AlterAction)new AddUniqueAction(index)));
+            actions.AddRange(parts.Checks.Select(check => (AlterAction)new AddCheckAction(check)));
+            if (parts.PrimaryKey is { } primaryKey)
+            {
+                actions.Add(new AddPrimaryKeyAction(primaryKey));
+            }
+
+            return;
+        }
+
+        if (AcceptWord("DROP"))
+        {
+            if (AcceptWord("CONSTRAINT"))
+            {
+                var ifConstraintExists = AcceptIfExists();
+                actions.Add(new DropConstraintAction(Identifier(), ifConstraintExists));
+                AcceptWord("CASCADE");
+                AcceptWord("RESTRICT");
+                return;
+            }
+
+            AcceptWord("COLUMN");
+            var ifColumnExists = AcceptIfExists();
+            var column = Identifier();
+            AcceptWord("CASCADE");
+            AcceptWord("RESTRICT");
+            actions.Add(new DropColumnAction(column, ifColumnExists));
+            return;
+        }
+
+        if (AcceptWord("RENAME"))
+        {
+            if (AcceptWord("TO"))
+            {
+                actions.Add(new RenameTableAction(Identifier()));
+                return;
+            }
+
+            AcceptWord("COLUMN");
+            var from = Identifier();
+            ExpectWord("TO");
+            actions.Add(new RenameColumnAction(from, Identifier()));
+            return;
+        }
+
+        if (AcceptWord("ALTER"))
+        {
+            AcceptWord("COLUMN");
+            actions.Add(AlterColumnAction(Identifier()));
+            return;
+        }
+
+        throw Error("Expected ADD, DROP, RENAME or ALTER after ALTER TABLE");
+    }
+
+    /// <summary>
+    /// The change to one column: SET/DROP NOT NULL, SET/DROP DEFAULT, [SET DATA] TYPE, or the SQL Server form
+    /// ALTER COLUMN name type [NULL | NOT NULL].
+    /// </summary>
+    private AlterAction AlterColumnAction(string column)
+    {
+        if (AcceptWord("SET"))
+        {
+            if (AcceptWord("NOT"))
+            {
+                ExpectWord("NULL");
+                return new SetNotNullAction(column, true);
+            }
+
+            if (AcceptWord("NULL"))
+            {
+                return new SetNotNullAction(column, false);
+            }
+
+            if (AcceptWord("DEFAULT"))
+            {
+                var start = Peek().Start;
+                var expr = Expression();
+                return new SetDefaultAction(column, expr, _sql[start.._tokens[_index - 1].End]);
+            }
+
+            AcceptWord("DATA");
+            ExpectWord("TYPE");
+            return TypeChange(column);
+        }
+
+        if (AcceptWord("DROP"))
+        {
+            if (AcceptWord("NOT"))
+            {
+                ExpectWord("NULL");
+                return new SetNotNullAction(column, false);
+            }
+
+            ExpectWord("DEFAULT");
+            return new SetDefaultAction(column, null, null);
+        }
+
+        if (AcceptWord("TYPE"))
+        {
+            return TypeChange(column);
+        }
+
+        // SQL Server: ALTER COLUMN name type [NULL | NOT NULL]. A type name is required here.
+        var typeText = TypeName();
+        if (typeText.Length == 0)
+        {
+            throw Error("Expected SET, DROP or TYPE after ALTER COLUMN");
+        }
+
+        if (!StoreTypes.IsKnown(typeText))
+        {
+            throw NotSupported($"Column type '{typeText}' is not supported.");
+        }
+
+        if (AcceptWord("NOT"))
+        {
+            ExpectWord("NULL");
+            return new SetTypeAction(column, typeText, NotNull: true);
+        }
+
+        AcceptWord("NULL");
+        return new SetTypeAction(column, typeText, NotNull: false);
+    }
+
+    /// <summary>[SET DATA] TYPE type [USING expression]; the USING clause is accepted and ignored.</summary>
+    private AlterAction TypeChange(string column)
+    {
+        var typeText = TypeName();
+        if (!StoreTypes.IsKnown(typeText))
+        {
+            throw NotSupported($"Column type '{typeText}' is not supported.");
+        }
+
+        if (AcceptWord("USING"))
+        {
+            Expression();
+        }
+
+        return new SetTypeAction(column, typeText, NotNull: null);
+    }
+
+    /// <summary>The constraint of ADD [CONSTRAINT name] ..., after the optional name.</summary>
+    private AlterAction ConstraintAction(string table, string? name)
+    {
+        if (AcceptWord("PRIMARY"))
+        {
+            ExpectWord("KEY");
+            return new AddPrimaryKeyAction(IdentifierList());
+        }
+
+        if (AcceptWord("FOREIGN"))
+        {
+            ExpectWord("KEY");
+            var columns = IdentifierList();
+            ExpectWord("REFERENCES");
+            var foreignKey = References(columns);
+            return new AddForeignKeyAction(name is null ? foreignKey : foreignKey with { Name = name });
+        }
+
+        if (AcceptWord("UNIQUE"))
+        {
+            var columns = IdentifierList();
+            return new AddUniqueAction(new IndexDef(name ?? $"UQ_{table}_{string.Join("_", columns)}", columns, true, null));
+        }
+
+        if (AcceptWord("CHECK"))
+        {
+            ExpectSymbol("(");
+            var start = Peek().Start;
+            var expr = Expression();
+            var sql = SourceSince(start).TrimEnd();
+            ExpectSymbol(")");
+            var generated = sql.Aggregate(0u, (hash, ch) => unchecked(hash * 31 + ch));
+            return new AddCheckAction(new CheckDef(name ?? $"CK_{table}_{generated:x}", sql) { Expression = expr });
+        }
+
+        throw Error("Expected PRIMARY KEY, FOREIGN KEY, UNIQUE or CHECK after ADD");
+    }
+
     private Statement Drop()
     {
         ExpectWord("DROP");
@@ -2204,7 +2425,14 @@ internal sealed class Parser
         if (AcceptWord("INDEX"))
         {
             var ifIndexExists = AcceptIfExists();
-            return new DropIndexStmt(Identifier(), ifIndexExists);
+            var indexName = Identifier();
+            // SQL Server and MySQL name the table too: DROP INDEX name ON table.
+            if (AcceptWord("ON"))
+            {
+                Identifier();
+            }
+
+            return new DropIndexStmt(indexName, ifIndexExists);
         }
 
         if (AcceptWord("SEQUENCE"))

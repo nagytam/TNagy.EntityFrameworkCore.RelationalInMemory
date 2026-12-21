@@ -4,15 +4,28 @@ using TNagy.EntityFrameworkCore.RelationalInMemory.Engine;
 
 namespace TNagy.EntityFrameworkCore.RelationalInMemory.Data;
 
+/// <summary>The optional simulations and recorders that a context's connections share.</summary>
+/// <param name="BusyDatabase">Latency added to statements and commits, or null.</param>
+/// <param name="DiskFull">The full-disk simulation, or null.</param>
+/// <param name="StatementCheck">The excessive-statement check, or null.</param>
+/// <param name="Clock">The clock the SQL time functions read, or null for the system clock.</param>
+/// <param name="Faults">The fault injector, or null.</param>
+/// <param name="Recorder">The statement recorder, or null.</param>
+internal sealed record ConnectionSettings(
+    BusyDatabaseSimulation? BusyDatabase = null,
+    DiskFullSimulation? DiskFull = null,
+    ExcessiveStatementCheck? StatementCheck = null,
+    TimeProvider? Clock = null,
+    FaultInjector? Faults = null,
+    StatementRecorder? Recorder = null);
+
 /// <summary>An ADO.NET connection to a named or unnamed in-memory database.</summary>
 public sealed class RelationalInMemoryConnection : DbConnection
 {
     private readonly InMemoryDatabase _database;
     private readonly bool _foreignKeys;
     private readonly RelationalInMemoryCompatibility _compatibility;
-    private readonly BusyDatabaseSimulation? _busyDatabase;
-    private readonly DiskFullSimulation? _diskFull;
-    private readonly ExcessiveStatementCheck? _statementCheck;
+    private readonly ConnectionSettings _settings;
     private InMemorySession? _session;
     private ConnectionState _state = ConnectionState.Closed;
 
@@ -20,26 +33,46 @@ public sealed class RelationalInMemoryConnection : DbConnection
         InMemoryDatabase database,
         bool foreignKeys,
         RelationalInMemoryCompatibility compatibility,
-        BusyDatabaseSimulation? busyDatabase = null,
-        DiskFullSimulation? diskFull = null,
-        ExcessiveStatementCheck? statementCheck = null)
+        ConnectionSettings? settings = null)
     {
         _database = database;
         _foreignKeys = foreignKeys;
         _compatibility = compatibility;
-        _busyDatabase = busyDatabase;
-        _diskFull = diskFull;
-        _statementCheck = statementCheck;
+        _settings = settings ?? new ConnectionSettings();
     }
 
     /// <summary>The check that limits statements, repetitions, rows and duration, or null.</summary>
-    internal ExcessiveStatementCheck? StatementCheck => _statementCheck;
+    internal ExcessiveStatementCheck? StatementCheck => _settings.StatementCheck;
 
     /// <summary>The busy-database simulation applied to this connection's statements and commits, or null.</summary>
-    internal BusyDatabaseSimulation? BusyDatabase => _busyDatabase;
+    internal BusyDatabaseSimulation? BusyDatabase => _settings.BusyDatabase;
 
     /// <summary>The full-disk simulation that decides whether writes and commits fail, or null.</summary>
-    internal DiskFullSimulation? DiskFull => _diskFull;
+    internal DiskFullSimulation? DiskFull => _settings.DiskFull;
+
+    /// <summary>Whether a table exists in the database as this connection sees it. The connection must be open.</summary>
+    internal bool HasTable(string name) => Session.HasTable(name);
+
+    /// <summary>The recorder that keeps each statement this connection runs, or null.</summary>
+    internal StatementRecorder? Recorder => _settings.Recorder;
+
+    /// <summary>The clock that the SQL time functions read.</summary>
+    internal TimeProvider Clock => _settings.Clock ?? TimeProvider.System;
+
+    /// <summary>
+    /// Decides whether a statement, or a commit when <paramref name="sql"/> is null, is refused by an injected fault. A
+    /// connection-lost fault also closes the connection.
+    /// </summary>
+    internal RelationalInMemoryException? Fault(string? sql)
+    {
+        var error = _settings.Faults?.Check(sql, _compatibility);
+        if (error?.Code == RelationalInMemoryErrorCode.ConnectionLost)
+        {
+            Close();
+        }
+
+        return error;
+    }
 
     /// <summary>The database whose SQL dialect this connection emulates.</summary>
     public RelationalInMemoryCompatibility Compatibility => _compatibility;
@@ -89,7 +122,7 @@ public sealed class RelationalInMemoryConnection : DbConnection
             return;
         }
 
-        _session = new InMemorySession(_database, _foreignKeys, _compatibility);
+        _session = new InMemorySession(_database, _foreignKeys, _compatibility, _settings.Clock);
         _state = ConnectionState.Open;
     }
 
@@ -179,12 +212,13 @@ public sealed class RelationalInMemoryTransaction : DbTransaction
 
     private void CompleteCommit()
     {
-        if (_connection.DiskFull?.CheckCommit(_connection.Compatibility) is { } error)
+        var error = _connection.Fault(null) ?? _connection.DiskFull?.CheckCommit(_connection.Compatibility);
+        if (error is not null)
         {
-            // As a real database does, a commit that cannot reach the disk rolls the transaction back.
+            // As a real database does, a commit that cannot reach the disk, or that loses its connection, rolls the transaction back.
             try
             {
-                if (_connection.Session.InTransaction)
+                if (_connection.State == ConnectionState.Open && _connection.Session.InTransaction)
                 {
                     _connection.Session.Rollback();
                 }
