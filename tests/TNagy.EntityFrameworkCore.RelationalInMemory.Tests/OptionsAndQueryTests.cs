@@ -68,11 +68,11 @@ public class OptionsTests : RelationalInMemoryTestBase
     }
 
     [TestMethod]
-    public void Options_RegisterSqliteUnderneath()
+    public void ProviderName_IsThisProvider()
     {
         using var context = CreateContext();
 
-        Assert.AreEqual("Microsoft.EntityFrameworkCore.Sqlite", context.Database.ProviderName);
+        Assert.AreEqual("TNagy.EntityFrameworkCore.RelationalInMemory", context.Database.ProviderName);
     }
 
     private static long ScalarPragma(DbContext context, string pragma)

@@ -82,6 +82,7 @@ public sealed class RelationalInMemoryOptionsExtension : IDbContextOptionsExtens
         // wrapped, so that EnsureDeleted discards the named in-memory database.
         WrapDatabaseCreator<IDatabaseCreator>(services);
         WrapDatabaseCreator<IRelationalDatabaseCreator>(services);
+        Decorate<IDatabaseProvider>(services, DatabaseProviderProxy.Wrap);
     }
 
     /// <inheritdoc />
@@ -91,6 +92,10 @@ public sealed class RelationalInMemoryOptionsExtension : IDbContextOptionsExtens
 
     private static void WrapDatabaseCreator<TService>(IServiceCollection services)
         where TService : class
+        => Decorate<TService>(services, (inner, provider) => DatabaseCreatorProxy<TService>.Wrap(inner, provider));
+
+    private static void Decorate<TService>(IServiceCollection services, Func<TService, IServiceProvider, TService> wrap)
+        where TService : class
     {
         var descriptor = services.LastOrDefault(d => d.ServiceType == typeof(TService));
         if (descriptor is null)
@@ -98,11 +103,17 @@ public sealed class RelationalInMemoryOptionsExtension : IDbContextOptionsExtens
             return;
         }
 
+        // Replace, rather than add beside, the original: EF rejects two registrations of a database provider.
+        services.Remove(descriptor);
         services.Add(ServiceDescriptor.Describe(
             typeof(TService),
-            provider => DatabaseCreatorProxy<TService>.Wrap(CreateInner<TService>(descriptor, provider), provider),
+            provider => wrap(CreateInner<TService>(descriptor, provider), provider),
             descriptor.Lifetime));
     }
+
+    private static void Decorate<TService>(IServiceCollection services, Func<TService, TService> wrap)
+        where TService : class
+        => Decorate<TService>(services, (inner, _) => wrap(inner));
 
     private static TService CreateInner<TService>(ServiceDescriptor descriptor, IServiceProvider provider)
         where TService : class
