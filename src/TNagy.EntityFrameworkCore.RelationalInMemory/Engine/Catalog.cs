@@ -13,24 +13,66 @@ internal sealed class Catalog
     private readonly Dictionary<string, TableData> _tables;
     private readonly HashSet<string> _writable = new(StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>Views, procedures and triggers, by key: "view:name", "procedure:name" or "trigger:name".</summary>
+    private readonly Dictionary<string, object> _objects;
+
+    /// <summary>The number of objects ever created in this database, used to keep creation order.</summary>
+    private long _created;
+
     public Catalog()
     {
         _tables = new Dictionary<string, TableData>(StringComparer.OrdinalIgnoreCase);
+        _objects = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
         Sequences = new SequenceStore();
     }
 
-    private Catalog(Dictionary<string, TableData> tables, SequenceStore sequences)
+    private Catalog(Dictionary<string, TableData> tables, Dictionary<string, object> objects, SequenceStore sequences, long created)
     {
         _tables = tables;
+        _objects = objects;
         Sequences = sequences;
+        _created = created;
     }
+
+    /// <summary>The next creation ordinal, for a view, procedure or trigger created in this catalog.</summary>
+    public long NextOrdinal() => ++_created;
+
+    public long CreatedCount => _created;
+
+    /// <summary>The view, procedure or trigger stored under the key, or null.</summary>
+    public object? FindObject(string key) => _objects.TryGetValue(key, out var value) ? value : null;
+
+    /// <summary>Stores or removes a view, procedure or trigger.</summary>
+    public void SetObject(string key, object? value)
+    {
+        if (value is null)
+        {
+            _objects.Remove(key);
+        }
+        else
+        {
+            _objects[key] = value;
+        }
+    }
+
+    /// <summary>The keys of the views, procedures and triggers.</summary>
+    public IEnumerable<string> ObjectKeys => _objects.Keys;
+
+    /// <summary>Every view, procedure and trigger, in creation order.</summary>
+    public IEnumerable<object> Objects => _objects.Values.OrderBy(o => o switch
+    {
+        ViewDef v => v.Ordinal,
+        ProcedureDef p => p.Ordinal,
+        TriggerDef t => t.Ordinal,
+        _ => 0,
+    });
 
     /// <summary>The database's named sequences. Shared by every clone, and not reverted by a rollback.</summary>
     public SequenceStore Sequences { get; }
 
     public IEnumerable<TableData> Tables => _tables.Values;
 
-    public Catalog Clone() => new(new Dictionary<string, TableData>(_tables, StringComparer.OrdinalIgnoreCase), Sequences);
+    public Catalog Clone() => new(new Dictionary<string, TableData>(_tables, StringComparer.OrdinalIgnoreCase), new Dictionary<string, object>(_objects, StringComparer.OrdinalIgnoreCase), Sequences, _created);
 
     public TableData? Find(string name) => _tables.TryGetValue(name, out var table) ? table : null;
 

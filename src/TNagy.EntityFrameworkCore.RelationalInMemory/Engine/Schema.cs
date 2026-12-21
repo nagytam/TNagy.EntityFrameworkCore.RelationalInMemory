@@ -69,7 +69,43 @@ internal sealed record ColumnDef(
 
     /// <summary>The generated expression as SQL text, written back by the DDL of a backup.</summary>
     internal string? GeneratedSql { get; init; }
+
+    /// <summary>
+    /// The period role of a system-versioned table's column: "START" for GENERATED ALWAYS AS ROW START, "END" for
+    /// ROW END. Null for every other column. The engine sets these values on each write.
+    /// </summary>
+    internal string? RowPeriod { get; init; }
 }
+
+/// <summary>A view: a named query. <see cref="Sql"/> is the CREATE statement as written, kept for the DDL of a backup.</summary>
+internal sealed record ViewDef(string Name, string[]? Columns, QueryStmt Query, string Sql, long Ordinal);
+
+/// <summary>A stored procedure parameter. <see cref="Default"/> is used when a call leaves the parameter out.</summary>
+internal sealed record ProcedureParam(string Name, string Type, Expr? Default);
+
+/// <summary>A stored procedure: its parameters, and its body as parsed statements.</summary>
+internal sealed record ProcedureDef(string Name, IReadOnlyList<ProcedureParam> Params, IReadOnlyList<Statement> Body, string Sql, long Ordinal);
+
+/// <summary>
+/// A row-level trigger on a table. The body statements are kept as text: at each firing, NEW.column and OLD.column are
+/// replaced by the row's values, and the text is parsed and run. <see cref="Condition"/> is the WHEN expression text.
+/// </summary>
+internal sealed record TriggerDef(
+    string Name,
+    string Table,
+    bool Before,
+    IReadOnlyList<string> Events,
+    string? Condition,
+    IReadOnlyList<string> Body,
+    RelationalInMemoryCompatibility Compatibility,
+    string Sql,
+    long Ordinal);
+
+/// <summary>
+/// System versioning (SQL Server's temporal tables): the row's period is kept in two columns, and every version that
+/// is replaced or deleted moves to <see cref="HistoryTable"/>.
+/// </summary>
+internal sealed record SystemVersioning(string HistoryTable, string StartColumn, string EndColumn);
 
 /// <summary>A foreign key from this table's columns to the principal's columns.</summary>
 internal sealed record ForeignKeyDef(
@@ -124,6 +160,9 @@ internal sealed class TableDef
 
     /// <summary>Indexes declared on the table, excluding the primary key, which is enforced as a unique index.</summary>
     public IReadOnlyList<IndexDef> Indexes { get; }
+
+    /// <summary>The system-versioning settings, or null for an ordinary table.</summary>
+    public SystemVersioning? Versioning { get; init; }
 
     public int ColumnIndex(string name)
     {

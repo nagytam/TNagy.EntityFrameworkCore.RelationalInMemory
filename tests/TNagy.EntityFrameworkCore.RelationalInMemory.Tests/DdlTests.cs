@@ -497,12 +497,12 @@ public class DdlErrorTests : DdlTestBase
     }
 
     [TestMethod]
-    public void CreateView_AndTrigger_AreNotSupported()
+    public void CreateView_AndTrigger_NeedTheirTargets()
     {
         using var context = EmptyContext();
 
-        Assert.AreEqual(RelationalInMemoryErrorCode.NotSupported, FailureOf(context, "CREATE VIEW V AS SELECT 1"));
-        Assert.AreEqual(RelationalInMemoryErrorCode.NotSupported, FailureOf(context, "CREATE TRIGGER G AFTER INSERT ON T BEGIN SELECT 1; END"));
+        Assert.AreEqual(RelationalInMemoryErrorCode.NotFound, FailureOf(context, "CREATE TRIGGER G AFTER INSERT ON T BEGIN SELECT 1; END"));
+        Assert.AreEqual(RelationalInMemoryErrorCode.NotSupported, FailureOf(context, "CREATE TRIGGER G INSTEAD OF INSERT ON T BEGIN SELECT 1; END"));
     }
 
     [TestMethod]

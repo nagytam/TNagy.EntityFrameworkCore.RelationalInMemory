@@ -34,6 +34,13 @@ internal static class RelationalInMemoryBackup
     internal static void Backup(DbConnection connection, Stream destination, Func<DbTransaction> transaction)
     {
         var session = ((RelationalInMemoryConnection)connection).Session;
+
+        if (session.HasSystemVersionedTables())
+        {
+            throw new RelationalInMemoryException(
+                RelationalInMemoryErrorCode.NotSupported,
+                "Backup does not yet include the history of system-versioned tables.");
+        }
         var settings = new XmlWriterSettings
         {
             Indent = true,

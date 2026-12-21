@@ -347,6 +347,22 @@ internal static class ScalarFunctions
                 result = array.ToJsonString();
                 return true;
 
+            // ---- fuzzy string matching (SQL Server): ordinal, case-sensitive comparison ----
+            case "EDIT_DISTANCE":
+                Arity(name, args, 2, 2);
+                result = args.Any(a => a is null) ? null : (long)Levenshtein(S(args[0]), S(args[1]));
+                return true;
+
+            case "EDIT_DISTANCE_SIMILARITY":
+                Arity(name, args, 2, 2);
+                result = args.Any(a => a is null) ? null : EditSimilarity(S(args[0]), S(args[1]));
+                return true;
+
+            case "JARO_WINKLER_DISTANCE":
+                Arity(name, args, 2, 2);
+                result = args.Any(a => a is null) ? null : JaroWinkler(S(args[0]), S(args[1]));
+                return true;
+
             // ---- identifiers ----
             case "NEWID":
             case "GEN_RANDOM_UUID":
@@ -381,8 +397,111 @@ internal static class ScalarFunctions
                 return true;
 
             default:
-                return false;
+                return JsonFunctions.TryInvoke(name, args, out result) || XmlFunctions.TryInvoke(name, args, out result);
         }
+    }
+
+    // ---- fuzzy matching ----
+
+    /// <summary>The number of single-character insertions, deletions and substitutions that turn one string into the other.</summary>
+    private static int Levenshtein(string a, string b)
+    {
+        var previous = Enumerable.Range(0, b.Length + 1).ToArray();
+        var current = new int[b.Length + 1];
+        for (var i = 1; i <= a.Length; i++)
+        {
+            current[0] = i;
+            for (var j = 1; j <= b.Length; j++)
+            {
+                var cost = a[i - 1] == b[j - 1] ? 0 : 1;
+                current[j] = Math.Min(Math.Min(current[j - 1] + 1, previous[j] + 1), previous[j - 1] + cost);
+            }
+
+            (previous, current) = (current, previous);
+        }
+
+        return previous[b.Length];
+    }
+
+    /// <summary>100 * (1 - distance / longer length), truncated to a whole number. Two empty strings are identical.</summary>
+    private static long EditSimilarity(string a, string b)
+    {
+        var longer = Math.Max(a.Length, b.Length);
+        return longer == 0 ? 100 : (long)Math.Floor(100.0 * (1.0 - Levenshtein(a, b) / (double)longer));
+    }
+
+    /// <summary>
+    /// The Jaro-Winkler similarity from 0 (no agreement) to 1 (identical), with the standard prefix scale of 0.1 over
+    /// at most four leading characters.
+    /// </summary>
+    private static double JaroWinkler(string a, string b)
+    {
+        if (a.Length == 0 && b.Length == 0)
+        {
+            return 1;
+        }
+
+        if (a.Length == 0 || b.Length == 0)
+        {
+            return 0;
+        }
+
+        var window = Math.Max(0, Math.Max(a.Length, b.Length) / 2 - 1);
+        var matchedA = new bool[a.Length];
+        var matchedB = new bool[b.Length];
+        var matches = 0;
+        for (var i = 0; i < a.Length; i++)
+        {
+            var from = Math.Max(0, i - window);
+            var to = Math.Min(i + window + 1, b.Length);
+            for (var j = from; j < to; j++)
+            {
+                if (!matchedB[j] && a[i] == b[j])
+                {
+                    matchedA[i] = true;
+                    matchedB[j] = true;
+                    matches++;
+                    break;
+                }
+            }
+        }
+
+        if (matches == 0)
+        {
+            return 0;
+        }
+
+        var outOfOrder = 0;
+        var k = 0;
+        for (var i = 0; i < a.Length; i++)
+        {
+            if (!matchedA[i])
+            {
+                continue;
+            }
+
+            while (!matchedB[k])
+            {
+                k++;
+            }
+
+            if (a[i] != b[k])
+            {
+                outOfOrder++;
+            }
+
+            k++;
+        }
+
+        var transpositions = outOfOrder / 2.0;
+        var jaro = (matches / (double)a.Length + matches / (double)b.Length + (matches - transpositions) / matches) / 3.0;
+        var prefix = 0;
+        while (prefix < 4 && prefix < a.Length && prefix < b.Length && a[prefix] == b[prefix])
+        {
+            prefix++;
+        }
+
+        return jaro + prefix * 0.1 * (1 - jaro);
     }
 
     // ---- vectors and identifiers ----
@@ -460,7 +579,7 @@ internal static class ScalarFunctions
 
     // ---- helpers ----
 
-    private static void Arity(string name, object?[] args, int min, int max)
+    internal static void Arity(string name, object?[] args, int min, int max)
     {
         if (args.Length < min || args.Length > max)
         {
@@ -470,7 +589,7 @@ internal static class ScalarFunctions
         }
     }
 
-    private static RelationalInMemoryException Invalid(string message) =>
+    internal static RelationalInMemoryException Invalid(string message) =>
         new(RelationalInMemoryErrorCode.InvalidValue, message);
 
     private static double D(object value) => SqlValue.ToDouble(Evaluator.ToNumber(value));
@@ -478,7 +597,7 @@ internal static class ScalarFunctions
     private static long L(object value) => Evaluator.ToNumber(value) is long l ? l : (long)D(value);
 
     /// <summary>The text of a stored value. Doubles use the shortest round-trip form, as the rest of the engine does.</summary>
-    private static string S(object? value) => value switch
+    internal static string S(object? value) => value switch
     {
         null => string.Empty,
         string s => s,
@@ -487,7 +606,7 @@ internal static class ScalarFunctions
         _ => Convert.ToString(value, CultureInfo.InvariantCulture) ?? string.Empty,
     };
 
-    private static long Bool(bool value) => value ? 1L : 0L;
+    internal static long Bool(bool value) => value ? 1L : 0L;
 
     private static object? Rounded(object? value, Func<double, double> round)
     {
@@ -947,7 +1066,7 @@ internal static class ScalarFunctions
     /// A SQL/JSON path in lax mode: $ is the document, .name and ."quoted name" select a member, [n] selects an element, and a
     /// negative index counts from the end. Wildcards and filters are not supported.
     /// </summary>
-    private static List<object> JsonPath(string path)
+    internal static List<object> JsonPath(string path)
     {
         var text = path.Trim();
         if (!text.StartsWith('$'))
@@ -1009,9 +1128,9 @@ internal static class ScalarFunctions
         return segments;
     }
 
-    private static JsonNode? JsonRoot(object document) => JsonValues.Parse(document);
+    internal static JsonNode? JsonRoot(object document) => JsonValues.Parse(document);
 
-    private static JsonNode? JsonNavigate(JsonNode? root, List<object> path)
+    internal static JsonNode? JsonNavigate(JsonNode? root, List<object> path)
     {
         var node = root;
         foreach (var segment in path)
@@ -1043,7 +1162,7 @@ internal static class ScalarFunctions
     }
 
     /// <summary>A stored value as a JSON node: numbers and text keep their type, NULL becomes JSON null.</summary>
-    private static JsonNode? ToJsonNode(object? value) => value switch
+    internal static JsonNode? ToJsonNode(object? value) => value switch
     {
         null => null,
         long l => JsonValue.Create(l),
