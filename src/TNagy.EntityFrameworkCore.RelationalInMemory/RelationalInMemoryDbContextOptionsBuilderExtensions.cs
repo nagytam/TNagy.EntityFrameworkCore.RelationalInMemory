@@ -53,4 +53,84 @@ public static class RelationalInMemoryDbContextOptionsBuilderExtensions
         where TContext : DbContext
         => (DbContextOptionsBuilder<TContext>)UseRelationalInMemory(
             (DbContextOptionsBuilder)optionsBuilder, databaseName, enforceForeignKeys, compatibility);
+
+    /// <summary>
+    /// Simulates a busy database by adding latency to the statements and commits of the context.
+    /// Call it after <c>UseRelationalInMemory()</c>. Calling it again replaces the earlier simulation.
+    /// </summary>
+    /// <param name="optionsBuilder">The options builder.</param>
+    /// <param name="queryDelay">The delay added to each read statement.</param>
+    /// <param name="writeDelay">The delay added to each write statement, including DDL.</param>
+    /// <param name="commitDelay">The delay added to each transaction commit.</param>
+    /// <param name="jitter">The relative random variation of each delay, from 0 to 1.</param>
+    /// <param name="seed">The seed of the jitter, for repeatable delays.</param>
+    /// <exception cref="InvalidOperationException"><c>UseRelationalInMemory()</c> was not called first.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">A delay is negative, or the jitter is outside 0 to 1.</exception>
+    /// <seealso cref="BusyDatabaseSimulation"/>
+    public static DbContextOptionsBuilder SimulateBusyDatabase(
+        this DbContextOptionsBuilder optionsBuilder,
+        TimeSpan queryDelay = default,
+        TimeSpan writeDelay = default,
+        TimeSpan commitDelay = default,
+        double jitter = 0,
+        int? seed = null)
+    {
+        ArgumentNullException.ThrowIfNull(optionsBuilder);
+
+        var extension = optionsBuilder.Options.FindExtension<RelationalInMemoryOptionsExtension>()
+            ?? throw new InvalidOperationException("Call UseRelationalInMemory() before SimulateBusyDatabase().");
+        var simulation = new BusyDatabaseSimulation(queryDelay, writeDelay, commitDelay, jitter, seed);
+        ((IDbContextOptionsBuilderInfrastructure)optionsBuilder).AddOrUpdateExtension(extension.WithBusyDatabase(simulation));
+
+        return optionsBuilder;
+    }
+
+    /// <summary>
+    /// Simulates a full disk: writes and commits fail with a <see cref="RelationalInMemoryErrorCode.DiskFull"/> error.
+    /// Call it after <c>UseRelationalInMemory()</c>. The simulation is reachable afterwards as
+    /// <c>options.FindExtension&lt;RelationalInMemoryOptionsExtension&gt;().DiskFull</c>, where <c>Fill()</c> and <c>Free()</c> change the disk state.
+    /// </summary>
+    /// <param name="optionsBuilder">The options builder.</param>
+    /// <param name="writesBeforeFull">How many writes succeed before the disk fills. Null means it fills only when <c>Fill()</c> is called.</param>
+    /// <param name="full">Whether the disk starts full.</param>
+    /// <exception cref="InvalidOperationException"><c>UseRelationalInMemory()</c> was not called first.</exception>
+    /// <seealso cref="DiskFullSimulation"/>
+    public static DbContextOptionsBuilder SimulateDiskFull(
+        this DbContextOptionsBuilder optionsBuilder,
+        int? writesBeforeFull = null,
+        bool full = false)
+    {
+        ArgumentNullException.ThrowIfNull(optionsBuilder);
+
+        var extension = optionsBuilder.Options.FindExtension<RelationalInMemoryOptionsExtension>()
+            ?? throw new InvalidOperationException("Call UseRelationalInMemory() before SimulateDiskFull().");
+        var simulation = new DiskFullSimulation(writesBeforeFull, full);
+        ((IDbContextOptionsBuilderInfrastructure)optionsBuilder).AddOrUpdateExtension(extension.WithDiskFull(simulation));
+
+        return optionsBuilder;
+    }
+
+    /// <summary>
+    /// Generic overload of <see cref="SimulateDiskFull(DbContextOptionsBuilder, int?, bool)"/>.
+    /// </summary>
+    public static DbContextOptionsBuilder<TContext> SimulateDiskFull<TContext>(
+        this DbContextOptionsBuilder<TContext> optionsBuilder,
+        int? writesBeforeFull = null,
+        bool full = false)
+        where TContext : DbContext
+        => (DbContextOptionsBuilder<TContext>)SimulateDiskFull((DbContextOptionsBuilder)optionsBuilder, writesBeforeFull, full);
+
+    /// <summary>
+    /// Generic overload of <see cref="SimulateBusyDatabase(DbContextOptionsBuilder, TimeSpan, TimeSpan, TimeSpan, double, int?)"/>.
+    /// </summary>
+    public static DbContextOptionsBuilder<TContext> SimulateBusyDatabase<TContext>(
+        this DbContextOptionsBuilder<TContext> optionsBuilder,
+        TimeSpan queryDelay = default,
+        TimeSpan writeDelay = default,
+        TimeSpan commitDelay = default,
+        double jitter = 0,
+        int? seed = null)
+        where TContext : DbContext
+        => (DbContextOptionsBuilder<TContext>)SimulateBusyDatabase(
+            (DbContextOptionsBuilder)optionsBuilder, queryDelay, writeDelay, commitDelay, jitter, seed);
 }

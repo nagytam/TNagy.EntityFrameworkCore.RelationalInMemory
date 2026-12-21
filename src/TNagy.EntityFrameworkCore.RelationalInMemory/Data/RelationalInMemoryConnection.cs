@@ -10,15 +10,30 @@ public sealed class RelationalInMemoryConnection : DbConnection
     private readonly InMemoryDatabase _database;
     private readonly bool _foreignKeys;
     private readonly RelationalInMemoryCompatibility _compatibility;
+    private readonly BusyDatabaseSimulation? _busyDatabase;
+    private readonly DiskFullSimulation? _diskFull;
     private InMemorySession? _session;
     private ConnectionState _state = ConnectionState.Closed;
 
-    internal RelationalInMemoryConnection(InMemoryDatabase database, bool foreignKeys, RelationalInMemoryCompatibility compatibility)
+    internal RelationalInMemoryConnection(
+        InMemoryDatabase database,
+        bool foreignKeys,
+        RelationalInMemoryCompatibility compatibility,
+        BusyDatabaseSimulation? busyDatabase = null,
+        DiskFullSimulation? diskFull = null)
     {
         _database = database;
         _foreignKeys = foreignKeys;
         _compatibility = compatibility;
+        _busyDatabase = busyDatabase;
+        _diskFull = diskFull;
     }
+
+    /// <summary>The busy-database simulation applied to this connection's statements and commits, or null.</summary>
+    internal BusyDatabaseSimulation? BusyDatabase => _busyDatabase;
+
+    /// <summary>The full-disk simulation that decides whether writes and commits fail, or null.</summary>
+    internal DiskFullSimulation? DiskFull => _diskFull;
 
     /// <summary>The database whose SQL dialect this connection emulates.</summary>
     public RelationalInMemoryCompatibility Compatibility => _compatibility;
@@ -135,6 +150,47 @@ public sealed class RelationalInMemoryTransaction : DbTransaction
     public override void Commit()
     {
         EnsureActive();
+        if (_connection.BusyDatabase is { } simulation)
+        {
+            BusyDatabaseSimulation.Pause(simulation.CommitDelayWithJitter());
+        }
+
+        CompleteCommit();
+    }
+
+    /// <inheritdoc />
+    public override async Task CommitAsync(CancellationToken cancellationToken = default)
+    {
+        EnsureActive();
+        cancellationToken.ThrowIfCancellationRequested();
+        if (_connection.BusyDatabase is { } simulation)
+        {
+            await BusyDatabaseSimulation.PauseAsync(simulation.CommitDelayWithJitter(), cancellationToken).ConfigureAwait(false);
+        }
+
+        CompleteCommit();
+    }
+
+    private void CompleteCommit()
+    {
+        if (_connection.DiskFull?.CheckCommit(_connection.Compatibility) is { } error)
+        {
+            // As a real database does, a commit that cannot reach the disk rolls the transaction back.
+            try
+            {
+                if (_connection.Session.InTransaction)
+                {
+                    _connection.Session.Rollback();
+                }
+            }
+            finally
+            {
+                _completed = true;
+            }
+
+            throw error;
+        }
+
         try
         {
             _connection.Session.Commit();

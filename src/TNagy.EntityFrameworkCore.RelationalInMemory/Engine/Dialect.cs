@@ -229,6 +229,7 @@ internal static class Dialect
                 RelationalInMemoryErrorCode.LockTimeout => (5, "HY000"),
                 RelationalInMemoryErrorCode.WriteConflict => (5, "HY000"),
                 RelationalInMemoryErrorCode.InvalidValue => (19, "HY000"),
+                RelationalInMemoryErrorCode.DiskFull => (13, "HY000"),
                 _ => (1, "HY000"),
             },
             RelationalInMemoryCompatibility.SqlServer => code switch
@@ -243,6 +244,7 @@ internal static class Dialect
                 RelationalInMemoryErrorCode.LockTimeout => (1222, "40001"),
                 RelationalInMemoryErrorCode.WriteConflict => (3960, "40001"),
                 RelationalInMemoryErrorCode.InvalidValue => (8152, "22001"),
+                RelationalInMemoryErrorCode.DiskFull => (1105, "HY000"),
                 _ => (50000, "0A000"),
             },
             RelationalInMemoryCompatibility.PostgreSql => code switch
@@ -256,6 +258,7 @@ internal static class Dialect
                 RelationalInMemoryErrorCode.LockTimeout => (55, "55P03"),
                 RelationalInMemoryErrorCode.WriteConflict => (40001, "40001"),
                 RelationalInMemoryErrorCode.InvalidValue => (22001, "22001"),
+                RelationalInMemoryErrorCode.DiskFull => (53100, "53100"),
                 _ => (0, "0A000"),
             },
             RelationalInMemoryCompatibility.MySql or RelationalInMemoryCompatibility.MariaDb => code switch
@@ -269,6 +272,7 @@ internal static class Dialect
                 RelationalInMemoryErrorCode.LockTimeout => (1205, "HY000"),
                 RelationalInMemoryErrorCode.WriteConflict => (1213, "40001"),
                 RelationalInMemoryErrorCode.InvalidValue => (1406, "22001"),
+                RelationalInMemoryErrorCode.DiskFull => (1021, "HY000"),
                 _ => (1235, "42000"),
             },
             RelationalInMemoryCompatibility.Oracle => code switch
@@ -282,6 +286,7 @@ internal static class Dialect
                 RelationalInMemoryErrorCode.LockTimeout => (54, "61000"),
                 RelationalInMemoryErrorCode.WriteConflict => (8177, "72000"),
                 RelationalInMemoryErrorCode.InvalidValue => (12899, "72000"),
+                RelationalInMemoryErrorCode.DiskFull => (1653, "72000"),
                 _ => (3001, "0A000"),
             },
             _ => code switch
@@ -295,6 +300,7 @@ internal static class Dialect
                 RelationalInMemoryErrorCode.LockTimeout => (-913, "40001"),
                 RelationalInMemoryErrorCode.WriteConflict => (-911, "40001"),
                 RelationalInMemoryErrorCode.InvalidValue => (-302, "22001"),
+                RelationalInMemoryErrorCode.DiskFull => (-289, "57011"),
                 _ => (-4471, "0A000"),
             },
         };

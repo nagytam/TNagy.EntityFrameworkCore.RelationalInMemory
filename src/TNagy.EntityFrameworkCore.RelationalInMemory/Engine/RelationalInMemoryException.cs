@@ -38,6 +38,9 @@ public enum RelationalInMemoryErrorCode
 
     /// <summary>A value does not match the column type, or an operation has an invalid argument.</summary>
     InvalidValue = 11,
+
+    /// <summary>The disk is full, so the database cannot store the write or the commit. Raised by <see cref="DiskFullSimulation"/>.</summary>
+    DiskFull = 12,
 }
 
 /// <summary>An error raised by the in-memory engine. Derives from <see cref="DbException"/> so EF Core wraps it in <c>DbUpdateException</c>.</summary>

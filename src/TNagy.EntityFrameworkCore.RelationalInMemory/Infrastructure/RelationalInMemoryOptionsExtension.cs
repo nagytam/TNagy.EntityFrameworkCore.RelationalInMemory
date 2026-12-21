@@ -36,6 +36,8 @@ public sealed class RelationalInMemoryOptionsExtension : RelationalOptionsExtens
         EnforceForeignKeys = copy.EnforceForeignKeys;
         Compatibility = copy.Compatibility;
         Anonymous = copy.Anonymous;
+        BusyDatabase = copy.BusyDatabase;
+        DiskFull = copy.DiskFull;
     }
 
     /// <summary>The name of the in-memory database.</summary>
@@ -46,6 +48,30 @@ public sealed class RelationalInMemoryOptionsExtension : RelationalOptionsExtens
 
     /// <summary>The database whose SQL dialect, types and rules the provider emulates.</summary>
     public RelationalInMemoryCompatibility Compatibility { get; }
+
+    /// <summary>The latency added to statements and commits to simulate a busy database. Null when there is none.</summary>
+    public BusyDatabaseSimulation? BusyDatabase { get; private set; }
+
+    /// <summary>
+    /// Returns a copy of these options that uses the given busy-database simulation. Pass null to remove it.
+    /// </summary>
+    internal RelationalInMemoryOptionsExtension WithBusyDatabase(BusyDatabaseSimulation? simulation)
+    {
+        var copy = (RelationalInMemoryOptionsExtension)Clone();
+        copy.BusyDatabase = simulation;
+        return copy;
+    }
+
+    /// <summary>The full-disk simulation: writes and commits fail while the disk is full. Null when there is none.</summary>
+    public DiskFullSimulation? DiskFull { get; private set; }
+
+    /// <summary>Returns a copy of these options that uses the given full-disk simulation. Pass null to remove it.</summary>
+    internal RelationalInMemoryOptionsExtension WithDiskFull(DiskFullSimulation? simulation)
+    {
+        var copy = (RelationalInMemoryOptionsExtension)Clone();
+        copy.DiskFull = simulation;
+        return copy;
+    }
 
     /// <summary>The database of an unnamed configuration, owned by these options. Null for named databases.</summary>
     internal InMemoryDatabase? Anonymous { get; }
@@ -95,6 +121,8 @@ public sealed class RelationalInMemoryOptionsExtension : RelationalOptionsExtens
             debugInfo["RelationalInMemory:DatabaseName"] = Extension.DatabaseName;
             debugInfo["RelationalInMemory:EnforceForeignKeys"] = Extension.EnforceForeignKeys.ToString();
             debugInfo["RelationalInMemory:Compatibility"] = Extension.Compatibility.ToString();
+            debugInfo["RelationalInMemory:BusyDatabase"] = Extension.BusyDatabase is null ? "off" : "on";
+            debugInfo["RelationalInMemory:DiskFull"] = Extension.DiskFull is null ? "off" : "on";
         }
     }
 }
