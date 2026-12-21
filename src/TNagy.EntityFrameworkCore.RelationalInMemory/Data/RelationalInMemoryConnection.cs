@@ -12,6 +12,7 @@ public sealed class RelationalInMemoryConnection : DbConnection
     private readonly RelationalInMemoryCompatibility _compatibility;
     private readonly BusyDatabaseSimulation? _busyDatabase;
     private readonly DiskFullSimulation? _diskFull;
+    private readonly ExcessiveStatementCheck? _statementCheck;
     private InMemorySession? _session;
     private ConnectionState _state = ConnectionState.Closed;
 
@@ -20,14 +21,19 @@ public sealed class RelationalInMemoryConnection : DbConnection
         bool foreignKeys,
         RelationalInMemoryCompatibility compatibility,
         BusyDatabaseSimulation? busyDatabase = null,
-        DiskFullSimulation? diskFull = null)
+        DiskFullSimulation? diskFull = null,
+        ExcessiveStatementCheck? statementCheck = null)
     {
         _database = database;
         _foreignKeys = foreignKeys;
         _compatibility = compatibility;
         _busyDatabase = busyDatabase;
         _diskFull = diskFull;
+        _statementCheck = statementCheck;
     }
+
+    /// <summary>The check that limits statements, repetitions, rows and duration, or null.</summary>
+    internal ExcessiveStatementCheck? StatementCheck => _statementCheck;
 
     /// <summary>The busy-database simulation applied to this connection's statements and commits, or null.</summary>
     internal BusyDatabaseSimulation? BusyDatabase => _busyDatabase;

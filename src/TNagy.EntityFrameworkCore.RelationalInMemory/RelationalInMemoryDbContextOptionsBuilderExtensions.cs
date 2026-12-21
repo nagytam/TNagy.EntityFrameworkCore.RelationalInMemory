@@ -121,6 +121,61 @@ public static class RelationalInMemoryDbContextOptionsBuilderExtensions
         => (DbContextOptionsBuilder<TContext>)SimulateDiskFull((DbContextOptionsBuilder)optionsBuilder, writesBeforeFull, full);
 
     /// <summary>
+    /// Checks the statements of the context for excessive database activity: too many statements in a time window,
+    /// the same statement repeated (an N+1 query), too many rows from one statement, or a statement that takes too long.
+    /// Call it after <c>UseRelationalInMemory()</c>. Calling it again replaces the earlier check. The check is reachable
+    /// afterwards as <c>options.FindExtension&lt;RelationalInMemoryOptionsExtension&gt;().StatementCheck</c>.
+    /// </summary>
+    /// <param name="optionsBuilder">The options builder.</param>
+    /// <param name="maxStatements">The most statements allowed in one window. Null means no limit.</param>
+    /// <param name="window">The length of the sliding window. Defaults to one minute.</param>
+    /// <param name="maxRepeatedStatements">The most times one SQL text may run in one window. Null means no limit.</param>
+    /// <param name="maxRowsPerStatement">The most rows one statement may return or affect. Null means no limit.</param>
+    /// <param name="maxStatementDuration">The longest one statement may take, including simulated delays. Null means no limit.</param>
+    /// <param name="mode">Throw on a violation (the default), or only record it.</param>
+    /// <param name="timeProvider">The clock for the window. Defaults to the system clock.</param>
+    /// <exception cref="InvalidOperationException"><c>UseRelationalInMemory()</c> was not called first.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">A limit or the window is out of range.</exception>
+    /// <seealso cref="ExcessiveStatementCheck"/>
+    public static DbContextOptionsBuilder CheckExcessiveStatements(
+        this DbContextOptionsBuilder optionsBuilder,
+        int? maxStatements = null,
+        TimeSpan? window = null,
+        int? maxRepeatedStatements = null,
+        int? maxRowsPerStatement = null,
+        TimeSpan? maxStatementDuration = null,
+        StatementCheckMode mode = StatementCheckMode.Throw,
+        TimeProvider? timeProvider = null)
+    {
+        ArgumentNullException.ThrowIfNull(optionsBuilder);
+
+        var extension = optionsBuilder.Options.FindExtension<RelationalInMemoryOptionsExtension>()
+            ?? throw new InvalidOperationException("Call UseRelationalInMemory() before CheckExcessiveStatements().");
+        var check = new ExcessiveStatementCheck(
+            maxStatements, window, maxRepeatedStatements, maxRowsPerStatement, maxStatementDuration, mode, timeProvider);
+        ((IDbContextOptionsBuilderInfrastructure)optionsBuilder).AddOrUpdateExtension(extension.WithStatementCheck(check));
+
+        return optionsBuilder;
+    }
+
+    /// <summary>
+    /// Generic overload of <see cref="CheckExcessiveStatements(DbContextOptionsBuilder, int?, TimeSpan?, int?, int?, TimeSpan?, StatementCheckMode, TimeProvider?)"/>.
+    /// </summary>
+    public static DbContextOptionsBuilder<TContext> CheckExcessiveStatements<TContext>(
+        this DbContextOptionsBuilder<TContext> optionsBuilder,
+        int? maxStatements = null,
+        TimeSpan? window = null,
+        int? maxRepeatedStatements = null,
+        int? maxRowsPerStatement = null,
+        TimeSpan? maxStatementDuration = null,
+        StatementCheckMode mode = StatementCheckMode.Throw,
+        TimeProvider? timeProvider = null)
+        where TContext : DbContext
+        => (DbContextOptionsBuilder<TContext>)CheckExcessiveStatements(
+            (DbContextOptionsBuilder)optionsBuilder, maxStatements, window, maxRepeatedStatements,
+            maxRowsPerStatement, maxStatementDuration, mode, timeProvider);
+
+    /// <summary>
     /// Generic overload of <see cref="SimulateBusyDatabase(DbContextOptionsBuilder, TimeSpan, TimeSpan, TimeSpan, double, int?)"/>.
     /// </summary>
     public static DbContextOptionsBuilder<TContext> SimulateBusyDatabase<TContext>(

@@ -38,6 +38,7 @@ public sealed class RelationalInMemoryOptionsExtension : RelationalOptionsExtens
         Anonymous = copy.Anonymous;
         BusyDatabase = copy.BusyDatabase;
         DiskFull = copy.DiskFull;
+        StatementCheck = copy.StatementCheck;
     }
 
     /// <summary>The name of the in-memory database.</summary>
@@ -70,6 +71,17 @@ public sealed class RelationalInMemoryOptionsExtension : RelationalOptionsExtens
     {
         var copy = (RelationalInMemoryOptionsExtension)Clone();
         copy.DiskFull = simulation;
+        return copy;
+    }
+
+    /// <summary>The excessive-statement check: limits on statement counts, repeats, rows and duration. Null when there is none.</summary>
+    public ExcessiveStatementCheck? StatementCheck { get; private set; }
+
+    /// <summary>Returns a copy of these options that uses the given excessive-statement check. Pass null to remove it.</summary>
+    internal RelationalInMemoryOptionsExtension WithStatementCheck(ExcessiveStatementCheck? check)
+    {
+        var copy = (RelationalInMemoryOptionsExtension)Clone();
+        copy.StatementCheck = check;
         return copy;
     }
 
@@ -123,6 +135,7 @@ public sealed class RelationalInMemoryOptionsExtension : RelationalOptionsExtens
             debugInfo["RelationalInMemory:Compatibility"] = Extension.Compatibility.ToString();
             debugInfo["RelationalInMemory:BusyDatabase"] = Extension.BusyDatabase is null ? "off" : "on";
             debugInfo["RelationalInMemory:DiskFull"] = Extension.DiskFull is null ? "off" : "on";
+            debugInfo["RelationalInMemory:StatementCheck"] = Extension.StatementCheck is null ? "off" : "on";
         }
     }
 }
