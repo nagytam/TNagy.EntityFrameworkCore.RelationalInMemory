@@ -298,6 +298,7 @@ internal sealed class Executor : ISubqueryRunner
             : s.Columns.Count == 0
             ? Enumerable.Range(0, def.Columns.Count).ToArray()
             : s.Columns.Select(c => ColumnIndex(def, c)).ToArray();
+        var listedColumns = new HashSet<int>(targets);
 
         var constant = new EvalContext(new Scope([]), EvalContext.NoRow, _parameters, this);
         var inserted = new List<object?[]>();
@@ -311,6 +312,15 @@ internal sealed class Executor : ISubqueryRunner
             }
 
             var row = new object?[def.Columns.Count];
+            // A column the statement does not list takes its database default, if it has one; otherwise it is NULL.
+            for (var i = 0; i < def.Columns.Count; i++)
+            {
+                if (!listedColumns.Contains(i) && def.Columns[i].Default is { } defaultExpr)
+                {
+                    row[i] = SqlValue.Coerce(Evaluator.Eval(defaultExpr, constant), def.Columns[i].Affinity, def.Columns[i].Name, def.Columns[i].MaxLength);
+                }
+            }
+
             for (var i = 0; i < targets.Length; i++)
             {
                 var column = def.Columns[targets[i]];
