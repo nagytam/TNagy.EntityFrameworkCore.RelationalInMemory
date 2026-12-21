@@ -77,6 +77,9 @@ weakens that signal in four ways:
 4. **Fast feedback without infrastructure.** No Docker, no database server and no network. An agent
    can run the full suite in its own sandbox after every edit, which keeps the feedback loop short.
 
+Ten of the scenarios in [`docs/PROVIDER-COMPARISON.md`](docs/PROVIDER-COMPARISON.md) pass here and
+fail on the InMemory provider, including the constraint, transaction and raw SQL cases.
+
 ### Use it for
 
 - Unit and integration tests of services that depend on relational rules.
