@@ -9,12 +9,14 @@ namespace TNagy.EntityFrameworkCore.RelationalInMemory.Engine;
 internal sealed class InMemorySession : IDisposable
 {
     private readonly InMemoryDatabase _database;
+    private readonly RelationalInMemoryCompatibility _compatibility;
     private Transaction? _transaction;
 
-    public InMemorySession(InMemoryDatabase database, bool foreignKeys)
+    public InMemorySession(InMemoryDatabase database, bool foreignKeys, RelationalInMemoryCompatibility compatibility)
     {
         _database = database;
         ForeignKeys = foreignKeys;
+        _compatibility = compatibility;
     }
 
     public bool ForeignKeys { get; set; }
@@ -24,7 +26,20 @@ internal sealed class InMemorySession : IDisposable
     /// <summary>Parses and runs one statement with the given parameters (names without a prefix).</summary>
     public QueryResult Execute(string sql, IReadOnlyDictionary<string, object?> parameters)
     {
-        var statement = Parser.ParseStatement(sql);
+        using var dialect = DialectScope.Enter(_compatibility);
+        try
+        {
+            return ExecuteStatement(sql, parameters);
+        }
+        catch (RelationalInMemoryException exception)
+        {
+            throw exception.InDialect(_compatibility);
+        }
+    }
+
+    private QueryResult ExecuteStatement(string sql, IReadOnlyDictionary<string, object?> parameters)
+    {
+        var statement = Parser.ParseStatement(sql, _compatibility);
         switch (statement)
         {
             case TransactionStmt transaction:
@@ -36,7 +51,7 @@ internal sealed class InMemorySession : IDisposable
                     return new QueryResult(["foreign_keys"], [[ForeignKeys ? 1L : 0L]], 0);
                 }
 
-                // As in SQLite, the setting cannot change inside a transaction: the statement is a no-op there.
+                // The setting cannot change inside a transaction: the statement is a no-op there.
                 if (!InTransaction)
                 {
                     ForeignKeys = Truthy(pragma.Value);
@@ -71,6 +86,10 @@ internal sealed class InMemorySession : IDisposable
             {
                 _database.Publish(transaction.Base, transaction.Working);
             }
+        }
+        catch (RelationalInMemoryException exception)
+        {
+            throw exception.InDialect(_compatibility);
         }
         finally
         {
@@ -119,14 +138,14 @@ internal sealed class InMemorySession : IDisposable
         var objects = new List<SchemaObject>();
         foreach (var table in tables)
         {
-            objects.Add(new SchemaObject("table", table.Def.Name, Ddl.CreateTable(table.Def)));
+            objects.Add(new SchemaObject("table", table.Def.Name, Ddl.CreateTable(table.Def, _compatibility)));
         }
 
         foreach (var table in tables)
         {
             foreach (var index in table.Def.Indexes)
             {
-                objects.Add(new SchemaObject("index", index.Name, Ddl.CreateIndex(table.Def.Name, index)));
+                objects.Add(new SchemaObject("index", index.Name, Ddl.CreateIndex(table.Def.Name, index, _compatibility)));
             }
         }
 

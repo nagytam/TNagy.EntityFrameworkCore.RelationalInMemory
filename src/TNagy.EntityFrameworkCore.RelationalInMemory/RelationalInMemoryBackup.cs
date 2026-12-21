@@ -91,7 +91,7 @@ internal static class RelationalInMemoryBackup
 
         using var command = connection.CreateCommand();
         command.Transaction = tx;
-        command.CommandText = $"SELECT * FROM {Quote(table)}";
+        command.CommandText = $"SELECT * FROM {Quote(connection, table)}";
         using (var reader = command.ExecuteReader())
         {
             while (reader.Read())
@@ -303,7 +303,7 @@ internal static class RelationalInMemoryBackup
 
         using var command = connection.CreateCommand();
         command.Transaction = tx;
-        command.CommandText = $"INSERT INTO {Quote(table)} ({string.Join(", ", names.Select(Quote))}) VALUES ({string.Join(", ", names.Select((_, i) => "@p" + i))})";
+        command.CommandText = $"INSERT INTO {Quote(connection, table)} ({string.Join(", ", names.Select(n => Quote(connection, n)))}) VALUES ({string.Join(", ", names.Select((_, i) => "@p" + i))})";
         for (var i = 0; i < values.Count; i++)
         {
             var parameter = command.CreateParameter();
@@ -409,7 +409,7 @@ internal static class RelationalInMemoryBackup
     {
         foreach (var table in session.SchemaObjects().Where(o => o.Type == "table"))
         {
-            ExecuteNonQuery(connection, tx, $"DELETE FROM {Quote(table.Name)}");
+            ExecuteNonQuery(connection, tx, $"DELETE FROM {Quote(connection, table.Name)}");
         }
     }
 
@@ -443,5 +443,7 @@ internal static class RelationalInMemoryBackup
         return rows;
     }
 
-    private static string Quote(string identifier) => "\"" + identifier.Replace("\"", "\"\"") + "\"";
+    /// <summary>Quotes an identifier the way the connection's emulated dialect does.</summary>
+    private static string Quote(DbConnection connection, string identifier) =>
+        Dialect.Quote(connection is RelationalInMemoryConnection emulated ? emulated.Compatibility : RelationalInMemoryCompatibility.PostgreSql, identifier);
 }

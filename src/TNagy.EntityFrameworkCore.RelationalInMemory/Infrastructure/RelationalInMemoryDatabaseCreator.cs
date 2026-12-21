@@ -112,20 +112,22 @@ public sealed class RelationalInMemoryDatabaseCreator : RelationalDatabaseCreato
     {
         // The schema is built from the design-time model: the read-optimized runtime model does not keep check constraints.
         var model = Dependencies.CurrentContext.Context.GetService<IDesignTimeModel>().Model;
-        return BuildDefinitions(model.GetRelationalModel());
+        return BuildDefinitions(model.GetRelationalModel(), _options.Compatibility);
     }
 
     /// <summary>Translates the relational model into engine table definitions.</summary>
-    internal static IReadOnlyList<TableDef> BuildDefinitions(IRelationalModel model) =>
-        model.Tables.Select(BuildTable).ToList();
+    internal static IReadOnlyList<TableDef> BuildDefinitions(IRelationalModel model, RelationalInMemoryCompatibility compatibility) =>
+        model.Tables.Select(table => BuildTable(table, compatibility)).ToList();
 
-    private static TableDef BuildTable(ITable table)
+    private static TableDef BuildTable(ITable table, RelationalInMemoryCompatibility compatibility)
     {
         var columns = table.Columns.Select(column => new ColumnDef(
             column.Name,
-            AffinityOf(column.StoreType),
+            StoreTypes.AffinityOf(column.StoreType),
             NotNull: !column.IsNullable,
-            Autoincrement: IsAutoincrement(table, column))).ToList();
+            Autoincrement: IsAutoincrement(table, column),
+            StoreType: column.StoreType,
+            MaxLength: StoreTypes.MaxLengthOf(column.StoreType))).ToList();
 
         var primaryKey = table.PrimaryKey?.Columns.Select(c => c.Name).ToArray();
 
@@ -137,7 +139,7 @@ public sealed class RelationalInMemoryDatabaseCreator : RelationalDatabaseCreato
 
         var checks = table.CheckConstraints.Select(check => new CheckDef(check.Name!, check.Sql)
         {
-            Expression = Parser.ParseExpression(check.Sql),
+            Expression = Parser.ParseExpression(check.Sql, compatibility),
         }).ToList();
 
         var indexes = new List<IndexDef>();
@@ -150,7 +152,7 @@ public sealed class RelationalInMemoryDatabaseCreator : RelationalDatabaseCreato
         {
             indexes.Add(new IndexDef(index.Name!, index.Columns.Select(c => c.Name).ToArray(), index.IsUnique, index.Filter)
             {
-                Filter = index.Filter is null ? null : Parser.ParseExpression(index.Filter),
+                Filter = index.Filter is null ? null : Parser.ParseExpression(index.Filter, compatibility),
             });
         }
 
@@ -160,17 +162,8 @@ public sealed class RelationalInMemoryDatabaseCreator : RelationalDatabaseCreato
     private static bool IsAutoincrement(ITable table, IColumn column) =>
         table.PrimaryKey is { Columns.Count: 1 } pk
         && pk.Columns.Contains(column)
-        && AffinityOf(column.StoreType) == ColumnAffinity.Integer
+        && StoreTypes.AffinityOf(column.StoreType) == ColumnAffinity.Integer
         && column.PropertyMappings.Any(m => m.Property.ValueGenerated == ValueGenerated.OnAdd);
-
-    private static ColumnAffinity AffinityOf(string storeType)
-    {
-        var type = storeType.ToUpperInvariant();
-        if (type.Contains("INT")) return ColumnAffinity.Integer;
-        if (type.Contains("BLOB")) return ColumnAffinity.Blob;
-        if (type.Contains("REAL") || type.Contains("FLOA") || type.Contains("DOUB")) return ColumnAffinity.Real;
-        return ColumnAffinity.Text;
-    }
 
     private static ReferentialAction ActionOf(MigrationsReferentialAction action) => action switch
     {

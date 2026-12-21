@@ -2,56 +2,66 @@ using System.Text;
 
 namespace TNagy.EntityFrameworkCore.RelationalInMemory.Engine;
 
-/// <summary>Writes the DDL that recreates a table or index. The engine's own parser reads it back.</summary>
+/// <summary>
+/// Writes the DDL that recreates a table or index in the emulated dialect. The engine's own parser reads it back,
+/// so a backup restores by running it.
+/// </summary>
 internal static class Ddl
 {
-    public static string CreateTable(TableDef def)
+    public static string CreateTable(TableDef def, RelationalInMemoryCompatibility compatibility)
     {
         var parts = new List<string>();
+
+        // SQLite allows AUTOINCREMENT only on an INTEGER PRIMARY KEY column, written inline on that column.
+        var inlinePrimaryKey = compatibility == RelationalInMemoryCompatibility.Sqlite
+            && def.PrimaryKey is [var only] && def.Columns.Any(c => c.Autoincrement && c.Name == only)
+            ? only
+            : null;
+
         foreach (var column in def.Columns)
         {
-            var part = new StringBuilder($"{Quote(column.Name)} {TypeName(column.Affinity)}");
+            var type = string.IsNullOrEmpty(column.StoreType)
+                ? Dialect.TypeName(compatibility, StoreKindOf(column.Affinity))
+                : column.StoreType;
+            var part = new StringBuilder($"{Quote(compatibility, column.Name)} {type}");
             if (column.NotNull)
             {
                 part.Append(" NOT NULL");
             }
 
-            var inlinePrimaryKey = column.Autoincrement && def.PrimaryKey is [var only] && only == column.Name;
-            if (inlinePrimaryKey)
+            if (column.Autoincrement && compatibility != RelationalInMemoryCompatibility.Sqlite)
             {
-                part.Append(" PRIMARY KEY");
+                part.Append(' ').Append(Dialect.IdentityClause(compatibility));
             }
-
-            if (column.Autoincrement)
+            else if (column.Autoincrement && column.Name == inlinePrimaryKey)
             {
-                part.Append(" AUTOINCREMENT");
+                part.Append(" PRIMARY KEY AUTOINCREMENT");
             }
 
             parts.Add(part.ToString());
         }
 
-        var inlinePk = def.Columns.Any(c => c.Autoincrement) && def.PrimaryKey is [var pkColumn]
-            && def.Columns.Any(c => c.Autoincrement && c.Name == pkColumn);
-        if (def.PrimaryKey is { Length: > 0 } primaryKey && !inlinePk)
+        if (def.PrimaryKey is { Length: > 0 } primaryKey && inlinePrimaryKey is null)
         {
-            parts.Add($"PRIMARY KEY ({Columns(primaryKey)})");
+            parts.Add($"PRIMARY KEY ({Columns(compatibility, primaryKey)})");
         }
 
         foreach (var fk in def.ForeignKeys)
         {
+            var action = ActionText(compatibility, fk.OnDelete);
             parts.Add(
-                $"FOREIGN KEY ({Columns(fk.Columns)}) REFERENCES {Quote(fk.PrincipalTable)} ({Columns(fk.PrincipalColumns)}) ON DELETE {ActionText(fk.OnDelete)}");
+                $"FOREIGN KEY ({Columns(compatibility, fk.Columns)}) REFERENCES {Quote(compatibility, fk.PrincipalTable)} ({Columns(compatibility, fk.PrincipalColumns)}){action}");
         }
 
         foreach (var check in def.Checks)
         {
-            parts.Add($"CONSTRAINT {Quote(check.Name)} CHECK ({check.Sql})");
+            parts.Add($"CONSTRAINT {Quote(compatibility, check.Name)} CHECK ({check.Sql})");
         }
 
-        return $"CREATE TABLE {Quote(def.Name)} ({string.Join(", ", parts)})";
+        return $"CREATE TABLE {Quote(compatibility, def.Name)} ({string.Join(", ", parts)})";
     }
 
-    public static string CreateIndex(string table, IndexDef index)
+    public static string CreateIndex(string table, IndexDef index, RelationalInMemoryCompatibility compatibility)
     {
         var sql = new StringBuilder("CREATE ");
         if (index.Unique)
@@ -59,7 +69,7 @@ internal static class Ddl
             sql.Append("UNIQUE ");
         }
 
-        sql.Append($"INDEX {Quote(index.Name)} ON {Quote(table)} ({Columns(index.Columns)})");
+        sql.Append($"INDEX {Quote(compatibility, index.Name)} ON {Quote(compatibility, table)} ({Columns(compatibility, index.Columns)})");
         if (index.FilterSql is not null)
         {
             sql.Append($" WHERE {index.FilterSql}");
@@ -68,23 +78,37 @@ internal static class Ddl
         return sql.ToString();
     }
 
-    private static string TypeName(ColumnAffinity affinity) => affinity switch
+    /// <summary>The storage kind of an affinity, used when a column was declared without a type.</summary>
+    private static StoreKind StoreKindOf(ColumnAffinity affinity) => affinity switch
     {
-        ColumnAffinity.Integer => "INTEGER",
-        ColumnAffinity.Real => "REAL",
-        ColumnAffinity.Blob => "BLOB",
-        _ => "TEXT",
+        ColumnAffinity.Integer => StoreKind.Int64,
+        ColumnAffinity.Real => StoreKind.Double,
+        ColumnAffinity.Blob => StoreKind.Binary,
+        _ => StoreKind.Text,
     };
 
-    private static string ActionText(ReferentialAction action) => action switch
+    /// <summary>The ON DELETE clause. Oracle has no NO ACTION or RESTRICT, so its default (no clause) is written.</summary>
+    private static string ActionText(RelationalInMemoryCompatibility compatibility, ReferentialAction action)
     {
-        ReferentialAction.Cascade => "CASCADE",
-        ReferentialAction.SetNull => "SET NULL",
-        ReferentialAction.Restrict => "RESTRICT",
-        _ => "NO ACTION",
-    };
+        var text = action switch
+        {
+            ReferentialAction.Cascade => "CASCADE",
+            ReferentialAction.SetNull => "SET NULL",
+            ReferentialAction.Restrict => compatibility == RelationalInMemoryCompatibility.SqlServer ? "NO ACTION" : "RESTRICT",
+            _ => "NO ACTION",
+        };
 
-    private static string Columns(IEnumerable<string> names) => string.Join(", ", names.Select(Quote));
+        if (compatibility == RelationalInMemoryCompatibility.Oracle && text == "NO ACTION")
+        {
+            return string.Empty;
+        }
 
-    private static string Quote(string identifier) => "\"" + identifier.Replace("\"", "\"\"") + "\"";
+        return $" ON DELETE {text}";
+    }
+
+    private static string Columns(RelationalInMemoryCompatibility compatibility, IEnumerable<string> names) =>
+        string.Join(", ", names.Select(n => Quote(compatibility, n)));
+
+    private static string Quote(RelationalInMemoryCompatibility compatibility, string identifier) =>
+        Dialect.Quote(compatibility, identifier);
 }

@@ -1,4 +1,5 @@
 using System.Data.Common;
+using TNagy.EntityFrameworkCore.RelationalInMemory.Engine;
 
 namespace TNagy.EntityFrameworkCore.RelationalInMemory;
 
@@ -42,6 +43,8 @@ public enum RelationalInMemoryErrorCode
 /// <summary>An error raised by the in-memory engine. Derives from <see cref="DbException"/> so EF Core wraps it in <c>DbUpdateException</c>.</summary>
 public class RelationalInMemoryException : DbException
 {
+    private RelationalInMemoryCompatibility _compatibility = RelationalInMemoryCompatibility.PostgreSql;
+
     /// <summary>Creates the exception.</summary>
     /// <param name="code">What kind of failure this is.</param>
     /// <param name="message">A description of the failure.</param>
@@ -54,6 +57,19 @@ public class RelationalInMemoryException : DbException
     /// <summary>The engine's error category.</summary>
     public RelationalInMemoryErrorCode Code { get; }
 
-    /// <inheritdoc />
-    public override int ErrorCode => (int)Code;
+    /// <summary>
+    /// The native error number of the emulated database, such as 2627 for a duplicate key in SQL Server or 1062 in MySQL.
+    /// The number depends on the <see cref="RelationalInMemoryCompatibility"/> of the connection that raised the error.
+    /// </summary>
+    public override int ErrorCode => Dialect.ErrorOf(_compatibility, Code).NativeNumber;
+
+    /// <summary>The standard SQLSTATE of the error, such as 23505 for a unique violation.</summary>
+    public override string SqlState => Dialect.ErrorOf(_compatibility, Code).SqlState;
+
+    /// <summary>Records the dialect of the connection that raised the error, and returns this exception.</summary>
+    internal RelationalInMemoryException InDialect(RelationalInMemoryCompatibility compatibility)
+    {
+        _compatibility = compatibility;
+        return this;
+    }
 }

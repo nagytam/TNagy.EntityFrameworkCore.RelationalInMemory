@@ -17,18 +17,34 @@ internal enum TokenKind
 
 internal readonly record struct Token(TokenKind Kind, string Text, object? Value, int Start, int End);
 
-/// <summary>Splits SQL text into tokens. Keywords are returned as <see cref="TokenKind.Word"/>.</summary>
+/// <summary>
+/// Splits SQL text into tokens, following the lexical rules of one emulated dialect: which character quotes an
+/// identifier, whether backslash escapes a character in a string, and whether an empty string is NULL.
+/// Keywords are returned as <see cref="TokenKind.Word"/>.
+/// </summary>
 internal sealed class Lexer
 {
     private static readonly string[] TwoCharSymbols = ["<=", ">=", "<>", "!=", "==", "||"];
 
     private readonly string _sql;
+    private readonly RelationalInMemoryCompatibility _compatibility;
     private int _pos;
 
-    public Lexer(string sql)
+    public Lexer(string sql, RelationalInMemoryCompatibility compatibility)
     {
         _sql = sql ?? throw new ArgumentNullException(nameof(sql));
+        _compatibility = compatibility;
     }
+
+    private bool IsMySqlFamily => _compatibility is RelationalInMemoryCompatibility.MySql or RelationalInMemoryCompatibility.MariaDb;
+
+    /// <summary>The character that quotes an identifier in this dialect.</summary>
+    private char IdentifierQuote => _compatibility switch
+    {
+        RelationalInMemoryCompatibility.SqlServer => '[',
+        _ when IsMySqlFamily => '`',
+        _ => '"',
+    };
 
     public List<Token> Tokenize()
     {
@@ -55,28 +71,55 @@ internal sealed class Lexer
         var start = _pos;
         var c = _sql[_pos];
 
-        if (c == '\'')
+        // N'text' is a national string in SQL Server, Oracle and Db2; it reads the same as 'text' here.
+        if ((c == 'N' || c == 'n') && _pos + 1 < _sql.Length && _sql[_pos + 1] == '\'')
         {
-            var text = ReadQuoted('\'');
-            return new Token(TokenKind.String, text, text, start, _pos);
+            _pos++;
+            return ReadString(start);
         }
 
-        if (c == '"' || c == '`')
+        if (c == '\'')
         {
-            var text = ReadQuoted(c);
+            return ReadString(start);
+        }
+
+        // In the MySQL family a double quote starts a string (ANSI_QUOTES is off); elsewhere it quotes an identifier.
+        if (c == '"' && IsMySqlFamily)
+        {
+            return ReadString(start, '"');
+        }
+
+        // SQL Server accepts double-quoted identifiers as well as [brackets] (QUOTED_IDENTIFIER is on by default).
+        if (c == '"' || c == IdentifierQuote)
+        {
+            var text = ReadIdentifier(c);
             return new Token(TokenKind.QuotedIdentifier, text, null, start, _pos);
         }
 
         if ((c == 'x' || c == 'X') && _pos + 1 < _sql.Length && _sql[_pos + 1] == '\'')
         {
             _pos++;
-            var hex = ReadQuoted('\'');
+            var hex = ReadQuoted('\'', backslashEscapes: false);
             return new Token(TokenKind.Blob, hex, Convert.FromHexString(hex), start, _pos);
+        }
+
+        // 0x... hexadecimal binary literal, as in SQL Server and MySQL.
+        if (c == '0' && _pos + 2 < _sql.Length && (_sql[_pos + 1] == 'x' || _sql[_pos + 1] == 'X') && Uri.IsHexDigit(_sql[_pos + 2]))
+        {
+            _pos += 2;
+            var hexStart = _pos;
+            while (_pos < _sql.Length && Uri.IsHexDigit(_sql[_pos]))
+            {
+                _pos++;
+            }
+
+            var hex = _sql[hexStart.._pos];
+            return new Token(TokenKind.Blob, hex, Convert.FromHexString(hex.Length % 2 == 0 ? hex : "0" + hex), start, _pos);
         }
 
         if (char.IsLetter(c) || c == '_')
         {
-            while (_pos < _sql.Length && (char.IsLetterOrDigit(_sql[_pos]) || _sql[_pos] == '_'))
+            while (_pos < _sql.Length && (char.IsLetterOrDigit(_sql[_pos]) || _sql[_pos] == '_' || _sql[_pos] == '$' || _sql[_pos] == '#'))
             {
                 _pos++;
             }
@@ -89,7 +132,7 @@ internal sealed class Lexer
             return ReadNumber(start);
         }
 
-        if ((c == '@' || c == ':' || c == '$') && _pos + 1 < _sql.Length && (char.IsLetter(_sql[_pos + 1]) || _sql[_pos + 1] == '_'))
+        if ((c == '@' || c == ':') && _pos + 1 < _sql.Length && (char.IsLetter(_sql[_pos + 1]) || _sql[_pos + 1] == '_'))
         {
             _pos++;
             while (_pos < _sql.Length && (char.IsLetterOrDigit(_sql[_pos]) || _sql[_pos] == '_'))
@@ -117,6 +160,46 @@ internal sealed class Lexer
         }
 
         throw Error($"Unexpected character '{c}'.", start);
+    }
+
+    /// <summary>A string literal. In Oracle an empty string is NULL; in MySQL a backslash escapes the next character.</summary>
+    private Token ReadString(int start, char quote = '\'')
+    {
+        var text = ReadQuoted(quote, backslashEscapes: IsMySqlFamily);
+        var value = _compatibility == RelationalInMemoryCompatibility.Oracle && text.Length == 0 ? null : (object)text;
+        return new Token(TokenKind.String, text, value, start, _pos);
+    }
+
+    private string ReadIdentifier(char open)
+    {
+        var close = open == '[' ? ']' : open;
+        var start = _pos;
+        _pos++;
+        var sb = new StringBuilder();
+        while (true)
+        {
+            if (_pos >= _sql.Length)
+            {
+                throw Error("Unterminated quoted identifier.", start);
+            }
+
+            var c = _sql[_pos];
+            if (c == close)
+            {
+                if (_pos + 1 < _sql.Length && _sql[_pos + 1] == close)
+                {
+                    sb.Append(close);
+                    _pos += 2;
+                    continue;
+                }
+
+                _pos++;
+                return sb.ToString();
+            }
+
+            sb.Append(c);
+            _pos++;
+        }
     }
 
     private Token ReadNumber(int start)
@@ -153,17 +236,16 @@ internal sealed class Lexer
         }
 
         var text = _sql[start.._pos];
-        object value = isReal
-            ? double.Parse(text, NumberStyles.Float, CultureInfo.InvariantCulture)
-            : long.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out var l)
-                ? l
-                : double.Parse(text, NumberStyles.Float, CultureInfo.InvariantCulture);
+        // Integers stay long: a conditional expression would convert them to double, which turns 7 / 2 into 3.5.
+        object value = isReal || !long.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out var l)
+            ? (object)double.Parse(text, NumberStyles.Float, CultureInfo.InvariantCulture)
+            : (object)l;
 
         return new Token(TokenKind.Number, text, value, start, _pos);
     }
 
     /// <summary>Reads a quoted run; a doubled quote character stands for one quote character.</summary>
-    private string ReadQuoted(char quote)
+    private string ReadQuoted(char quote, bool backslashEscapes)
     {
         var start = _pos;
         _pos++;
@@ -176,6 +258,20 @@ internal sealed class Lexer
             }
 
             var c = _sql[_pos];
+            if (backslashEscapes && c == '\\' && _pos + 1 < _sql.Length)
+            {
+                sb.Append(_sql[_pos + 1] switch
+                {
+                    'n' => '\n',
+                    'r' => '\r',
+                    't' => '\t',
+                    '0' => '\0',
+                    var other => other,
+                });
+                _pos += 2;
+                continue;
+            }
+
             if (c == quote)
             {
                 if (_pos + 1 < _sql.Length && _sql[_pos + 1] == quote)

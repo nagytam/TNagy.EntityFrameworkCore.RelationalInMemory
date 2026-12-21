@@ -34,8 +34,17 @@ internal enum ReferentialAction
     SetNull,
 }
 
-/// <summary>A column of a table.</summary>
-internal sealed record ColumnDef(string Name, ColumnAffinity Affinity, bool NotNull, bool Autoincrement);
+/// <summary>
+/// A column of a table. <see cref="StoreType"/> is the type as the dialect writes it (for example nvarchar(50));
+/// <see cref="MaxLength"/> is the length limit of a sized text type, or null when it is unbounded.
+/// </summary>
+internal sealed record ColumnDef(
+    string Name,
+    ColumnAffinity Affinity,
+    bool NotNull,
+    bool Autoincrement,
+    string StoreType = "",
+    int? MaxLength = null);
 
 /// <summary>A foreign key from this table's columns to the principal's columns.</summary>
 internal sealed record ForeignKeyDef(

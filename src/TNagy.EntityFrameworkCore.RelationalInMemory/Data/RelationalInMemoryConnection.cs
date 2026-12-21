@@ -9,20 +9,25 @@ public sealed class RelationalInMemoryConnection : DbConnection
 {
     private readonly InMemoryDatabase _database;
     private readonly bool _foreignKeys;
+    private readonly RelationalInMemoryCompatibility _compatibility;
     private InMemorySession? _session;
     private ConnectionState _state = ConnectionState.Closed;
 
-    internal RelationalInMemoryConnection(InMemoryDatabase database, bool foreignKeys)
+    internal RelationalInMemoryConnection(InMemoryDatabase database, bool foreignKeys, RelationalInMemoryCompatibility compatibility)
     {
         _database = database;
         _foreignKeys = foreignKeys;
+        _compatibility = compatibility;
     }
+
+    /// <summary>The database whose SQL dialect this connection emulates.</summary>
+    public RelationalInMemoryCompatibility Compatibility => _compatibility;
 
     /// <inheritdoc />
     [System.Diagnostics.CodeAnalysis.AllowNull]
     public override string ConnectionString
     {
-        get => $"Database={_database.Name};Foreign Keys={(_foreignKeys ? "True" : "False")}";
+        get => $"Database={_database.Name};Foreign Keys={(_foreignKeys ? "True" : "False")};Compatibility={_compatibility}";
         set
         {
             if (!string.IsNullOrEmpty(value) && value != ConnectionString)
@@ -63,7 +68,7 @@ public sealed class RelationalInMemoryConnection : DbConnection
             return;
         }
 
-        _session = new InMemorySession(_database, _foreignKeys);
+        _session = new InMemorySession(_database, _foreignKeys, _compatibility);
         _state = ConnectionState.Open;
     }
 

@@ -124,7 +124,14 @@ internal sealed class Executor : ISubqueryRunner
     {
         if (a is null || b is null)
         {
-            return a is null && b is null ? 0 : a is null ? -1 : 1;
+            if (a is null && b is null)
+            {
+                return 0;
+            }
+
+            // Where the dialect sorts NULL last, NULL is greater than every value.
+            var nullIsLowest = Dialect.NullsSortFirst(DialectScope.Current);
+            return (a is null) == nullIsLowest ? -1 : 1;
         }
 
         return SqlValue.Compare(a, b);
@@ -307,7 +314,7 @@ internal sealed class Executor : ISubqueryRunner
             for (var i = 0; i < targets.Length; i++)
             {
                 var column = def.Columns[targets[i]];
-                row[targets[i]] = SqlValue.Coerce(Evaluator.Eval(values[i], constant), column.Affinity, column.Name);
+                row[targets[i]] = SqlValue.Coerce(Evaluator.Eval(values[i], constant), column.Affinity, column.Name, column.MaxLength);
             }
 
             table.AssignSequence(row);
@@ -336,7 +343,7 @@ internal sealed class Executor : ISubqueryRunner
             {
                 var column = def.Columns[setColumns[k]];
                 var value = Evaluator.Eval(s.Sets[k].Value, context);
-                row[setColumns[k]] = SqlValue.Coerce(value, column.Affinity, column.Name);
+                row[setColumns[k]] = SqlValue.Coerce(value, column.Affinity, column.Name, column.MaxLength);
             }
 
             CheckRow(def, row);
@@ -778,7 +785,7 @@ internal sealed class Executor : ISubqueryRunner
         }
     }
 
-    /// <summary>The schema pragmas: table_info, index_list and foreign_key_list, with the column names SQLite uses.</summary>
+    /// <summary>The schema pragmas: table_info, index_list and foreign_key_list, with the column names those statements return.</summary>
     private QueryResult Introspect(string pragma, string tableName)
     {
         var table = _catalog.Get(tableName).Def;

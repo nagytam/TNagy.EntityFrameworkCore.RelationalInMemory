@@ -8,7 +8,7 @@ namespace TNagy.EntityFrameworkCore.RelationalInMemory.Tests;
 public abstract class DdlTestBase : RelationalInMemoryTestBase
 {
     protected TestDbContext EmptyContext(bool enforceForeignKeys = true) =>
-        new(OptionsFor(DatabaseName, enforceForeignKeys));
+        new(SqliteOptionsFor(DatabaseName, enforceForeignKeys));
 
     /// <summary>Runs the statement and returns the engine error code it failed with, or null when it succeeded.</summary>
     protected static RelationalInMemoryErrorCode? FailureOf(DbContext context, string sql)
@@ -266,8 +266,8 @@ public class DdlCompatibilityTests : DdlTestBase
         var targetName = $"{DatabaseName}-restored";
         try
         {
-            using var sourceCheck = new TestDbContext(OptionsFor(sourceName));
-            using (var source = new TestDbContext(OptionsFor(sourceName)))
+            using var sourceCheck = new TestDbContext(SqliteOptionsFor(sourceName));
+            using (var source = new TestDbContext(SqliteOptionsFor(sourceName)))
             {
                 source.Database.ExecuteSqlRaw(
                     """
@@ -294,7 +294,7 @@ public class DdlCompatibilityTests : DdlTestBase
                 source.Database.BackupToXml(_file);
             }
 
-            using var target = new TestDbContext(OptionsFor(targetName));
+            using var target = new TestDbContext(SqliteOptionsFor(targetName));
             target.Database.RestoreFromXml(_file);
 
             foreach (var table in new[] { "Orders", "Lines", "Tags" })
