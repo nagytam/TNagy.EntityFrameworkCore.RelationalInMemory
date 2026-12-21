@@ -92,3 +92,29 @@ fail on the InMemory provider, including the constraint, transaction and raw SQL
 - Production data or any workload that needs a durable store. Data lives in process memory.
 - Verifying SQL Server, PostgreSQL or MySQL specifics. This provider runs on SQLite. Its SQL and
   its query semantics follow SQLite (see Limitations above).
+
+## Database feature coverage
+
+Each row lists what the provider enforces and the test classes that prove it. The tests run on every
+push and pull request in CI.
+
+| Area | Covered behaviour | Test classes |
+|------|-------------------|--------------|
+| Primary keys | Generated integer keys are unique and assigned. Duplicate integer, string and composite keys are rejected by the database. A NULL string key is rejected. The key columns appear in the schema. | `PrimaryKeyCoverageTests` |
+| Foreign keys | Single, composite and self-referencing keys. Keys to an alternate key (a unique column that is not the primary key). Cascade, restrict and set-null deletes. A referenced key cannot be changed while dependents exist. Enforcement can be switched off. `PRAGMA foreign_key_check` reports orphans. | `ForeignKeyCoverageTests`, `ForeignKeyTests`, `AdvancedForeignKeyTests` |
+| Indices | Unique, composite unique and non-unique indices, and the index on a foreign key column, are created in the schema. Duplicate values are rejected. A nullable unique index allows several NULLs. The query plan uses the unique index. Each index is recreated with the schema. | `IndexCoverageTests`, `ConstraintTests` |
+| Check constraints | Range checks are enforced on insert and update, and a violation rolls back the surrounding transaction. | `ConstraintTests`, `ForeignKeyCoverageTests`, `TransactionCoverageTests` |
+| NOT NULL | Required columns are enforced by the database, including raw SQL writes. | `ConstraintTests`, `NotNullConstraintTests` |
+| Transactions | Commit and rollback. Uncommitted transactions roll back on dispose. Savepoints, including nested ones. Serializable isolation. A failing `SaveChanges` is atomic. Raw SQL and EF writes share one transaction. Rolled-back deletes restore cascaded children. | `TransactionTests`, `AdvancedTransactionTests`, `TransactionCoverageTests` |
+| Database lifecycle | Named databases are shared by contexts with the same name and isolated otherwise. `EnsureCreated` and `EnsureDeleted` work, including under concurrent creation. Unnamed databases are released with their options. | `DatabaseLifetimeTests`, `RegressionTests`, `IssueFixTests` |
+
+### Not covered
+
+These are either outside what the provider can support or are not tested yet:
+
+- Isolation levels other than Serializable and ReadUncommitted. SQLite does not provide the others.
+- Deferred foreign key constraints and `ON UPDATE` actions. EF Core does not configure them, and SQLite
+  checks foreign keys at the end of each statement.
+- EF Core optimistic concurrency tokens, migrations, stored procedures, and value converters.
+- Concurrent writers across contexts. Shared-cache mode can return `SQLITE_LOCKED` (see Limitations).
+- Exact type fidelity. Decimal and date values are stored with SQLite's type affinity.
