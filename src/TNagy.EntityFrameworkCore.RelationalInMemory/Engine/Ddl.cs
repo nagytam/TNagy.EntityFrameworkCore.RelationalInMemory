@@ -35,6 +35,11 @@ internal static class Ddl
                 part.Append(" DEFAULT ").Append(defaultText);
             }
 
+            if (column.GeneratedSql is { } generatedText)
+            {
+                part.Append(" GENERATED ALWAYS AS (").Append(generatedText).Append(')');
+            }
+
             if (column.Collation is { } collation)
             {
                 // A plain collation name is written bare; any other name is quoted so the parser reads it back whole.

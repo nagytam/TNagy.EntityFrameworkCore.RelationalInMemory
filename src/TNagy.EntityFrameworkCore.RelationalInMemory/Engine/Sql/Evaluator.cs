@@ -63,6 +63,14 @@ internal interface ISubqueryRunner
     QueryResult RunSubquery(QueryStmt query, EvalContext outer);
 }
 
+/// <summary>The sequence functions of the statement's database: NEXTVAL and CURRVAL.</summary>
+internal interface ISequenceHost
+{
+    long NextValue(string name);
+
+    long CurrentValue(string name);
+}
+
 /// <summary>Everything an expression needs while it is evaluated.</summary>
 internal sealed class EvalContext
 {
@@ -996,6 +1004,14 @@ internal static class Evaluator
 
             case "MAX" when args.Length > 1:
                 return args.Any(a => a is null) ? null : args.OrderByDescending(a => a, Comparer<object?>.Create((x, y) => SqlValue.Compare(x!, y!))).First();
+
+            case "NEXTVAL" or "CURRVAL" when ctx.Runner is ISequenceHost sequences:
+            {
+                var name = args.Length == 1 && args[0] is string text
+                    ? text
+                    : throw new RelationalInMemoryException(RelationalInMemoryErrorCode.InvalidValue, $"{call.Name} takes one sequence name.");
+                return call.Name.ToUpperInvariant() == "NEXTVAL" ? sequences.NextValue(name) : sequences.CurrentValue(name);
+            }
 
             default:
                 if (ScalarFunctions.TryInvoke(call.Name, args, DialectScope.Current, out var scalar))

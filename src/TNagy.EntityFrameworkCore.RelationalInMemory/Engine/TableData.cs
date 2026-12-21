@@ -96,6 +96,21 @@ internal sealed class TableData
         Rows[rowId] = row;
     }
 
+    /// <summary>Removes every row and every unique entry. With <paramref name="restartIdentity"/> the AUTOINCREMENT counter starts again.</summary>
+    public void Truncate(bool restartIdentity)
+    {
+        Rows.Clear();
+        foreach (var map in Keys.Values)
+        {
+            map.Clear();
+        }
+
+        if (restartIdentity)
+        {
+            ReplaceSequence(0);
+        }
+    }
+
     public void Delete(long rowId)
     {
         RemoveKeys(rowId, Rows[rowId]);

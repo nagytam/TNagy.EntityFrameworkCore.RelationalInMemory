@@ -66,7 +66,7 @@ internal static class RelationalInMemoryBackup
 
         foreach (var table in objects.Where(o => o.Type == "table").Select(o => o.Name))
         {
-            WriteTable(writer, connection, transaction(), table);
+            WriteTable(writer, connection, transaction(), table, session.GeneratedColumns(table));
         }
 
         writer.WriteStartElement("Sequences");
@@ -84,7 +84,7 @@ internal static class RelationalInMemoryBackup
         writer.WriteEndDocument();
     }
 
-    private static void WriteTable(XmlWriter writer, DbConnection connection, DbTransaction tx, string table)
+    private static void WriteTable(XmlWriter writer, DbConnection connection, DbTransaction tx, string table, IReadOnlySet<string> generated)
     {
         writer.WriteStartElement("Table");
         writer.WriteAttributeString("name", table);
@@ -99,7 +99,11 @@ internal static class RelationalInMemoryBackup
                 writer.WriteStartElement("Row");
                 for (var i = 0; i < reader.FieldCount; i++)
                 {
-                    WriteColumn(writer, reader.GetName(i), reader, i);
+                    // A generated column is computed from the others when the row is restored, so its value is not written.
+                    if (!generated.Contains(reader.GetName(i)))
+                    {
+                        WriteColumn(writer, reader.GetName(i), reader, i);
+                    }
                 }
 
                 writer.WriteEndElement();
@@ -160,7 +164,7 @@ internal static class RelationalInMemoryBackup
                         }
 
                         var table = reader.GetAttribute("name") ?? throw new InvalidDataException("A table has no name.");
-                        ReadTable(reader, connection, tx, table);
+                        ReadTable(reader, connection, tx, table, session.GeneratedColumns(table));
                         break;
 
                     case "Sequences":
@@ -241,7 +245,7 @@ internal static class RelationalInMemoryBackup
         }
     }
 
-    private static void ReadTable(XmlReader reader, DbConnection connection, DbTransaction tx, string table)
+    private static void ReadTable(XmlReader reader, DbConnection connection, DbTransaction tx, string table, IReadOnlySet<string> generated)
     {
         if (reader.IsEmptyElement)
         {
@@ -257,12 +261,12 @@ internal static class RelationalInMemoryBackup
 
             if (reader.NodeType == XmlNodeType.Element && reader.LocalName == "Row")
             {
-                ReadRow(reader, connection, tx, table);
+                ReadRow(reader, connection, tx, table, generated);
             }
         }
     }
 
-    private static void ReadRow(XmlReader reader, DbConnection connection, DbTransaction tx, string table)
+    private static void ReadRow(XmlReader reader, DbConnection connection, DbTransaction tx, string table, IReadOnlySet<string> generated)
     {
         var names = new List<string>();
         var values = new List<object>();
@@ -298,6 +302,15 @@ internal static class RelationalInMemoryBackup
                 var content = reader.IsEmptyElement ? string.Empty : reader.ReadElementContentAsString();
                 names.Add(name);
                 values.Add(ParseValue(type, content));
+            }
+        }
+
+        for (var k = names.Count - 1; k >= 0; k--)
+        {
+            if (generated.Contains(names[k]))
+            {
+                names.RemoveAt(k);
+                values.RemoveAt(k);
             }
         }
 

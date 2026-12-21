@@ -7,7 +7,7 @@ namespace TNagy.EntityFrameworkCore.RelationalInMemory.Engine;
 /// Runs one statement against a catalog. Writes go to a catalog that the caller owns, so a failing statement
 /// leaves the caller's catalog as it was.
 /// </summary>
-internal sealed class Executor : ISubqueryRunner
+internal sealed class Executor : ISubqueryRunner, ISequenceHost
 {
     private readonly Catalog _catalog;
     private readonly IReadOnlyDictionary<string, object?> _parameters;
@@ -33,6 +33,9 @@ internal sealed class Executor : ISubqueryRunner
     public QueryResult Run(Statement statement) => statement switch
     {
         QueryStmt query => RunQuery(query, outer: null),
+        CreateSequenceStmt sequence => CreateSequence(sequence),
+        DropSequenceStmt sequence => DropSequence(sequence),
+        TruncateStmt truncate => Truncate(truncate),
         WithWriteStmt write => BindCtes(write.Ctes, write.Recursive, outer: null, () => Run(write.Body)),
         MergeStmt merge => Statement(() => Merge(merge)),
         InsertStmt insert => Statement(() => Insert(insert)),
@@ -47,6 +50,63 @@ internal sealed class Executor : ISubqueryRunner
     };
 
     QueryResult ISubqueryRunner.RunSubquery(QueryStmt query, EvalContext outer) => RunQuery(query, outer);
+
+    private QueryResult CreateSequence(CreateSequenceStmt s)
+    {
+        _catalog.Sequences.Create(s.Name, s.Start, s.Increment, s.IfNotExists);
+        return QueryResult.Empty();
+    }
+
+    private QueryResult DropSequence(DropSequenceStmt s)
+    {
+        _catalog.Sequences.Drop(s.Name, s.IfExists);
+        return QueryResult.Empty();
+    }
+
+    /// <summary>TRUNCATE TABLE. Like DROP, it is refused while rows in another table still reference the table's rows.</summary>
+    private QueryResult Truncate(TruncateStmt s)
+    {
+        var current = _catalog.Get(s.Table);
+        if (_foreignKeys)
+        {
+            var referencing = _catalog.Tables.FirstOrDefault(t =>
+                !string.Equals(t.Def.Name, s.Table, StringComparison.OrdinalIgnoreCase)
+                && t.Rows.Count > 0
+                && t.Def.ForeignKeys.Any(fk => string.Equals(fk.PrincipalTable, s.Table, StringComparison.OrdinalIgnoreCase)));
+            if (referencing is not null)
+            {
+                throw new RelationalInMemoryException(
+                    RelationalInMemoryErrorCode.ForeignKeyViolation,
+                    $"Cannot truncate {s.Table}: rows in {referencing.Def.Name} still reference it.");
+            }
+        }
+
+        if (current.Rows.Count > 0 || s.RestartIdentity)
+        {
+            _catalog.GetForWrite(s.Table).Truncate(s.RestartIdentity);
+        }
+
+        return QueryResult.Empty();
+    }
+
+    /// <summary>The index of a column that a statement may write. A generated column is computed, so writing it is an error.</summary>
+    private static int WritableColumnIndex(TableDef def, string column)
+    {
+        var index = ColumnIndex(def, column);
+        if (def.Columns[index].Generated is not null)
+        {
+            throw new RelationalInMemoryException(
+                RelationalInMemoryErrorCode.InvalidValue,
+                $"Column {def.Name}.{column} is a generated column and cannot be written.");
+        }
+
+        return index;
+    }
+
+    /// <summary>NEXTVAL and CURRVAL, called by the evaluator for expressions in this statement.</summary>
+    long ISequenceHost.NextValue(string name) => _catalog.Sequences.NextValue(name);
+
+    long ISequenceHost.CurrentValue(string name) => _catalog.Sequences.CurrentValue(name);
 
     /// <summary>Runs a SELECT, a set operation or a WITH clause.</summary>
     private QueryResult RunQuery(QueryStmt query, EvalContext? outer) => query switch
@@ -761,7 +821,7 @@ internal sealed class Executor : ISubqueryRunner
             ? Array.Empty<int>()
             : s.Columns.Count == 0
             ? Enumerable.Range(0, def.Columns.Count).ToArray()
-            : s.Columns.Select(c => ColumnIndex(def, c)).ToArray();
+            : s.Columns.Select(c => WritableColumnIndex(def, c)).ToArray();
 
         IReadOnlyList<string>? target = s.Upsert?.Target;
         if (target is not null && !table.HasUniqueKeyOn(target))
@@ -872,7 +932,7 @@ internal sealed class Executor : ISubqueryRunner
         var row = (object?[])old.Clone();
         foreach (var (column, value) in update.Sets)
         {
-            var index = ColumnIndex(def, column);
+            var index = WritableColumnIndex(def, column);
             var definition = def.Columns[index];
             row[index] = SqlValue.Coerce(Evaluator.Eval(value, context), definition.Affinity, definition.Name, definition.MaxLength);
         }
@@ -909,7 +969,7 @@ internal sealed class Executor : ISubqueryRunner
         }
 
         var scope = RowEvaluator.ScopeOf(def, s.Alias);
-        var setColumns = s.Sets.Select(set => ColumnIndex(def, set.Column)).ToArray();
+        var setColumns = s.Sets.Select(set => WritableColumnIndex(def, set.Column)).ToArray();
 
         var updated = new List<object?[]>();
         foreach (var rowId in MatchingRowIds(table, s.Where, s.Alias))
@@ -968,7 +1028,7 @@ internal sealed class Executor : ISubqueryRunner
         var def = table.Def;
         var (fromScope, fromRows) = Source(from.First, from.Joins);
         var scope = new Scope(RowEvaluator.ScopeOf(def, s.Alias).Columns.Concat(fromScope.Columns).ToList());
-        var setColumns = s.Sets.Select(set => ColumnIndex(def, set.Column)).ToArray();
+        var setColumns = s.Sets.Select(set => WritableColumnIndex(def, set.Column)).ToArray();
 
         var updated = new List<object?[]>();
         foreach (var rowId in table.Rows.Keys.OrderBy(k => k).ToList())
@@ -1072,7 +1132,7 @@ internal sealed class Executor : ISubqueryRunner
             var row = (object?[])old.Clone();
             foreach (var (column, value) in clause.Sets)
             {
-                var index = ColumnIndex(def, column);
+                var index = WritableColumnIndex(def, column);
                 var definition = def.Columns[index];
                 row[index] = SqlValue.Coerce(Evaluator.Eval(value, context), definition.Affinity, definition.Name, definition.MaxLength);
             }
@@ -1133,7 +1193,7 @@ internal sealed class Executor : ISubqueryRunner
 
             var targets = insert.Columns is null
                 ? Enumerable.Range(0, def.Columns.Count).ToArray()
-                : insert.Columns.Select(c => ColumnIndex(def, c)).ToArray();
+                : insert.Columns.Select(c => WritableColumnIndex(def, c)).ToArray();
             if (insert.Values.Count != targets.Length)
             {
                 throw new RelationalInMemoryException(
@@ -1337,6 +1397,35 @@ internal sealed class Executor : ISubqueryRunner
     /// <summary>Checks NOT NULL, CHECK and the foreign keys of one row before it is written.</summary>
     private void CheckRow(TableDef def, object?[] row)
     {
+        // Generated columns are computed first, from the other values of the row, so the checks below see them.
+        for (var i = 0; i < def.Columns.Count; i++)
+        {
+            if (def.Columns[i].Generated is { } generated)
+            {
+                var scope = RowEvaluator.ScopeOf(def);
+                row[i] = SqlValue.Coerce(Evaluator.Eval(generated, new EvalContext(scope, row, _parameters, this)), def.Columns[i].Affinity, def.Columns[i].Name, def.Columns[i].MaxLength);
+            }
+        }
+
+        // A vector column stores the canonical text of its vector, and its dimension must match the declared one.
+        for (var i = 0; i < def.Columns.Count; i++)
+        {
+            var store = def.Columns[i].StoreType;
+            if (row[i] is string text && StoreTypes.BaseName(store).Equals("vector", StringComparison.OrdinalIgnoreCase))
+            {
+                var vector = ScalarFunctions.ParseVectorText(text);
+                var dimensions = StoreTypes.Arguments(store);
+                if (dimensions.Count == 1 && vector.Length != dimensions[0])
+                {
+                    throw new RelationalInMemoryException(
+                        RelationalInMemoryErrorCode.InvalidValue,
+                        $"Column {def.Name}.{def.Columns[i].Name} holds {dimensions[0]} dimensions, but the value has {vector.Length}.");
+                }
+
+                row[i] = ScalarFunctions.FormatVector(vector);
+            }
+        }
+
         for (var i = 0; i < def.Columns.Count; i++)
         {
             if (def.Columns[i].NotNull && row[i] is null)

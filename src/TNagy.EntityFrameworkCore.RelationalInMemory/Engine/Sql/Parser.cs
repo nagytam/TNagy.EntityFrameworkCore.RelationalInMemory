@@ -184,6 +184,11 @@ internal sealed class Parser
             throw NotSupported("ALTER is not supported.");
         }
 
+        if (IsWord("TRUNCATE"))
+        {
+            return Truncate();
+        }
+
         if (IsWord("PRAGMA"))
         {
             return Pragma();
@@ -1045,8 +1050,89 @@ internal sealed class Parser
             throw NotSupported($"CREATE {Peek().Text.ToUpperInvariant()} is not supported.");
         }
 
+        if (AcceptWord("SEQUENCE"))
+        {
+            return CreateSequence(AcceptIfNotExists());
+        }
+
         ExpectWord("TABLE");
         return CreateTable(AcceptIfNotExists());
+    }
+
+    /// <summary>CREATE SEQUENCE name [START [WITH] n] [INCREMENT [BY] n] [CACHE n | NOCACHE]. Other options are not supported.</summary>
+    private CreateSequenceStmt CreateSequence(bool ifNotExists)
+    {
+        var name = Identifier();
+        long start = 1;
+        long increment = 1;
+        while (true)
+        {
+            if (AcceptWord("START"))
+            {
+                AcceptWord("WITH");
+                start = SignedInteger();
+            }
+            else if (AcceptWord("INCREMENT"))
+            {
+                AcceptWord("BY");
+                increment = SignedInteger();
+            }
+            else if (AcceptWord("CACHE"))
+            {
+                SignedInteger();
+            }
+            else if (AcceptWord("NOCACHE"))
+            {
+            }
+            else if (IsWord("MINVALUE") || IsWord("MAXVALUE") || IsWord("CYCLE") || IsWord("NO"))
+            {
+                throw NotSupported("Sequence bounds and CYCLE are not supported.");
+            }
+            else
+            {
+                break;
+            }
+        }
+
+        return new CreateSequenceStmt(name, start, increment, ifNotExists);
+    }
+
+    private long SignedInteger()
+    {
+        var negative = AcceptSymbol("-");
+        if (Peek().Kind != TokenKind.Number || Peek().Value is not long value)
+        {
+            throw Error("Expected an integer");
+        }
+
+        _index++;
+        return negative ? -value : value;
+    }
+
+    /// <summary>TRUNCATE [TABLE] name [RESTART IDENTITY | CONTINUE IDENTITY].</summary>
+    private TruncateStmt Truncate()
+    {
+        ExpectWord("TRUNCATE");
+        AcceptWord("TABLE");
+        var table = Identifier();
+        var restart = false;
+        if (AcceptWord("RESTART"))
+        {
+            ExpectWord("IDENTITY");
+            restart = true;
+        }
+        else if (AcceptWord("CONTINUE"))
+        {
+            ExpectWord("IDENTITY");
+        }
+
+        if (IsWord("CASCADE"))
+        {
+            throw NotSupported("TRUNCATE ... CASCADE is not supported.");
+        }
+
+        AcceptWord("RESTRICT");
+        return new TruncateStmt(table, restart);
     }
 
     private static RelationalInMemoryException NotSupported(string message) =>
@@ -1187,6 +1273,8 @@ internal sealed class Parser
         Expr? defaultExpr = null;
         string? defaultSql = null;
         string? collation = null;
+        Expr? generated = null;
+        string? generatedSql = null;
         while (true)
         {
             string? constraintName = null;
@@ -1224,7 +1312,8 @@ internal sealed class Parser
             }
             else if (AcceptWord("GENERATED"))
             {
-                // Oracle, Db2 and PostgreSQL: GENERATED {ALWAYS | BY DEFAULT} AS IDENTITY [(options)].
+                // Oracle, Db2 and PostgreSQL: GENERATED {ALWAYS | BY DEFAULT} AS IDENTITY [(options)],
+                // or GENERATED ALWAYS AS (expression) [STORED | VIRTUAL] for a generated column.
                 if (!AcceptWord("ALWAYS"))
                 {
                     ExpectWord("BY");
@@ -1232,9 +1321,24 @@ internal sealed class Parser
                 }
 
                 ExpectWord("AS");
-                ExpectWord("IDENTITY");
-                SkipParenthesized();
-                autoincrement = true;
+                if (IsSymbol("("))
+                {
+                    generated = GeneratedExpression(out generatedSql);
+                    AcceptStoredKind();
+                }
+                else
+                {
+                    ExpectWord("IDENTITY");
+                    SkipParenthesized();
+                    autoincrement = true;
+                }
+            }
+            else if (IsWord("AS") && IsSymbol("(", 1))
+            {
+                // MySQL, MariaDB and SQLite: col type AS (expression) [STORED | VIRTUAL].
+                _index++;
+                generated = GeneratedExpression(out generatedSql);
+                AcceptStoredKind();
             }
             else if (AcceptWord("CHECK"))
             {
@@ -1299,12 +1403,39 @@ internal sealed class Parser
             throw Error($"Column {name} generates its values, so it must be an integer type");
         }
 
+        if (generated is not null && (defaultExpr is not null || autoincrement))
+        {
+            throw Error($"Generated column {name} cannot also have a DEFAULT or generate its values");
+        }
+
         parts.Columns.Add(new ColumnDef(name, affinity, notNull, autoincrement, typeText, StoreTypes.MaxLengthOf(typeText))
         {
             Default = defaultExpr,
             DefaultSql = defaultSql,
             Collation = collation,
+            Generated = generated,
+            GeneratedSql = generatedSql,
         });
+    }
+
+    /// <summary>Reads the parenthesised expression of a generated column, keeping its text for the DDL of a backup.</summary>
+    private Expr GeneratedExpression(out string sql)
+    {
+        ExpectSymbol("(");
+        var start = Peek().Start;
+        var expression = Expression();
+        sql = _sql[start.._tokens[_index - 1].End];
+        ExpectSymbol(")");
+        return expression;
+    }
+
+    /// <summary>The optional storage keyword of a generated column. Both kinds are computed when read.</summary>
+    private void AcceptStoredKind()
+    {
+        if (!AcceptWord("STORED"))
+        {
+            AcceptWord("VIRTUAL");
+        }
     }
 
     /// <summary>
@@ -1371,7 +1502,7 @@ internal sealed class Parser
     private bool IsColumnConstraintWord() =>
         IsWord("NOT") || IsWord("NULL") || IsWord("PRIMARY") || IsWord("CHECK") || IsWord("CONSTRAINT")
         || IsWord("UNIQUE") || IsWord("REFERENCES") || IsWord("DEFAULT") || IsWord("IDENTITY")
-        || IsWord("AUTO_INCREMENT") || IsWord("AUTOINCREMENT") || IsWord("GENERATED") || IsWord("COLLATE")
+        || IsWord("AUTO_INCREMENT") || IsWord("AUTOINCREMENT") || IsWord("GENERATED") || IsWord("COLLATE") || IsWord("AS")
         // PATH starts a JSON_TABLE column's path, after its type.
         || IsWord("PATH");
 
@@ -1594,6 +1725,12 @@ internal sealed class Parser
         {
             var ifIndexExists = AcceptIfExists();
             return new DropIndexStmt(Identifier(), ifIndexExists);
+        }
+
+        if (AcceptWord("SEQUENCE"))
+        {
+            var ifSequenceExists = AcceptIfExists();
+            return new DropSequenceStmt(Identifier(), ifSequenceExists);
         }
 
         ExpectWord("TABLE");
@@ -2063,6 +2200,11 @@ internal sealed class Parser
             case "CURRENT_TIMESTAMP" or "CURRENT_DATE" or "CURRENT_TIME" or "LOCALTIMESTAMP" or "LOCALTIME" when !IsSymbol("(", 1):
                 _index++;
                 return new Call(word, [], false, false);
+
+            // NEXT VALUE FOR sequence, the SQL standard form of NEXTVAL.
+            case "NEXT" when IsWord("VALUE", 1) && IsWord("FOR", 2):
+                _index += 3;
+                return new Call("NEXTVAL", [new Literal(Identifier())], false, false);
 
             // EXTRACT(field FROM value), the SQL standard form of DATEPART.
             case "EXTRACT" when IsSymbol("(", 1):

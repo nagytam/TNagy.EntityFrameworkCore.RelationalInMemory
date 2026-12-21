@@ -16,16 +16,21 @@ internal sealed class Catalog
     public Catalog()
     {
         _tables = new Dictionary<string, TableData>(StringComparer.OrdinalIgnoreCase);
+        Sequences = new SequenceStore();
     }
 
-    private Catalog(Dictionary<string, TableData> tables)
+    private Catalog(Dictionary<string, TableData> tables, SequenceStore sequences)
     {
         _tables = tables;
+        Sequences = sequences;
     }
+
+    /// <summary>The database's named sequences. Shared by every clone, and not reverted by a rollback.</summary>
+    public SequenceStore Sequences { get; }
 
     public IEnumerable<TableData> Tables => _tables.Values;
 
-    public Catalog Clone() => new(new Dictionary<string, TableData>(_tables, StringComparer.OrdinalIgnoreCase));
+    public Catalog Clone() => new(new Dictionary<string, TableData>(_tables, StringComparer.OrdinalIgnoreCase), Sequences);
 
     public TableData? Find(string name) => _tables.TryGetValue(name, out var table) ? table : null;
 
