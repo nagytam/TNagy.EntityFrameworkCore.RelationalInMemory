@@ -206,6 +206,7 @@ database does: `7 / 2` is `3`.
 | `WriteConflict` | 3960 / 40001 | 40001 / 40001 | 1213 / 40001 | 8177 / 72000 | -911 / 40001 | 5 / HY000 |
 | `InvalidValue` | 8152 / 22001 | 22001 / 22001 | 1406 / 22001 | 12899 / 72000 | -302 / 22001 | 19 / HY000 |
 | `NotSupported` | 50000 / 0A000 | 0 / 0A000 | 1235 / 42000 | 3001 / 0A000 | -4471 / 0A000 | 1 / HY000 |
+| `DiskFull` | 1105 / HY000 | 53100 / 53100 | 1021 / HY000 | 1653 / 72000 | -289 / 57011 | 13 / HY000 |
 
 The native numbers are the ones the database reports for the same condition. The SQLSTATE values are the
 standard codes; where a database reports a more specific one, the closest standard code is used. The provider does
@@ -270,6 +271,137 @@ The complete list, with the test that covers each behaviour, is in
 
 The schema can be inspected with `PRAGMA table_info('Table')`, `PRAGMA index_list('Table')` and
 `PRAGMA foreign_key_list('Table')`. `PRAGMA foreign_keys` reads or sets enforcement for the connection.
+
+## Simulating a busy or full database
+
+Automated tests usually run against a database that is fast, idle and never runs out of space. Two options let a
+test change that, so the application's timeout, retry and error-handling code gets exercised.
+
+### Busy database: configurable delays
+
+`SimulateBusyDatabase` adds latency to the context's statements and commits:
+
+| Parameter | Applies to |
+|-----------|-----------|
+| `queryDelay` | Each read statement (`SELECT`, `WITH` without writes, `VALUES`, `PRAGMA`, `EXPLAIN`, `SHOW`) |
+| `writeDelay` | Each write statement, including the DDL that `EnsureCreated` runs |
+| `commitDelay` | Each transaction commit |
+| `jitter` | Random variation of every delay, from `0` (none, the default) to `1`. A 100 ms delay with a jitter of `0.5` lasts 50 to 150 ms |
+| `seed` | Makes the jitter repeatable |
+
+Synchronous calls block the thread. Asynchronous calls await the delay and stop waiting when their
+`CancellationToken` is cancelled. A zero delay adds nothing.
+
+```csharp
+var options = new DbContextOptionsBuilder<AppDbContext>()
+    .UseRelationalInMemory("tests")
+    .SimulateBusyDatabase(
+        queryDelay: TimeSpan.FromMilliseconds(200),
+        writeDelay: TimeSpan.FromMilliseconds(500),
+        commitDelay: TimeSpan.FromMilliseconds(300),
+        jitter: 0.25,
+        seed: 42)
+    .Options;
+
+using var context = new AppDbContext(options);
+var orders = await context.Orders.ToListAsync(cancellationToken); // about 200 ms, with jitter
+```
+
+A test can check that a request stays within its budget under load, or that a cancelled request returns promptly:
+
+```csharp
+[TestMethod]
+public async Task ListOrders_ReturnsWhenTheClientCancels()
+{
+    var options = new DbContextOptionsBuilder<AppDbContext>()
+        .UseRelationalInMemory(DatabaseName)
+        .SimulateBusyDatabase(queryDelay: TimeSpan.FromSeconds(30))
+        .Options;
+    await using var context = new AppDbContext(options);
+    using var cancellation = new CancellationTokenSource(TimeSpan.FromMilliseconds(100));
+
+    await Assert.ThrowsExactlyAsync<OperationCanceledException>(
+        () => context.Orders.ToListAsync(cancellation.Token));
+}
+```
+
+Create the schema with options that have no simulation, such as a second options instance that names the same
+database, so that schema setup is not slowed by the write delay.
+
+### Full disk: writes and commits fail
+
+`SimulateDiskFull` makes writes and commits fail with `RelationalInMemoryErrorCode.DiskFull`. Reads keep working,
+as they do on a real database that cannot grow its files.
+
+| Parameter | Meaning |
+|-----------|---------|
+| `writesBeforeFull` | How many write statements succeed before the disk is full. `0` makes the first write fail. Omit it to fill the disk only when the test asks |
+| `full` | Whether the disk starts full |
+
+The disk state is reached through the options after they are built, so a test can fill and free the disk at any
+point:
+
+```csharp
+var options = new DbContextOptionsBuilder<AppDbContext>()
+    .UseRelationalInMemory("tests")
+    .SimulateDiskFull(writesBeforeFull: 2)
+    .Options;
+
+var disk = options.FindExtension<RelationalInMemoryOptionsExtension>()!.DiskFull!;
+
+using var context = new AppDbContext(options);
+context.Orders.Add(new Order());
+context.SaveChanges();                     // write 1 succeeds
+context.Orders.Add(new Order());
+context.SaveChanges();                     // write 2 succeeds, and the disk is now full
+
+context.Orders.Add(new Order());
+try
+{
+    context.SaveChanges();                 // fails with DbUpdateException
+}
+catch (DbUpdateException ex) when (ex.InnerException is RelationalInMemoryException { Code: RelationalInMemoryErrorCode.DiskFull })
+{
+    // The application's out-of-space handling runs here: show a message, queue the work, or retry later.
+}
+
+disk.Free();                               // writes succeed again
+```
+
+What the simulation does, and what it does not:
+
+- A failed write has no effect: the statement does not run, so the rows it would have changed stay as they were.
+- A failed commit rolls the transaction back, as a real database does, so none of its rows are kept.
+- `SaveChanges` wraps the error in `DbUpdateException`, as it does for a constraint violation. Code that catches
+  `DbUpdateException` and inspects its inner exception sees the same type it would against the real database.
+- `ErrorCode` and `SqlState` follow the emulated dialect, using the values in the [Errors](#errors) table. For
+  example, PostgreSQL reports `53100` and SQLite reports `13`.
+- Writes are counted, not bytes. `writesBeforeFull` limits the number of write statements, and the provider
+  does not measure how much data they store.
+- The disk state belongs to the options instance. Every context created from the same options shares it; a new
+  options instance starts with a fresh disk.
+
+### Using both together
+
+The two options combine. A test can simulate a slow, nearly full database and check that the application still
+responds in time and reports the failure:
+
+```csharp
+var options = new DbContextOptionsBuilder<AppDbContext>()
+    .UseRelationalInMemory("tests")
+    .SimulateBusyDatabase(writeDelay: TimeSpan.FromMilliseconds(250))
+    .SimulateDiskFull(writesBeforeFull: 0)
+    .Options;
+```
+
+### Notes
+
+- The delays are a model of latency, not a benchmark. The engine is in memory, so absolute timings do not match a
+  real database; use the delays to test timeouts, cancellation and concurrency behaviour, not to measure speed.
+- Statements are classified by their first keyword. A `WITH` statement counts as a write when its text contains
+  `INSERT`, `UPDATE` or `DELETE`.
+- Each call to `SimulateBusyDatabase` or `SimulateDiskFull` replaces the earlier simulation of that kind.
+  Call them after `UseRelationalInMemory`, or they throw `InvalidOperationException`.
 
 ## Limitations
 

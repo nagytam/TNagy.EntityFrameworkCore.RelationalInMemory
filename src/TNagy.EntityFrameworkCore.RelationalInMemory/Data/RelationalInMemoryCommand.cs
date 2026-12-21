@@ -73,52 +73,88 @@ public sealed class RelationalInMemoryCommand : DbCommand
     /// <inheritdoc />
     public override int ExecuteNonQuery()
     {
-        var affected = Run().RowsAffected;
-        return affected > int.MaxValue ? int.MaxValue : (int)affected;
+        Pause();
+        return RowsAffected(Execute());
     }
 
     /// <inheritdoc />
     public override object? ExecuteScalar()
     {
-        var result = Run();
-        // As in ADO.NET: no rows gives null, and a SQL NULL gives DBNull.Value.
-        return result.Rows.Count == 0 || result.Columns.Length == 0 ? null : result.Rows[0][0] ?? DBNull.Value;
+        Pause();
+        return Scalar(Execute());
     }
 
     /// <inheritdoc />
-    protected override DbDataReader ExecuteDbDataReader(CommandBehavior behavior) =>
-        new RelationalInMemoryDataReader(Run());
-
-    /// <inheritdoc />
-    public override Task<int> ExecuteNonQueryAsync(CancellationToken cancellationToken)
+    protected override DbDataReader ExecuteDbDataReader(CommandBehavior behavior)
     {
-        cancellationToken.ThrowIfCancellationRequested();
-        return Task.FromResult(ExecuteNonQuery());
+        Pause();
+        return new RelationalInMemoryDataReader(Execute());
     }
 
     /// <inheritdoc />
-    public override Task<object?> ExecuteScalarAsync(CancellationToken cancellationToken)
+    public override async Task<int> ExecuteNonQueryAsync(CancellationToken cancellationToken)
     {
-        cancellationToken.ThrowIfCancellationRequested();
-        return Task.FromResult(ExecuteScalar());
+        await PauseAsync(cancellationToken).ConfigureAwait(false);
+        return RowsAffected(Execute());
     }
 
     /// <inheritdoc />
-    protected override Task<DbDataReader> ExecuteDbDataReaderAsync(CommandBehavior behavior, CancellationToken cancellationToken)
+    public override async Task<object?> ExecuteScalarAsync(CancellationToken cancellationToken)
     {
-        cancellationToken.ThrowIfCancellationRequested();
-        return Task.FromResult<DbDataReader>(ExecuteDbDataReader(behavior));
+        await PauseAsync(cancellationToken).ConfigureAwait(false);
+        return Scalar(Execute());
+    }
+
+    /// <inheritdoc />
+    protected override async Task<DbDataReader> ExecuteDbDataReaderAsync(CommandBehavior behavior, CancellationToken cancellationToken)
+    {
+        await PauseAsync(cancellationToken).ConfigureAwait(false);
+        return new RelationalInMemoryDataReader(Execute());
     }
 
     /// <inheritdoc />
     protected override DbParameter CreateDbParameter() => new RelationalInMemoryParameter();
 
-    private QueryResult Run()
+    private static int RowsAffected(QueryResult result)
+    {
+        var affected = result.RowsAffected;
+        return affected > int.MaxValue ? int.MaxValue : (int)affected;
+    }
+
+    private static object? Scalar(QueryResult result)
+    {
+        // As in ADO.NET: no rows gives null, and a SQL NULL gives DBNull.Value.
+        return result.Rows.Count == 0 || result.Columns.Length == 0 ? null : result.Rows[0][0] ?? DBNull.Value;
+    }
+
+    /// <summary>Applies the busy-database delay of this statement, if the connection simulates one.</summary>
+    private void Pause()
+    {
+        if (_connection?.BusyDatabase is { } simulation)
+        {
+            BusyDatabaseSimulation.Pause(simulation.DelayFor(CommandText));
+        }
+    }
+
+    private Task PauseAsync(CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return _connection?.BusyDatabase is { } simulation
+            ? BusyDatabaseSimulation.PauseAsync(simulation.DelayFor(CommandText), cancellationToken)
+            : Task.CompletedTask;
+    }
+
+    private QueryResult Execute()
     {
         var connection = _connection ?? throw new InvalidOperationException("The command has no connection.");
         if (connection.State != ConnectionState.Open)
         {
             throw new InvalidOperationException("The connection is not open.");
+        }
+
+        if (connection.DiskFull?.CheckWrite(CommandText, connection.Compatibility) is { } diskError)
+        {
+            throw diskError;
         }
 
         var parameters = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
