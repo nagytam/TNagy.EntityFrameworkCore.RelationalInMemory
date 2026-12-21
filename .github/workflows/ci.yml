@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET 11
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "11.0.x"
+
+      - name: Restore
+        run: dotnet restore TNagy.EntityFrameworkCore.RelationalInMemory.slnx
+
+      - name: Build
+        run: dotnet build TNagy.EntityFrameworkCore.RelationalInMemory.slnx --configuration Release --no-restore
+
+      - name: Test
+        run: dotnet test tests/TNagy.EntityFrameworkCore.RelationalInMemory.Tests/TNagy.EntityFrameworkCore.RelationalInMemory.Tests.csproj --configuration Release --no-build
