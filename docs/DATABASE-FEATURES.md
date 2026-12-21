@@ -181,6 +181,68 @@ Not emulated: the PostgreSQL power operator `^` (`^` is XOR here); arrays and JS
 their `ARRAY[...]`, cast or JSON syntax, so a plain text column that holds `{a,b}` is compared as text unless the
 expression is an array operator; EF Core mapping of array and JSON properties; collation rules beyond the case rule.
 
+## Queries
+
+| Feature | How it is enforced | Tests |
+|---------|--------------------|-------|
+| `UNION`, `UNION ALL` | Rows of both operands; without `ALL` duplicates are removed, and NULLs count as equal rows | `Union_RemovesDuplicateRows`, `UnionAll_KeepsDuplicateRows`, `Union_TreatsNullsAsEqualRows`, `Union_OfTables_MatchesSqlite` |
+| `INTERSECT`, `EXCEPT` | Distinct rows of the left operand that are (or are not) in the right operand | `Intersect_ReturnsDistinctRowsInBothOperands`, `Except_RemovesRowsOfTheRightOperand` |
+| `INTERSECT ALL`, `EXCEPT ALL` | Multiset form: each right row cancels one copy of a left row. SQLite has no ALL form; the rule is PostgreSQL's | `IntersectAll_KeepsRowsAsOftenAsBothSidesHoldThem`, `ExceptAll_CancelsOneCopyPerRightRow` |
+| Set operations associate to the left, and parentheses override it | Left-to-right evaluation | `SetOperations_AssociateToTheLeft`, `ParenthesisedOperand_OverridesTheOrder` |
+| Operands with different column counts | `InvalidValue`; the result takes its column names from the first operand | `UnionOfDifferentColumnCounts_IsAnError`, `Result_TakesItsColumnNamesFromTheFirstSelect` |
+| `ORDER BY`, `LIMIT` and `OFFSET` on a compound query | They apply to the whole result; ORDER BY names a result column or gives its position | `OrderBy_AndLimit_ApplyToTheWholeResult`, `OrderBy_ByPosition_OnACompoundQuery`, `OrderBy_OnACompoundQuery_NamesAResultColumn`, `OrderBy_PositionOutOfRange_IsAnError` |
+| `WITH name AS (...)` | Named subqueries, bound in order, readable by the body and by subqueries; a name hides a table of the same name for that query only | `With_NamesASubquery_ThatTheBodyReads`, `With_LaterExpressions_ReadEarlierOnes`, `With_NameHidesTheTableOfTheSameName_OnlyInsideTheQuery`, `With_CanBeReadByASubqueryAndAScalarSubquery` |
+| `WITH name(col, ...) AS (...)` | Renames the columns; a count mismatch is `InvalidValue` | `With_ColumnList_RenamesTheColumns`, `With_ColumnListWithTheWrongCount_IsAnError` |
+| `WITH RECURSIVE` | The anchor (left operand of `UNION`) runs once; the recursive term runs on the rows the last step added until a step adds none. With `UNION`, a repeated row is dropped, which ends a cycle. A recursive term that never stops loops, as in SQLite | `RecursiveWith_CountsUpWithUnionAll`, `RecursiveWith_WalksAHierarchy`, `RecursiveWith_WithUnion_StopsWhenNoNewRowIsProduced`, `RecursiveWith_OfTwoNames_BindsEachOneSeparately` |
+| `RIGHT [OUTER] JOIN`, `FULL [OUTER] JOIN` | Unmatched rows of the right side (RIGHT) or of either side (FULL) are kept, with NULLs for the other side | `RightJoin_KeepsEveryRowOfTheRightSide`, `FullJoin_KeepsUnmatchedRowsOfBothSides`, `FullJoin_WithoutTheOuterKeyword_IsAccepted` |
+| `JOIN ... USING (cols)` | The shared columns are compared with `=`; the right side's copies are hidden from `*` and from unqualified names. In a RIGHT or FULL join an unmatched row takes the right side's value for a shared column. A qualified reference to the left copy still reads the left table | `UsingJoin_ListsTheSharedColumnOnce_InStar`, `UsingJoin_AllowsQualifiedAndUnqualifiedReferences`, `UsingJoin_MatchesSqlite`, `FullUsingJoin_CoalescesTheSharedColumn` |
+| `NATURAL [LEFT, RIGHT, FULL, INNER] JOIN` | `USING` on every column name the two sides share; with none it is a cross join | `NaturalJoin_JoinsOnEveryCommonColumn`, `NaturalJoin_WithNoCommonColumn_IsACrossJoin`, `NaturalRightJoin_KeepsTheUnmatchedRightRow` |
+| `USING` column missing from a side | `NotFound` | `UsingWithAMissingColumn_IsAnError` |
+| `ORDER BY 2` | A bare integer sorts by that output column; out of range is `InvalidValue` | `OrderByPosition_SortsByTheSelectedColumn`, `OrderByPosition_OutOfRange_IsAnError` |
+| `ORDER BY ... NULLS FIRST`, `NULLS LAST` | Placement of NULL overrides the dialect's default. Without the clause, the default is the dialect's (see the README) | `OrderBy_NullsFirst_PutsNullBeforeTheValues`, `OrderBy_NullsLast_PutsNullAfterTheValues`, `OrderBy_DefaultNullPlacement_FollowsTheDialect` |
+| `LIMIT -1` | A negative LIMIT means no limit, as in SQLite; a negative OFFSET skips nothing | `Limit_NegativeMeansNoLimit_AsInSqlite`, `Offset_NegativeSkipsNothing` |
+| `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `PERCENT_RANK`, `CUME_DIST`, `NTILE` with `OVER (...)` | Computed per `PARTITION BY` group in the window's `ORDER BY`; peers share a rank. Usable in the select list and in ORDER BY, over the rows or over the groups of an aggregate query | `RowNumber_NumbersTheRows`, `RowNumber_RestartsInEachPartition`, `Rank_AndDenseRank_ShareARankForPeers`, `PercentRank_AndCumeDist`, `Ntile_SplitsIntoBuckets`, `Window_CanBeUsedInOrderBy`, `Window_OverAGroupedQuery_RanksTheGroups`, `Window_OnEmptyTable_ReturnsNoRows` |
+| Aggregates over a window: `SUM`, `AVG`, `MIN`, `MAX`, `COUNT`, `TOTAL`, `GROUP_CONCAT`, `STRING_AGG`, `COUNT(*) OVER ()` | Folded over the frame. Without ORDER BY the frame is the whole partition; with ORDER BY it runs from the partition start to the last peer of the current row | `RunningSum_WithRowsFrame`, `DefaultFrame_WithOrderBy_IncludesPeers`, `DefaultFrame_WithoutOrderBy_IsWholePartition`, `SlidingFrame_ReadsNeighbours`, `Window_WithDistinctAggregate` |
+| `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, `NTH_VALUE` | Offsets and defaults as in SQLite; a frame that does not reach a row gives NULL | `Lag_AndLead_WithOffsetAndDefault`, `FirstValue_AndLastValue_OverWholePartition`, `NthValue_ReadsTheNamedRowOfTheFrame` |
+| Window frames `ROWS BETWEEN ... AND ...` | Any bounds; `RANGE` frames with an offset are `NotSupported` | `SlidingFrame_ReadsNeighbours`, `Unsupported_Syntax_IsRejectedWithAnError` |
+| A window function in WHERE, or a named window (`OVER w`) | `NotSupported` | `Unsupported_Syntax_IsRejectedWithAnError`, `Window_WithAnUnknownFunction_IsNotSupported` |
+
+## Inserts and upserts
+
+| Feature | How it is enforced | Tests |
+|---------|--------------------|-------|
+| `INSERT INTO t (cols) SELECT ...` | The query runs first, so `INSERT INTO t SELECT ... FROM t` reads the rows before it writes them; the column count is checked | `InsertSelect_CopiesTheQueryRows`, `InsertSelect_FromTheSameTable_ReadsTheRowsBeforeWritingThem`, `InsertSelect_WithAWrongColumnCount_IsAnError`, `InsertSelect_ReturningRows_IsSupported` |
+| `INSERT OR IGNORE` | A row that breaks a unique key, NOT NULL or CHECK constraint is skipped; the others are inserted | `InsertOrIgnore_SkipsARowThatBreaksAUniqueKey`, `InsertOrIgnore_SkipsARowThatBreaksNotNullOrCheck_ButKeepsTheOthers`, `InsertOrIgnore_MatchesSqlite_ForRowCounts` |
+| `INSERT OR REPLACE`, `REPLACE INTO` | A row that breaks any unique key, the primary key included, first deletes the row that holds that key, then the new row is inserted. Unlike SQLite, a NULL in a NOT NULL column is not replaced by the column default: the statement fails | `InsertOrReplace_ReplacesTheRowWithTheSameKey`, `Replace_DeletesARowThatHoldsAnyUniqueKeyOfTheNewRow`, `InsertOrReplace_WithoutConflict_InsertsTheRow`, `InsertOrReplace_ANotNullViolation_IsStillAnError` |
+| `ON DUPLICATE KEY UPDATE col = expr` (MySQL) | Any unique key counts as the conflict; `VALUES(col)` is the proposed value of the column | `OnDuplicateKeyUpdate_UpdatesTheExistingRow_AndInsertsTheRest`, `OnDuplicateKeyUpdate_CanMatchAnyUniqueKey` |
+| `ON CONFLICT [(target)] DO NOTHING` | A row that conflicts is skipped and the stored row is kept. Without a target, any unique key counts | `OnConflictDoNothing_KeepsTheExistingRow`, `OnConflictWithoutTarget_MatchesAnyUniqueKey`, `OnConflictDoNothing_ForAConflictOnAnotherKey_StillFails` |
+| `ON CONFLICT (target) DO UPDATE SET col = expr [WHERE expr]` | The stored row's columns are unqualified or qualified by the table name; `excluded.col` is the proposed row. The row is checked like any update, and RETURNING returns the updated row | `OnConflictDoUpdate_SetsColumnsFromTheProposedRow`, `OnConflictDoUpdate_CanAddToTheStoredValue`, `OnConflictDoUpdate_WhereFalse_LeavesTheRowAlone`, `OnConflictDoUpdate_ReturningTheUpdatedRow`, `OnConflictDoUpdate_ChecksTheTableConstraints`, `OnConflict_MatchesSqlite_ForTheUpdatedValues` |
+| `ON CONFLICT (target)` where the target is not a primary key or unique index | `InvalidValue` | `OnConflictTarget_ThatIsNoUniqueKey_IsAnError` |
+| A conflict on a key other than the target | Not covered by the target, so it fails as a unique violation | `OnConflictDoNothing_ForAConflictOnAnotherKey_StillFails` |
+
+## Functions
+
+| Function | Behaviour | Tests |
+|----------|-----------|-------|
+| `SUBSTR(x, start, length)` | Position 0 is the place before the first character, so it shortens the length by one; a negative start counts from the end; a negative length counts back; a NULL argument gives NULL | `Substr_PositionZero_ShortensTheLengthByOne`, `Substr_NegativeStart_CountsFromTheEnd`, `Substr_NegativeLength_ReturnsTheCharactersBeforeTheStart`, `Substr_PastTheEnd_IsEmpty_AndANullArgumentIsNull` |
+| `TRIM`, `LTRIM`, `RTRIM` with a second argument | The second argument is the set of characters to remove | `Trim_WithACharacterSet_RemovesOnlyThoseCharacters`, `Trim_WithoutACharacterSet_RemovesSpaces` |
+| `GROUP_CONCAT(x, separator)`, `STRING_AGG(x, separator)` | Joins the non-NULL values with the separator (`,` by default for GROUP_CONCAT) | `GroupConcat_UsesTheSeparatorArgument`, `StringAgg_JoinsTheValuesWithTheDelimiter_AndSkipsNulls` |
+| `LENGTH(blob)` | The number of bytes | `Length_OfABlob_IsItsByteCount` |
+| `IIF(condition, a, b)` | `a` when the condition is true, otherwise `b` | `Iif_ChoosesByTheCondition` |
+| `INSTR(x, y)` | The one-based position of `y` in `x`, or 0 | `Instr_ReturnsTheOneBasedPositionOrZero` |
+
+## Updates, deletes and MERGE
+
+| Feature | How it is enforced | Tests |
+|---------|--------------------|-------|
+| `UPDATE t SET ... FROM u [JOIN ...] WHERE ...` | Each target row is updated by the first combination of the FROM tables that satisfies WHERE, and at most once. The SET expressions may read both sides; RETURNING reads the target, under its alias if it has one | `UpdateFrom_SetsEachRowFromTheMatchingSourceRow`, `UpdateFrom_CanUseBothSidesInTheSetExpression`, `UpdateFrom_WithAliases_AndReturning`, `UpdateFrom_WithJoin_UsesTheJoinedTables` |
+| `DELETE FROM t USING u [JOIN ...] WHERE ...` | A target row is deleted when some combination of the USING tables satisfies WHERE with it. RETURNING gives the deleted rows | `DeleteUsing_RemovesTheRowsThatMatchTheUsingTable`, `DeleteUsing_KeepsARowThatMatchesNothing`, `DeleteUsing_ReturningGivesTheDeletedRows` |
+| `MERGE INTO t USING s ON ...` with `WHEN [NOT] MATCHED [AND cond] THEN UPDATE SET ... \| DELETE \| INSERT [(cols)] VALUES (...)` | Each source row is matched against the target rows. A matched target row takes the first MATCHED clause that applies; an unmatched source row takes the first NOT MATCHED clause that applies. A target row matched by two source rows is `InvalidValue`, and the statement is atomic, so nothing is written | `Merge_UpdatesDeletesAndInserts`, `Merge_WithOnlyNotMatched_InsertsTheMissingRows`, `Merge_MatchingOneTargetRowTwice_IsAnError` |
+| `WITH ... INSERT`, `UPDATE`, `DELETE` | The common table expressions are bound before the write and can be read by it; they are not visible to later statements | `WithBeforeInsert_CanReadTheCommonTable`, `WithBeforeUpdate_CanReadTheCommonTable`, `WithBeforeDelete_CanReadTheCommonTable`, `WithRecursiveBeforeInsert_GeneratesTheRows`, `WithBeforeWrite_DoesNotLeakTheCommonTableToLaterStatements` |
+
+Not supported, and rejected with an error: `WHEN NOT MATCHED BY SOURCE` (`SyntaxError`), named windows `OVER w`
+and `RANGE` frames with an offset (`NotSupported`).
+
 ## Backup and restore
 
 | Feature | Tests |

@@ -247,7 +247,8 @@ public sealed class RelationalInMemoryDataReader : DbDataReader
             return (T)Convert.ChangeType(value, type, CultureInfo.InvariantCulture);
         }
 
-        return (T)value;
+        // A NULL stored value reaches here only for a nullable or reference type, where T itself allows null.
+        return (T)value!;
     }
 
     /// <inheritdoc />

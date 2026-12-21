@@ -72,7 +72,7 @@ public class OperatorTests : RelationalInMemoryTestBase
 
     // ---- arithmetic ----
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow(PostgreSql, 3)]
     [DataRow(SqlServer, 3)]
     [DataRow(Db2, 3)]
@@ -83,7 +83,7 @@ public class OperatorTests : RelationalInMemoryTestBase
     public void Division_OfIntegers_FollowsTheDialect(RelationalInMemoryCompatibility compatibility, double expected) =>
         AssertValue(compatibility, "7 / 2", expected);
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow(PostgreSql, 1.5)]
     [DataRow(MySql, 1.5)]
     [DataRow(Oracle, 1.5)]
@@ -91,20 +91,20 @@ public class OperatorTests : RelationalInMemoryTestBase
     public void Modulo_OfDoubles_KeepsTheFraction(RelationalInMemoryCompatibility compatibility, double expected) =>
         AssertValue(compatibility, "5.5 % 2", expected);
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow(MySql, 3)]
     [DataRow(MariaDb, 3)]
     [DataRow(PostgreSql, 3)]
     public void Div_IsIntegerDivision(RelationalInMemoryCompatibility compatibility, long expected) =>
         AssertValue(compatibility, "7 DIV 2", expected);
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow(MySql, 1)]
     [DataRow(MariaDb, 1)]
     public void Mod_IsRemainder(RelationalInMemoryCompatibility compatibility, long expected) =>
         AssertValue(compatibility, "7 MOD 2", expected);
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow(PostgreSql, 7)]
     [DataRow(SqlServer, 7)]
     public void Precedence_MultiplicationBindsTighterThanAddition(RelationalInMemoryCompatibility compatibility, long expected) =>
@@ -119,21 +119,21 @@ public class OperatorTests : RelationalInMemoryTestBase
         AssertValue(PostgreSql, "'a' || 1 + 2", "a3");
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow(PostgreSql, "'a' || 'b'", "ab")]
     [DataRow(SqlServer, "'a' + 'b'", "ab")]
     [DataRow(Sqlite, "'a' || 'b'", "ab")]
     public void Concat_JoinsText(RelationalInMemoryCompatibility compatibility, string expression, string expected) =>
         AssertValue(compatibility, expression, expected);
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow(MySql, "0 || 1", true)]
     [DataRow(MySql, "0 || 0", false)]
     [DataRow(MariaDb, "1 || 0", true)]
     public void Pipes_AreLogicalOr_InTheMySqlFamily(RelationalInMemoryCompatibility compatibility, string expression, bool expected) =>
         AssertValue(compatibility, expression, expected);
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("6 & 3", 2)]
     [DataRow("6 | 3", 7)]
     [DataRow("6 ^ 3", 5)]
@@ -154,7 +154,7 @@ public class OperatorTests : RelationalInMemoryTestBase
 
     // ---- logic ----
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("1 XOR 1", false)]
     [DataRow("1 XOR 0", true)]
     [DataRow("0 XOR 0", false)]
@@ -162,14 +162,14 @@ public class OperatorTests : RelationalInMemoryTestBase
     public void Xor_IsLogicalExclusiveOr(string expression, bool? expected) =>
         AssertValue(MySql, expression, expected);
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("!0", true)]
     [DataRow("!1", false)]
     [DataRow("!NULL", null)]
     public void Bang_IsLogicalNot(string expression, bool? expected) =>
         AssertValue(MySql, expression, expected);
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("NOT 1 = 2", true)]
     [DataRow("1 = 1 AND 2 = 2", true)]
     [DataRow("0 OR 1 = 1", true)]
@@ -178,7 +178,7 @@ public class OperatorTests : RelationalInMemoryTestBase
 
     // ---- null-safe comparisons ----
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("NULL IS DISTINCT FROM NULL", false)]
     [DataRow("1 IS DISTINCT FROM NULL", true)]
     [DataRow("NULL IS DISTINCT FROM 1", true)]
@@ -190,14 +190,14 @@ public class OperatorTests : RelationalInMemoryTestBase
     public void IsDistinctFrom_TreatsNullAsAValue(string expression, bool expected) =>
         AssertValue(PostgreSql, expression, expected);
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("NULL <=> NULL", true)]
     [DataRow("1 <=> NULL", false)]
     [DataRow("2 <=> 2", true)]
     public void NullSafeEqual_IsTheMySqlSpelling(string expression, bool expected) =>
         AssertValue(MySql, expression, expected);
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("NULL IS TRUE", false)]
     [DataRow("1 IS TRUE", true)]
     [DataRow("0 IS TRUE", false)]
@@ -211,7 +211,7 @@ public class OperatorTests : RelationalInMemoryTestBase
     public void IsTruthTests_NeverReturnNull(string expression, bool expected) =>
         AssertValue(PostgreSql, expression, expected);
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("NULL ISNULL", true)]
     [DataRow("1 NOTNULL", true)]
     public void IsNullPostfix_IsThePostgreSqlSpelling(string expression, bool expected) =>
@@ -219,7 +219,7 @@ public class OperatorTests : RelationalInMemoryTestBase
 
     // ---- BETWEEN with three-valued logic ----
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("5 BETWEEN 1 AND 10", true)]
     [DataRow("5 BETWEEN 6 AND 10", false)]
     [DataRow("5 NOT BETWEEN 1 AND 10", false)]
@@ -232,7 +232,7 @@ public class OperatorTests : RelationalInMemoryTestBase
 
     // ---- LIKE and friends ----
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow(PostgreSql, false)]
     [DataRow(Oracle, false)]
     [DataRow(Db2, false)]
@@ -243,14 +243,14 @@ public class OperatorTests : RelationalInMemoryTestBase
     public void Like_IsCaseSensitive_OnlyWhereTheDialectIs(RelationalInMemoryCompatibility compatibility, bool expected) =>
         AssertValue(compatibility, "'ABC' LIKE 'abc'", expected);
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow(PostgreSql, true)]
     [DataRow(SqlServer, true)]
     [DataRow(Sqlite, true)]
     public void ILike_IgnoresCase(RelationalInMemoryCompatibility compatibility, bool expected) =>
         AssertValue(compatibility, "'ABC' ILIKE 'abc'", expected);
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("'a%' LIKE 'a!%' ESCAPE '!'", true)]
     [DataRow("'ab' LIKE 'a!%' ESCAPE '!'", false)]
     [DataRow("'abc' LIKE 'a_c'", true)]
@@ -258,7 +258,7 @@ public class OperatorTests : RelationalInMemoryTestBase
     public void Like_SupportsWildcardsAndEscape(string expression, bool expected) =>
         AssertValue(PostgreSql, expression, expected);
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("'abc' GLOB 'a*'", true)]
     [DataRow("'ABC' GLOB 'a*'", false)]
     [DataRow("'b' GLOB '[a-c]'", true)]
@@ -268,7 +268,7 @@ public class OperatorTests : RelationalInMemoryTestBase
     public void Glob_IsCaseSensitiveWithStarAndQuestion(string expression, bool expected) =>
         AssertValue(Sqlite, expression, expected);
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("'hello' REGEXP '^h.l'", true)]
     [DataRow("'xhello' REGEXP '^h'", false)]
     [DataRow("'HELLO' REGEXP 'hel'", true)]
@@ -276,7 +276,7 @@ public class OperatorTests : RelationalInMemoryTestBase
     public void Regexp_SearchesCaseInsensitively_InTheMySqlFamily(string expression, bool expected) =>
         AssertValue(MySql, expression, expected);
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("'Hello' ~ 'ell'", true)]
     [DataRow("'Hello' ~ 'ELL'", false)]
     [DataRow("'Hello' ~* 'ELL'", true)]
@@ -285,7 +285,7 @@ public class OperatorTests : RelationalInMemoryTestBase
     public void PostgreSqlRegex_Operators(string expression, bool expected) =>
         AssertValue(PostgreSql, expression, expected);
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("'abc' SIMILAR TO 'a(b|x)c'", true)]
     [DataRow("'abd' SIMILAR TO 'a%'", true)]
     [DataRow("'abc' SIMILAR TO 'ab'", false)]
@@ -303,7 +303,7 @@ public class OperatorTests : RelationalInMemoryTestBase
 
     // ---- quantified comparisons with a subquery ----
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("3 = ANY (SELECT x FROM nums)", true)]
     [DataRow("9 = ANY (SELECT x FROM nums)", false)]
     [DataRow("2 = SOME (SELECT x FROM nums)", true)]
@@ -334,7 +334,7 @@ public class OperatorTests : RelationalInMemoryTestBase
         AssertValue(PostgreSql, "'5'::INTEGER + 1", 6);
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow(PostgreSql)]
     [DataRow(SqlServer)]
     [DataRow(MySql)]
