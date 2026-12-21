@@ -1,5 +1,7 @@
 using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 
 namespace TNagy.EntityFrameworkCore.RelationalInMemory;
 
@@ -8,17 +10,29 @@ namespace TNagy.EntityFrameworkCore.RelationalInMemory;
 /// </summary>
 public sealed class RelationalInMemoryOptionsExtension : IDbContextOptionsExtension
 {
+    private readonly AnonymousDatabase? _anonymous;
     private DbContextOptionsExtensionInfo? _info;
 
     /// <summary>
-    /// Creates the extension with the given configuration.
+    /// Creates the extension for a named database.
     /// </summary>
     public RelationalInMemoryOptionsExtension(string databaseName, bool enforceForeignKeys)
+        : this(databaseName, enforceForeignKeys, anonymous: null)
+    {
+    }
+
+    internal RelationalInMemoryOptionsExtension(AnonymousDatabase anonymous, bool enforceForeignKeys)
+        : this(anonymous.Name, enforceForeignKeys, anonymous)
+    {
+    }
+
+    private RelationalInMemoryOptionsExtension(string databaseName, bool enforceForeignKeys, AnonymousDatabase? anonymous)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(databaseName);
 
         DatabaseName = databaseName;
         EnforceForeignKeys = enforceForeignKeys;
+        _anonymous = anonymous;
     }
 
     /// <summary>The name of the in-memory database.</summary>
@@ -27,6 +41,36 @@ public sealed class RelationalInMemoryOptionsExtension : IDbContextOptionsExtens
     /// <summary>Whether SQLite foreign key enforcement (<c>PRAGMA foreign_keys</c>) is switched on for every connection.</summary>
     public bool EnforceForeignKeys { get; }
 
+    /// <summary>
+    /// Discards this extension's database: the named database for named configurations, or the unnamed
+    /// database owned by these options. Returns <see langword="false"/> when a named database was not alive.
+    /// </summary>
+    internal bool Discard()
+    {
+        if (_anonymous is not null)
+        {
+            _anonymous.Dispose();
+            return true;
+        }
+
+        return RelationalInMemoryDatabase.Drop(DatabaseName);
+    }
+
+    /// <summary>
+    /// Makes sure the database behind this configuration is alive, so that it survives between connections.
+    /// </summary>
+    internal void EnsureStorage()
+    {
+        if (_anonymous is not null)
+        {
+            _anonymous.EnsureOpen();
+        }
+        else
+        {
+            RelationalInMemoryDatabase.EnsureAlive(DatabaseName);
+        }
+    }
+
     /// <inheritdoc />
     public DbContextOptionsExtensionInfo Info => _info ??= new ExtensionInfo(this);
 
@@ -34,12 +78,46 @@ public sealed class RelationalInMemoryOptionsExtension : IDbContextOptionsExtens
     public void ApplyServices(IServiceCollection services)
     {
         // The storage engine and the relational pipeline are registered by the SQLite provider
-        // that UseRelationalInMemory adds alongside this extension.
+        // that UseRelationalInMemory adds alongside this extension. Only the database creator is
+        // wrapped, so that EnsureDeleted discards the named in-memory database.
+        WrapDatabaseCreator<IDatabaseCreator>(services);
+        WrapDatabaseCreator<IRelationalDatabaseCreator>(services);
     }
 
     /// <inheritdoc />
     public void Validate(IDbContextOptions options)
     {
+    }
+
+    private static void WrapDatabaseCreator<TService>(IServiceCollection services)
+        where TService : class
+    {
+        var descriptor = services.LastOrDefault(d => d.ServiceType == typeof(TService));
+        if (descriptor is null)
+        {
+            return;
+        }
+
+        services.Add(ServiceDescriptor.Describe(
+            typeof(TService),
+            provider => DatabaseCreatorProxy<TService>.Wrap(CreateInner<TService>(descriptor, provider), provider),
+            descriptor.Lifetime));
+    }
+
+    private static TService CreateInner<TService>(ServiceDescriptor descriptor, IServiceProvider provider)
+        where TService : class
+    {
+        if (descriptor.ImplementationInstance is TService instance)
+        {
+            return instance;
+        }
+
+        if (descriptor.ImplementationFactory is not null)
+        {
+            return (TService)descriptor.ImplementationFactory(provider);
+        }
+
+        return (TService)ActivatorUtilities.CreateInstance(provider, descriptor.ImplementationType!);
     }
 
     private sealed class ExtensionInfo : DbContextOptionsExtensionInfo
@@ -56,6 +134,8 @@ public sealed class RelationalInMemoryOptionsExtension : IDbContextOptionsExtens
         public override string LogFragment
             => $"using RelationalInMemory database '{Extension.DatabaseName}' (foreign keys: {(Extension.EnforceForeignKeys ? "on" : "off")}) ";
 
+        // All RelationalInMemory contexts share one service provider. Per-database settings are read
+        // from each context's options at the point of use, so the database name must not affect caching.
         public override bool ShouldUseSameServiceProvider(DbContextOptionsExtensionInfo other)
             => other is ExtensionInfo;
 

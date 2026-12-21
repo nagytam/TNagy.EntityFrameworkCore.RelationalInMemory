@@ -27,16 +27,22 @@ public static class RelationalInMemoryDbContextOptionsBuilderExtensions
     {
         ArgumentNullException.ThrowIfNull(optionsBuilder);
 
-        var name = databaseName ?? $"relational-in-memory-{Guid.NewGuid():N}";
-        ArgumentException.ThrowIfNullOrWhiteSpace(name);
+        RelationalInMemoryOptionsExtension extension;
+        if (databaseName is null)
+        {
+            extension = new RelationalInMemoryOptionsExtension(new AnonymousDatabase(), enforceForeignKeys);
+        }
+        else
+        {
+            ArgumentException.ThrowIfNullOrWhiteSpace(databaseName);
+            RelationalInMemoryDatabase.EnsureAlive(databaseName);
+            extension = new RelationalInMemoryOptionsExtension(databaseName, enforceForeignKeys);
+        }
 
-        RelationalInMemoryDatabase.EnsureAlive(name);
+        optionsBuilder.UseSqlite(RelationalInMemoryDatabase.GetConnectionString(extension.DatabaseName));
+        optionsBuilder.AddInterceptors(RelationalInMemoryConnectionInterceptor.Instance);
 
-        optionsBuilder.UseSqlite(RelationalInMemoryDatabase.GetConnectionString(name));
-        optionsBuilder.AddInterceptors(new RelationalInMemoryConnectionInterceptor(enforceForeignKeys));
-
-        ((IDbContextOptionsBuilderInfrastructure)optionsBuilder)
-            .AddOrUpdateExtension(new RelationalInMemoryOptionsExtension(name, enforceForeignKeys));
+        ((IDbContextOptionsBuilderInfrastructure)optionsBuilder).AddOrUpdateExtension(extension);
 
         return optionsBuilder;
     }
