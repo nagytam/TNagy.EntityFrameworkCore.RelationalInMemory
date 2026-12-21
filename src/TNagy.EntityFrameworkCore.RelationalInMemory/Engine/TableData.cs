@@ -205,6 +205,38 @@ internal sealed class TableData
         }
     }
 
+    /// <summary>
+    /// The row id of the stored row that holds the same unique key as <paramref name="row"/>, or null. With a target, only
+    /// the unique key over exactly those columns is checked; without one, every unique key is.
+    /// </summary>
+    internal long? FindConflict(object?[] row, IReadOnlyList<string>? target)
+    {
+        foreach (var (_, map, columns, _) in KeyMaps(row))
+        {
+            if (target is not null && !SameColumns(columns, target))
+            {
+                continue;
+            }
+
+            var key = KeyOf(columns, row);
+            if (key is not null && map.TryGetValue(key, out var rowId))
+            {
+                return rowId;
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>True when the primary key or a unique index covers exactly these columns.</summary>
+    internal bool HasUniqueKeyOn(IReadOnlyList<string> target) =>
+        (Def.PrimaryKey is not null && SameColumns(Def.PrimaryKey, target))
+        || Def.Indexes.Any(index => index.Unique && SameColumns(index.Columns, target));
+
+    private static bool SameColumns(IReadOnlyCollection<string> columns, IReadOnlyCollection<string> other) =>
+        columns.Count == other.Count
+        && columns.All(c => other.Any(o => string.Equals(c, o, StringComparison.OrdinalIgnoreCase)));
+
     private object?[]? KeyOf(string[] columns, object?[] row)
     {
         var key = new object?[columns.Length];

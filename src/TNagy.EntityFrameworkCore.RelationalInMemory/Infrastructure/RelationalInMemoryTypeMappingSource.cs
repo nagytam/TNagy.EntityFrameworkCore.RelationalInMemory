@@ -155,6 +155,9 @@ public sealed class RelationalInMemoryTypeMappingSource : RelationalTypeMappingS
     /// The mapping of a collection, such as the List&lt;Guid&gt; of an IN clause: the collection's CLR type, with the
     /// element's mapping as <see cref="CoreTypeMapping.ElementTypeMapping"/>. EF expands the parameter per element.
     /// </summary>
+    // FindCollectionMapping is EF's internal extension point for collection parameters (the IN clause). It is the only
+    // place to supply the element mapping, so the override stays; EF marks the API internal, not removed.
+#pragma warning disable EF1001
     protected override RelationalTypeMapping? FindCollectionMapping(
         RelationalTypeMappingInfo info,
         Type modelType,
@@ -168,6 +171,7 @@ public sealed class RelationalInMemoryTypeMappingSource : RelationalTypeMappingS
 
         return base.FindCollectionMapping(info, modelType, providerType, elementMapping);
     }
+#pragma warning restore EF1001
 }
 
 /// <summary>The mapping of one CLR type to one column type of the emulated dialect.</summary>

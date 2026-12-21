@@ -22,7 +22,7 @@ internal sealed record BinaryOp(string Op, Expr Left, Expr Right) : Expr;
 internal sealed record IsNull(Expr Operand, bool Negated) : Expr;
 
 /// <summary>x IN (list) or x IN (subquery).</summary>
-internal sealed record InExpr(Expr Operand, IReadOnlyList<Expr>? Items, SelectStmt? Subquery, bool Negated) : Expr;
+internal sealed record InExpr(Expr Operand, IReadOnlyList<Expr>? Items, QueryStmt? Subquery, bool Negated) : Expr;
 
 /// <summary>x BETWEEN low AND high.</summary>
 internal sealed record Between(Expr Operand, Expr Low, Expr High, bool Negated) : Expr;
@@ -37,21 +37,33 @@ internal sealed record CaseExpr(Expr? Operand, IReadOnlyList<(Expr When, Expr Th
 /// <summary>A function call. <see cref="Star"/> is true for COUNT(*).</summary>
 internal sealed record Call(string Name, IReadOnlyList<Expr> Args, bool Distinct, bool Star) : Expr;
 
+/// <summary>One bound of a window frame. Kind is UNBOUNDED_PRECEDING, PRECEDING, CURRENT, FOLLOWING or UNBOUNDED_FOLLOWING.</summary>
+internal sealed record WindowFrameBound(string Kind, Expr? Offset);
+
+/// <summary>A window frame: ROWS or RANGE between two bounds.</summary>
+internal sealed record WindowFrame(bool Rows, WindowFrameBound Start, WindowFrameBound End);
+
+/// <summary>
+/// A function call with an OVER clause. Compared by reference: each occurrence in the query is computed once per query.
+/// A null <see cref="Frame"/> is the default frame.
+/// </summary>
+internal sealed record WindowCall(Call Function, IReadOnlyList<Expr> PartitionBy, IReadOnlyList<OrderItem> OrderBy, WindowFrame? Frame) : Expr;
+
 /// <summary>CAST(x AS type).</summary>
 internal sealed record CastExpr(Expr Operand, string TypeName) : Expr;
 
 /// <summary>EXISTS (subquery).</summary>
-internal sealed record Exists(SelectStmt Select, bool Negated) : Expr;
+internal sealed record Exists(QueryStmt Select, bool Negated) : Expr;
 
 /// <summary>A subquery used as a value.</summary>
-internal sealed record ScalarSubquery(SelectStmt Select) : Expr;
+internal sealed record ScalarSubquery(QueryStmt Select) : Expr;
 
 /// <summary>A SQL statement.</summary>
 /// <summary>IS [NOT] TRUE, FALSE or UNKNOWN. A null <see cref="Value"/> is UNKNOWN.</summary>
 internal sealed record TruthTest(Expr Operand, bool? Value, bool Negated) : Expr;
 
 /// <summary>A comparison with ANY, SOME or ALL of a subquery's first column: <c>left op ANY (SELECT ...)</c>.</summary>
-internal sealed record Quantified(Expr Left, string Op, bool All, SelectStmt? Select, Expr? Array) : Expr;
+internal sealed record Quantified(Expr Left, string Op, bool All, QueryStmt? Select, Expr? Array) : Expr;
 
 /// <summary>An expression with a COLLATE clause, such as <c>name COLLATE NOCASE</c>.</summary>
 internal sealed record CollateExpr(Expr Operand, string Collation) : Expr;
@@ -67,17 +79,23 @@ internal sealed record RowExpr(IReadOnlyList<Expr> Items) : Expr;
 
 internal abstract record Statement;
 
+/// <summary>A query: a SELECT, a set operation, or a WITH clause around a query.</summary>
+internal abstract record QueryStmt : Statement;
+
 /// <summary>One item of a select list or RETURNING list. <see cref="Star"/> with a null table means *.</summary>
 internal sealed record SelectItem(Expr? Expr, string? Alias, bool Star, string? StarTable);
 
-/// <summary>A table or subquery in FROM or JOIN.</summary>
-internal sealed record FromSource(string? Table, SelectStmt? Subquery, string Alias);
+/// <summary>A table, a common table expression or a subquery in FROM or JOIN.</summary>
+internal sealed record FromSource(string? Table, QueryStmt? Subquery, string Alias);
 
-/// <summary>A join. <see cref="Kind"/> is INNER, LEFT or CROSS.</summary>
-internal sealed record JoinClause(string Kind, FromSource Source, Expr? On);
+/// <summary>
+/// A join. <see cref="Kind"/> is INNER, LEFT, RIGHT, FULL or CROSS. <see cref="Using"/> holds the columns of a USING
+/// clause; <see cref="Natural"/> joins on every column name the two sides share.
+/// </summary>
+internal sealed record JoinClause(string Kind, FromSource Source, Expr? On, IReadOnlyList<string>? Using = null, bool Natural = false);
 
-/// <summary>One ORDER BY term.</summary>
-internal sealed record OrderItem(Expr Expr, bool Descending);
+/// <summary>One ORDER BY term. A null <see cref="NullsFirst"/> keeps the dialect's default placement of NULL.</summary>
+internal sealed record OrderItem(Expr Expr, bool Descending, bool? NullsFirst = null);
 
 /// <summary>A SELECT statement.</summary>
 internal sealed record SelectStmt(
@@ -90,14 +108,46 @@ internal sealed record SelectStmt(
     Expr? Having,
     IReadOnlyList<OrderItem> OrderBy,
     Expr? Limit,
-    Expr? Offset) : Statement;
+    Expr? Offset) : QueryStmt;
 
-/// <summary>INSERT INTO table (columns) VALUES (...), (...) [RETURNING ...].</summary>
+/// <summary>
+/// A set operation: UNION, INTERSECT or EXCEPT, with ALL or distinct rows. ORDER BY and LIMIT apply to the whole result.
+/// </summary>
+internal sealed record SetOpStmt(
+    QueryStmt Left,
+    string Kind,
+    bool All,
+    QueryStmt Right,
+    IReadOnlyList<OrderItem> OrderBy,
+    Expr? Limit,
+    Expr? Offset) : QueryStmt;
+
+/// <summary>One common table expression: name, optional column names and its query.</summary>
+internal sealed record CteDef(string Name, IReadOnlyList<string>? Columns, QueryStmt Query);
+
+/// <summary>WITH [RECURSIVE] cte, ... followed by a query that may read the common table expressions.</summary>
+internal sealed record WithStmt(IReadOnlyList<CteDef> Ctes, bool Recursive, QueryStmt Body) : QueryStmt;
+
+/// <summary>ON CONFLICT [(target)] DO NOTHING, or DO UPDATE SET ... [WHERE ...]. A null target matches any unique key.</summary>
+internal sealed record UpsertClause(
+    IReadOnlyList<string>? Target,
+    bool DoNothing,
+    IReadOnlyList<(string Column, Expr Value)> Sets,
+    Expr? Where);
+
+/// <summary>
+/// INSERT INTO table (columns) VALUES (...), (...) or a query, with ON CONFLICT or OR IGNORE, and RETURNING.
+/// <see cref="IgnoreConflicts"/> is INSERT OR IGNORE.
+/// </summary>
 internal sealed record InsertStmt(
     string Table,
     IReadOnlyList<string> Columns,
     IReadOnlyList<IReadOnlyList<Expr>> Rows,
-    IReadOnlyList<SelectItem>? Returning) : Statement;
+    IReadOnlyList<SelectItem>? Returning,
+    QueryStmt? Query = null,
+    UpsertClause? Upsert = null,
+    bool IgnoreConflicts = false,
+    bool ReplaceConflicts = false) : Statement;
 
 /// <summary>UPDATE table SET column = value, ... [WHERE ...] [RETURNING ...].</summary>
 internal sealed record UpdateStmt(
@@ -105,10 +155,32 @@ internal sealed record UpdateStmt(
     string? Alias,
     IReadOnlyList<(string Column, Expr Value)> Sets,
     Expr? Where,
-    IReadOnlyList<SelectItem>? Returning) : Statement;
+    IReadOnlyList<SelectItem>? Returning,
+    FromItems? From = null) : Statement;
 
-/// <summary>DELETE FROM table [WHERE ...] [RETURNING ...].</summary>
-internal sealed record DeleteStmt(string Table, string? Alias, Expr? Where, IReadOnlyList<SelectItem>? Returning) : Statement;
+/// <summary>DELETE FROM table [USING ...] [WHERE ...] [RETURNING ...].</summary>
+internal sealed record DeleteStmt(string Table, string? Alias, Expr? Where, IReadOnlyList<SelectItem>? Returning, FromItems? Using = null) : Statement;
+
+/// <summary>The tables after FROM (UPDATE ... FROM, or DELETE ... USING): the first table and the joins that follow it.</summary>
+internal sealed record FromItems(FromSource First, IReadOnlyList<JoinClause> Joins);
+
+/// <summary>
+/// One WHEN clause of a MERGE. <see cref="Action"/> is UPDATE, DELETE or INSERT. An UPDATE uses <see cref="Sets"/>; an
+/// INSERT uses <see cref="Columns"/> (null when the clause lists none) and <see cref="Values"/>.
+/// </summary>
+internal sealed record MergeClause(
+    bool Matched,
+    Expr? Condition,
+    string Action,
+    IReadOnlyList<(string Column, Expr Value)> Sets,
+    IReadOnlyList<string>? Columns,
+    IReadOnlyList<Expr> Values);
+
+/// <summary>MERGE INTO target USING source ON condition WHEN ...</summary>
+internal sealed record MergeStmt(FromSource Target, FromSource Source, Expr On, IReadOnlyList<MergeClause> Clauses) : Statement;
+
+/// <summary>WITH [RECURSIVE] ... followed by a write statement, which may read the common table expressions.</summary>
+internal sealed record WithWriteStmt(IReadOnlyList<CteDef> Ctes, bool Recursive, Statement Body) : Statement;
 
 /// <summary>CREATE TABLE [IF NOT EXISTS]. The definition holds the compiled check expressions.</summary>
 internal sealed record CreateTableStmt(TableDef Definition, bool IfNotExists) : Statement;

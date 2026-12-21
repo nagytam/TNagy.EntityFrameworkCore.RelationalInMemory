@@ -59,7 +59,7 @@ internal sealed class InMemorySession : IDisposable
 
                 return QueryResult.Empty();
 
-            case SelectStmt or PragmaStmt:
+            case QueryStmt or PragmaStmt:
                 return new Executor(ReadCatalog(), parameters, ForeignKeys).Run(statement);
 
             default:

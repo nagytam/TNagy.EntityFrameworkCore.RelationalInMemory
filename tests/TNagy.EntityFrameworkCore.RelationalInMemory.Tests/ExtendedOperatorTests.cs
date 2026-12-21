@@ -71,7 +71,7 @@ public class ExtendedOperatorTests : RelationalInMemoryTestBase
     [TestMethod]
     public void HashIsBitwiseXor_InPostgreSql() => AssertValue(PostgreSql, "6 # 3", 5);
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("'ABC' COLLATE NOCASE = 'abc'", true)]
     [DataRow("'ABC' COLLATE \"C\" = 'abc'", false)]
     [DataRow("'ABC' = 'abc' COLLATE \"POSIX\"", false)]
@@ -79,20 +79,20 @@ public class ExtendedOperatorTests : RelationalInMemoryTestBase
     public void Collate_ChangesTextComparison_InPostgreSql(string expression, bool expected) =>
         AssertValue(PostgreSql, expression, expected);
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("'ABC' COLLATE utf8mb4_general_ci = 'abc'", true)]
     [DataRow("'ABC' COLLATE utf8mb4_bin = 'abc'", false)]
     [DataRow("'ABC' = 'abc'", true)]
     public void Collate_ChangesTextComparison_InTheMySqlFamily(string expression, bool expected) =>
         AssertValue(MySql, expression, expected);
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("'ABC' COLLATE Latin1_General_CI_AS = 'abc'", true)]
     [DataRow("'ABC' COLLATE Latin1_General_CS_AS = 'abc'", false)]
     public void Collate_ChangesTextComparison_InSqlServer(string expression, bool expected) =>
         AssertValue(SqlServer, expression, expected);
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("'ABC' COLLATE NOCASE IN ('abc')", true)]
     [DataRow("'ABC' IN ('abc')", false)]
     [DataRow("'ABC' COLLATE NOCASE BETWEEN 'abc' AND 'abd'", true)]
@@ -133,14 +133,14 @@ public class ExtendedOperatorTests : RelationalInMemoryTestBase
 
     // ---- && ----
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("ARRAY[1,2] && ARRAY[2,3]", true)]
     [DataRow("ARRAY[1] && ARRAY[3]", false)]
     [DataRow("'{1,2}'::integer[] && '{5}'::integer[]", false)]
     public void AmpersandAmpersand_IsArrayOverlap_InPostgreSql(string expression, bool expected) =>
         AssertValue(PostgreSql, expression, expected);
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("1 && 0", false)]
     [DataRow("1 && 1", true)]
     public void AmpersandAmpersand_IsLogicalAnd_InTheMySqlFamily(string expression, bool expected) =>
@@ -148,7 +148,7 @@ public class ExtendedOperatorTests : RelationalInMemoryTestBase
 
     // ---- arrays ----
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("ARRAY[1,2,3][2]", 2)]
     [DataRow("ARRAY[1,2][1] = 1", true)]
     [DataRow("('{1,2}'::integer[])[2] = 2", true)]
@@ -163,7 +163,7 @@ public class ExtendedOperatorTests : RelationalInMemoryTestBase
         AssertValue(PostgreSql, "ARRAY[1,2][0]", null);
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("ARRAY[1,2,3] @> ARRAY[2]", true)]
     [DataRow("ARRAY[1] @> ARRAY[2]", false)]
     [DataRow("ARRAY[2] <@ ARRAY[1,2]", true)]
@@ -172,7 +172,7 @@ public class ExtendedOperatorTests : RelationalInMemoryTestBase
     public void Containment_OnArrays(string expression, bool expected) =>
         AssertValue(PostgreSql, expression, expected);
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("2 = ANY (ARRAY[1,2,3])", true)]
     [DataRow("5 = ANY ('{1,2}'::integer[])", false)]
     [DataRow("1 < ALL (ARRAY[2,3])", true)]
@@ -180,7 +180,7 @@ public class ExtendedOperatorTests : RelationalInMemoryTestBase
     public void AnyAndAll_OverAnArray(string expression, bool? expected) =>
         AssertValue(PostgreSql, expression, expected);
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("(ARRAY[1,2] || 3) = ARRAY[1,2,3]", true)]
     [DataRow("(ARRAY[1] || ARRAY[2]) = ARRAY[1,2]", true)]
     [DataRow("(4 || ARRAY[1]) = ARRAY[4,1]", true)]
@@ -201,7 +201,7 @@ public class ExtendedOperatorTests : RelationalInMemoryTestBase
 
     // ---- JSON ----
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("'{\"a\":1,\"b\":\"x\"}' -> 'a'", "1")]
     [DataRow("'{\"a\":1,\"b\":\"x\"}' ->> 'b'", "x")]
     [DataRow("'{\"a\":1}' ->> 'a'", "1")]
@@ -212,13 +212,13 @@ public class ExtendedOperatorTests : RelationalInMemoryTestBase
     public void Arrows_ExtractElements(string expression, string expected) =>
         AssertValue(PostgreSql, expression, expected);
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("'{\"a\":1}' ->> 'missing'")]
     [DataRow("'{\"a\":null}' ->> 'a'")]
     public void Arrows_ReturnNullForMissingOrJsonNull(string expression) =>
         AssertValue(PostgreSql, expression, null);
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("'{\"a\":1,\"b\":2}' @> '{\"a\":1}'", true)]
     [DataRow("'{\"a\":1}' @> '{\"a\":1,\"b\":2}'", false)]
     [DataRow("'{\"a\":1}' <@ '{\"a\":1,\"b\":2}'", true)]
@@ -227,7 +227,7 @@ public class ExtendedOperatorTests : RelationalInMemoryTestBase
     public void JsonContainment(string expression, bool expected) =>
         AssertValue(PostgreSql, expression, expected);
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("'{\"a\":1}' ? 'a'", true)]
     [DataRow("'{\"a\":1}' ? 'b'", false)]
     [DataRow("'[\"x\",\"y\"]' ? 'y'", true)]
@@ -264,7 +264,7 @@ public class ExtendedOperatorTests : RelationalInMemoryTestBase
         Assert.AreEqual("3", Scalar(context, "SELECT body ->> 'size' FROM docs WHERE id = 2"));
     }
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("'{\"a\":{\"b\":2}}' -> '$.a.b'", "2")]
     [DataRow("'{\"a\":\"x\"}' -> '$.a'", "\"x\"")]
     [DataRow("'[1,2,3]' ->> '$[1]'", "2")]
@@ -281,7 +281,7 @@ public class ExtendedOperatorTests : RelationalInMemoryTestBase
 
     // ---- OVERLAPS ----
 
-    [DataTestMethod]
+    [TestMethod]
     [DataRow("(1, 5) OVERLAPS (4, 8)", true)]
     [DataRow("(1, 3) OVERLAPS (3, 5)", false)]
     [DataRow("(1, 5) OVERLAPS (6, 8)", false)]

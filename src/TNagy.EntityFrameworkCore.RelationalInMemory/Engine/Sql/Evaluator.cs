@@ -5,7 +5,11 @@ using System.Text.RegularExpressions;
 namespace TNagy.EntityFrameworkCore.RelationalInMemory.Engine.Sql;
 
 /// <summary>A column visible to an expression: the alias of its source and its name.</summary>
-internal sealed record ScopeColumn(string Table, string Column, string? Collation = null);
+/// <summary>
+/// A column a row exposes. A hidden column is reachable only by its qualified name: it is left out of * and of
+/// unqualified references, as the right side of a USING join and the excluded row of an upsert are.
+/// </summary>
+internal sealed record ScopeColumn(string Table, string Column, string? Collation = null, bool Hidden = false);
 
 /// <summary>The columns a row exposes, in row order.</summary>
 internal sealed class Scope
@@ -34,6 +38,11 @@ internal sealed class Scope
                 continue;
             }
 
+            if (table is null && candidate.Hidden)
+            {
+                continue;
+            }
+
             if (found >= 0)
             {
                 throw new RelationalInMemoryException(
@@ -51,7 +60,7 @@ internal sealed class Scope
 /// <summary>Runs a nested SELECT for an expression that needs its rows.</summary>
 internal interface ISubqueryRunner
 {
-    QueryResult RunSubquery(SelectStmt select, EvalContext outer);
+    QueryResult RunSubquery(QueryStmt query, EvalContext outer);
 }
 
 /// <summary>Everything an expression needs while it is evaluated.</summary>
@@ -65,7 +74,9 @@ internal sealed class EvalContext
         IReadOnlyDictionary<string, object?> parameters,
         ISubqueryRunner? runner,
         EvalContext? outer = null,
-        IReadOnlyList<object?[]>? group = null)
+        IReadOnlyList<object?[]>? group = null,
+        WindowSet? windows = null,
+        int unit = -1)
     {
         Scope = scope;
         Row = row;
@@ -73,6 +84,8 @@ internal sealed class EvalContext
         Runner = runner;
         Outer = outer;
         Group = group;
+        Windows = windows;
+        Unit = unit;
     }
 
     public Scope Scope { get; }
@@ -89,6 +102,12 @@ internal sealed class EvalContext
     /// <summary>The rows of the current group when evaluating an aggregate query; null outside grouping.</summary>
     public IReadOnlyList<object?[]>? Group { get; }
 
+    /// <summary>The window values of the query this row belongs to; null outside a SELECT that has window functions.</summary>
+    public WindowSet? Windows { get; }
+
+    /// <summary>The position of this row (or group) among the query's units, for window values.</summary>
+    public int Unit { get; }
+
     public EvalContext WithRow(object?[] row, IReadOnlyList<object?[]>? group = null) =>
         new(Scope, row, Parameters, Runner, Outer, group ?? Group);
 }
@@ -99,8 +118,11 @@ internal static class Evaluator
 {
     private static readonly HashSet<string> AggregateNames = new(StringComparer.OrdinalIgnoreCase)
     {
-        "COUNT", "SUM", "AVG", "MIN", "MAX", "TOTAL", "GROUP_CONCAT",
+        "COUNT", "SUM", "AVG", "MIN", "MAX", "TOTAL", "GROUP_CONCAT", "STRING_AGG",
     };
+
+    /// <summary>True for the names of the aggregate functions that the engine folds.</summary>
+    public static bool IsAggregateName(string name) => AggregateNames.Contains(name);
 
     public static bool IsAggregate(Call call) =>
         AggregateNames.Contains(call.Name) && (call.Name is not ("MIN" or "MAX") || call.Args.Count <= 1);
@@ -126,6 +148,8 @@ internal static class Evaluator
             || c.Whens.Any(w => ContainsAggregate(w.When) || ContainsAggregate(w.Then))
             || (c.Else is not null && ContainsAggregate(c.Else)),
         CastExpr c => ContainsAggregate(c.Operand),
+        // A window call is not a GROUP BY aggregate, even when its function is one.
+        WindowCall => false,
         _ => false,
     };
 
@@ -203,6 +227,16 @@ internal static class Evaluator
                 var scalarRows = Run(scalar.Select, ctx).Rows;
                 return scalarRows.Count == 0 ? null : scalarRows[0][0];
 
+            case WindowCall window:
+                if (ctx.Windows is null)
+                {
+                    throw new RelationalInMemoryException(
+                        RelationalInMemoryErrorCode.NotSupported,
+                        "Window functions are only allowed in the select list and ORDER BY of a SELECT.");
+                }
+
+                return ctx.Windows.ValueOf(window, ctx.Unit);
+
             default:
                 throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotSupported, $"Unsupported expression {expr.GetType().Name}.");
         }
@@ -211,14 +245,14 @@ internal static class Evaluator
     /// <summary>Evaluates an expression as a WHERE-style condition: true, false or unknown (null).</summary>
     public static bool? Predicate(Expr expr, EvalContext ctx) => SqlValue.Truth(Eval(expr, ctx));
 
-    private static QueryResult Run(SelectStmt select, EvalContext ctx)
+    private static QueryResult Run(QueryStmt query, EvalContext ctx)
     {
         if (ctx.Runner is null)
         {
             throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotSupported, "Subqueries are not allowed here.");
         }
 
-        return ctx.Runner.RunSubquery(select, ctx);
+        return ctx.Runner.RunSubquery(query, ctx);
     }
 
     private static object? ReadColumn(ColumnRef column, EvalContext ctx)
@@ -881,7 +915,13 @@ internal static class Evaluator
                 return args[0] is not null && args[1] is not null && SqlValue.Compare(args[0]!, args[1]!) == 0 ? null : args[0];
 
             case "LENGTH":
-                return args[0] is null ? null : (object)(long)Text(args[0]!).Length;
+                return args[0] switch
+                {
+                    null => null,
+                    // The length of a blob is its byte count; the text of a value is not.
+                    byte[] bytes => (object)(long)bytes.Length,
+                    _ => (long)Text(args[0]!).Length,
+                };
 
             case "UPPER":
                 return args[0] is null ? null : Text(args[0]!).ToUpperInvariant();
@@ -890,13 +930,19 @@ internal static class Evaluator
                 return args[0] is null ? null : Text(args[0]!).ToLowerInvariant();
 
             case "TRIM":
-                return args[0] is null ? null : Text(args[0]!).Trim();
+                return Trim(args, (text, chars) => text.Trim(chars));
 
             case "LTRIM":
-                return args[0] is null ? null : Text(args[0]!).TrimStart();
+                return Trim(args, (text, chars) => text.TrimStart(chars));
 
             case "RTRIM":
-                return args[0] is null ? null : Text(args[0]!).TrimEnd();
+                return Trim(args, (text, chars) => text.TrimEnd(chars));
+
+            case "IIF":
+                return SqlValue.Truth(args[0]) == true ? args[1] : args.Length > 2 ? args[2] : null;
+
+            case "INSTR":
+                return args.Any(a => a is null) ? null : (object)(long)(Text(args[0]!).IndexOf(Text(args[1]!), StringComparison.Ordinal) + 1);
 
             case "REPLACE":
                 return args.Any(a => a is null) ? null : Text(args[0]!).Replace(Text(args[1]!), Text(args[2]!), StringComparison.Ordinal);
@@ -927,24 +973,48 @@ internal static class Evaluator
         }
     }
 
+    private static object? Trim(object?[] args, Func<string, char[], string> trim)
+    {
+        if (args[0] is null || args.Length > 1 && args[1] is null)
+        {
+            return null;
+        }
+
+        // A second argument gives the characters to remove; without it, spaces are removed.
+        var chars = args.Length > 1 ? Text(args[1]!).ToCharArray() : [' '];
+        return trim(Text(args[0]!), chars);
+    }
+
     private static object? Substring(object?[] args)
     {
-        if (args[0] is null || args[1] is null)
+        if (args[0] is null || args[1] is null || args.Length > 2 && args[2] is null)
         {
             return null;
         }
 
         var text = Text(args[0]!);
-        var start = (int)ToNumber(args[1]!);
-        // SQL positions are one-based; zero and negative starts count from the end.
-        var index = start > 0 ? start - 1 : Math.Max(text.Length + start, 0);
-        if (index >= text.Length)
+        var length = text.Length;
+        var start = (long)ToNumber(args[1]!);
+        // Positions are one-based. Zero is the position before the first character, so it shortens a length
+        // argument by one; a negative start counts from the end. The window is then clipped to the text.
+        var index = start > 0 ? start - 1 : start == 0 ? -1 : length + start;
+        long begin;
+        long end;
+        if (args.Length < 3)
         {
-            return string.Empty;
+            begin = index;
+            end = length;
+        }
+        else
+        {
+            var count = (long)ToNumber(args[2]!);
+            begin = count >= 0 ? index : index + count;
+            end = count >= 0 ? index + count : index;
         }
 
-        var length = args.Length > 2 && args[2] is not null ? (int)ToNumber(args[2]!) : text.Length - index;
-        return text.Substring(index, Math.Clamp(length, 0, text.Length - index));
+        begin = Math.Max(begin, 0);
+        end = Math.Min(end, length);
+        return end <= begin ? string.Empty : text.Substring((int)begin, (int)(end - begin));
     }
 
     private static object? Aggregate(Call call, EvalContext ctx)
@@ -966,7 +1036,22 @@ internal static class Evaluator
             }
         }
 
-        if (call.Distinct)
+        // The separator is an argument of GROUP_CONCAT and STRING_AGG; it is the same for every row, so the first row's value is used.
+        var separator = ",";
+        if (call.Args.Count > 1 && ctx.Group!.Count > 0)
+        {
+            var separatorValue = Eval(call.Args[1], ctx.WithRow(ctx.Group[0], group: null));
+            separator = separatorValue is null ? null! : Text(separatorValue);
+        }
+
+        return Fold(name, values, call.Distinct, separator);
+    }
+
+    /// <summary>Folds the non-NULL values of an aggregate. GROUP BY aggregates and window aggregates both use it.</summary>
+    public static object? Fold(string name, List<object> values, bool distinct, string? separator)
+    {
+        name = name.ToUpperInvariant();
+        if (distinct)
         {
             values = values.Distinct(KeyEqualityComparer.Instance).ToList();
         }
@@ -992,10 +1077,11 @@ internal static class Evaluator
                 return values.Count == 0 ? null : values.Aggregate((a, b) => SqlValue.Compare(b, a) > 0 ? b : a);
 
             case "GROUP_CONCAT":
-                return values.Count == 0 ? null : string.Join(",", values.Select(Text));
+            case "STRING_AGG":
+                return values.Count == 0 || separator is null ? null : string.Join(separator, values.Select(Text));
 
             default:
-                throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotSupported, $"Unknown aggregate {call.Name}.");
+                throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotSupported, $"Unknown aggregate {name}.");
         }
     }
 

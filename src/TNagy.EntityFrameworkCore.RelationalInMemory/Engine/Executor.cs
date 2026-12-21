@@ -26,9 +26,14 @@ internal sealed class Executor : ISubqueryRunner
 
     private sealed record Projection(Expr Expr, string Name, string? Alias);
 
+    /// <summary>Common table expressions visible to the statement being run, by name.</summary>
+    private Dictionary<string, QueryResult> _ctes = new(StringComparer.OrdinalIgnoreCase);
+
     public QueryResult Run(Statement statement) => statement switch
     {
-        SelectStmt select => Select(select, outer: null),
+        QueryStmt query => RunQuery(query, outer: null),
+        WithWriteStmt write => BindCtes(write.Ctes, write.Recursive, outer: null, () => Run(write.Body)),
+        MergeStmt merge => Statement(() => Merge(merge)),
         InsertStmt insert => Statement(() => Insert(insert)),
         UpdateStmt update => Statement(() => Update(update)),
         DeleteStmt delete => Statement(() => Delete(delete)),
@@ -40,9 +45,18 @@ internal sealed class Executor : ISubqueryRunner
         _ => throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotSupported, "Statement not supported here."),
     };
 
-    QueryResult ISubqueryRunner.RunSubquery(SelectStmt select, EvalContext outer) => Select(select, outer);
+    QueryResult ISubqueryRunner.RunSubquery(QueryStmt query, EvalContext outer) => RunQuery(query, outer);
 
-    /// <summary>Runs a write and then checks its foreign keys against the state the whole statement leaves.</summary>
+    /// <summary>Runs a SELECT, a set operation or a WITH clause.</summary>
+    private QueryResult RunQuery(QueryStmt query, EvalContext? outer) => query switch
+    {
+        SelectStmt select => Select(select, outer),
+        SetOpStmt operation => SetOperation(operation, outer),
+        WithStmt with => With(with, outer),
+        _ => throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotSupported, "Query not supported here."),
+    };
+
+    /// <summary>Runs the statement's writes, then checks its foreign keys against the state the whole statement leaves.</summary>
     private QueryResult Statement(Func<QueryResult> write)
     {
         var result = write();
@@ -65,11 +79,205 @@ internal sealed class Executor : ISubqueryRunner
         return result;
     }
 
-    // ---- SELECT ----
+    // ---- WITH, set operations and SELECT ----
+
+    /// <summary>
+    /// Runs a WITH clause. Each common table expression is bound in order, so later ones can read earlier ones. A name bound
+    /// here hides a table of the same name for the query only.
+    /// </summary>
+    private QueryResult With(WithStmt with, EvalContext? outer) =>
+        BindCtes(with.Ctes, with.Recursive, outer, () => RunQuery(with.Body, outer));
+
+    /// <summary>
+    /// Binds the common table expressions in order, then runs the body with them visible. A name bound here hides a table
+    /// of the same name for the body only.
+    /// </summary>
+    private QueryResult BindCtes(IReadOnlyList<CteDef> ctes, bool recursive, EvalContext? outer, Func<QueryResult> body)
+    {
+        var saved = _ctes;
+        _ctes = new Dictionary<string, QueryResult>(saved, StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            foreach (var cte in ctes)
+            {
+                var result = recursive && cte.Query is SetOpStmt { Kind: "UNION" } union
+                    ? RecursiveCte(cte, union, outer)
+                    : RunQuery(cte.Query, outer);
+                _ctes[cte.Name] = Named(result, cte);
+            }
+
+            return body();
+        }
+        finally
+        {
+            _ctes = saved;
+        }
+    }
+
+    /// <summary>Gives a common table expression its declared column names, when it declares any.</summary>
+    private static QueryResult Named(QueryResult result, CteDef cte)
+    {
+        if (cte.Columns is null)
+        {
+            return result;
+        }
+
+        if (cte.Columns.Count != result.Columns.Length)
+        {
+            throw new RelationalInMemoryException(
+                RelationalInMemoryErrorCode.InvalidValue,
+                $"table {cte.Name} has {cte.Columns.Count} columns named but {result.Columns.Length} values.");
+        }
+
+        return new QueryResult(cte.Columns.ToArray(), result.Rows, 0);
+    }
+
+    /// <summary>
+    /// Runs a recursive common table expression. The anchor (the left operand of UNION) runs once; the recursive term (the
+    /// right operand) then runs over the rows the previous step added, until a step adds none. UNION drops a row that was
+    /// already produced, which is what ends a cycle; UNION ALL keeps every row.
+    /// </summary>
+    private QueryResult RecursiveCte(CteDef cte, SetOpStmt union, EvalContext? outer)
+    {
+        // The anchor may not read the expression itself, so the name is bound to no rows while it runs.
+        _ctes[cte.Name] = new QueryResult(cte.Columns?.ToArray() ?? [], [], 0);
+        var anchor = Named(RunQuery(union.Left, outer), cte);
+        var columns = anchor.Columns;
+        var seen = new HashSet<object?[]>(KeyComparer.Instance);
+        var produced = new List<object?[]>();
+        var working = new List<object?[]>();
+        foreach (var row in anchor.Rows)
+        {
+            if (union.All || seen.Add(row))
+            {
+                produced.Add(row);
+                working.Add(row);
+            }
+        }
+
+        while (working.Count > 0)
+        {
+            _ctes[cte.Name] = new QueryResult(columns, working, 0);
+            var step = RunQuery(union.Right, outer);
+            if (step.Columns.Length != columns.Length)
+            {
+                throw ColumnCountMismatch(union.Kind, columns.Length, step.Columns.Length);
+            }
+
+            var next = new List<object?[]>();
+            foreach (var row in step.Rows)
+            {
+                if (union.All || seen.Add(row))
+                {
+                    next.Add(row);
+                }
+            }
+
+            produced.AddRange(next);
+            working = next;
+        }
+
+        return new QueryResult(columns, produced, 0);
+    }
+
+    private static RelationalInMemoryException ColumnCountMismatch(string kind, int left, int right) =>
+        new(
+            RelationalInMemoryErrorCode.InvalidValue,
+            $"SELECTs to the left and right of {kind} do not have the same number of result columns ({left} and {right}).");
+
+    /// <summary>UNION, INTERSECT and EXCEPT, with or without ALL. NULLs count as equal rows, as they do in DISTINCT.</summary>
+    private QueryResult SetOperation(SetOpStmt op, EvalContext? outer)
+    {
+        var left = RunQuery(op.Left, outer);
+        var right = RunQuery(op.Right, outer);
+        if (left.Columns.Length != right.Columns.Length)
+        {
+            throw ColumnCountMismatch(op.Kind, left.Columns.Length, right.Columns.Length);
+        }
+
+        var rightRows = new HashSet<object?[]>(right.Rows, KeyComparer.Instance);
+        var rows = (op.Kind, op.All) switch
+        {
+            ("UNION", true) => left.Rows.Concat(right.Rows).ToList(),
+            ("UNION", false) => Distinct(left.Rows.Concat(right.Rows)),
+            ("INTERSECT", true) => Multiset(left.Rows, right.Rows, intersect: true),
+            ("INTERSECT", false) => Distinct(left.Rows).Where(rightRows.Contains).ToList(),
+            ("EXCEPT", true) => Multiset(left.Rows, right.Rows, intersect: false),
+            ("EXCEPT", false) => Distinct(left.Rows).Where(row => !rightRows.Contains(row)).ToList(),
+            _ => throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotSupported, $"Unknown set operation {op.Kind}."),
+        };
+
+        if (op.OrderBy.Count > 0)
+        {
+            // A compound query orders by its result columns: by position, or by a name the first SELECT gives them.
+            var positions = ResultPositions(op.OrderBy, left.Columns);
+            var terms = op.OrderBy.Select((term, k) => (Term: term, Position: positions[k])).ToList();
+            rows = SqlOrdering.SortRows(rows, row => terms.Select(t => row[t.Position]).ToArray(), op.OrderBy, new bool?[op.OrderBy.Count]);
+        }
+
+        return new QueryResult(left.Columns, Page(rows, op.Limit, op.Offset, outer), 0);
+    }
+
+    private static int[] ResultPositions(IReadOnlyList<OrderItem> order, string[] columns) =>
+        order.Select(term => term.Expr switch
+        {
+            Literal { Value: long position } when position >= 1 && position <= columns.Length => (int)position - 1,
+            Literal { Value: long } => throw new RelationalInMemoryException(
+                RelationalInMemoryErrorCode.InvalidValue,
+                "ORDER BY position is out of range of the result columns."),
+            ColumnRef { Table: null } column => IndexOfColumn(columns, column.Column),
+            _ => throw new RelationalInMemoryException(
+                RelationalInMemoryErrorCode.NotSupported,
+                "ORDER BY of a compound query must name a result column or give its position."),
+        }).ToArray();
+
+    private static int IndexOfColumn(string[] columns, string name)
+    {
+        var index = Array.FindIndex(columns, c => string.Equals(c, name, StringComparison.OrdinalIgnoreCase));
+        return index >= 0
+            ? index
+            : throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotFound, $"ORDER BY column {name} is not in the result.");
+    }
+
+    private static List<object?[]> Distinct(IEnumerable<object?[]> rows)
+    {
+        var seen = new HashSet<object?[]>(KeyComparer.Instance);
+        return rows.Where(row => seen.Add(row)).ToList();
+    }
+
+    /// <summary>
+    /// INTERSECT ALL keeps a row as often as both sides hold it; EXCEPT ALL keeps a left row as often as the right side
+    /// does not cancel it.
+    /// </summary>
+    private static List<object?[]> Multiset(List<object?[]> left, List<object?[]> right, bool intersect)
+    {
+        var counts = new Dictionary<object?[], int>(KeyComparer.Instance);
+        foreach (var row in right)
+        {
+            counts[row] = counts.GetValueOrDefault(row) + 1;
+        }
+
+        var result = new List<object?[]>();
+        foreach (var row in left)
+        {
+            var present = counts.GetValueOrDefault(row) > 0;
+            if (present)
+            {
+                counts[row]--;
+            }
+
+            if (present == intersect)
+            {
+                result.Add(row);
+            }
+        }
+
+        return result;
+    }
 
     private QueryResult Select(SelectStmt s, EvalContext? outer)
     {
-        var (scope, rows) = Source(s);
+        var (scope, rows) = Source(s.From, s.Joins);
         var items = ExpandItems(s.Items, scope);
         var baseContext = new EvalContext(scope, EvalContext.NoRow, _parameters, this, outer);
 
@@ -83,30 +291,38 @@ internal sealed class Executor : ISubqueryRunner
             || items.Any(i => Evaluator.ContainsAggregate(i.Expr))
             || s.OrderBy.Any(o => Evaluator.ContainsAggregate(o.Expr));
 
-        var outputs = new List<(object?[] Values, object?[] Keys)>();
+        // The units are the rows, or the groups of an aggregate query. A window function sees all of them, so every
+        // unit exists before any unit is projected.
+        var windows = new WindowSet();
+        var units = new List<EvalContext>();
         if (aggregate)
         {
             foreach (var group in Groups(s, rows, baseContext))
             {
                 var representative = group.Count > 0 ? group[0] : new object?[scope.Columns.Count];
-                var groupContext = new EvalContext(scope, representative, _parameters, this, outer, group);
+                var groupContext = new EvalContext(scope, representative, _parameters, this, outer, group, windows, units.Count);
                 if (s.Having is not null && Evaluator.Predicate(s.Having, groupContext) != true)
                 {
                     continue;
                 }
 
-                var values = Project(items, groupContext);
-                outputs.Add((values, OrderKeys(s.OrderBy, items, values, groupContext)));
+                units.Add(groupContext);
             }
         }
         else
         {
             foreach (var row in rows)
             {
-                var context = baseContext.WithRow(row);
-                var values = Project(items, context);
-                outputs.Add((values, OrderKeys(s.OrderBy, items, values, context)));
+                units.Add(new EvalContext(scope, row, _parameters, this, outer, null, windows, units.Count));
             }
+        }
+
+        windows.Units = units;
+        var outputs = new List<(object?[] Values, object?[] Keys)>();
+        foreach (var context in units)
+        {
+            var values = Project(items, context);
+            outputs.Add((values, OrderKeys(s.OrderBy, items, values, context)));
         }
 
         if (s.Distinct)
@@ -117,53 +333,30 @@ internal sealed class Executor : ISubqueryRunner
 
         if (s.OrderBy.Count > 0)
         {
-            var descending = s.OrderBy.Select(o => o.Descending).ToArray();
             var ignoreCase = s.OrderBy.Select(o => Evaluator.CollationOf(o.Expr, baseContext)).ToArray();
-            var indexed = outputs.Select((o, i) => (o, i)).ToList();
-            indexed.Sort((x, y) =>
-            {
-                for (var k = 0; k < descending.Length; k++)
-                {
-                    var c = CompareNullsFirst(x.o.Keys[k], y.o.Keys[k], ignoreCase[k]);
-                    if (c != 0)
-                    {
-                        return descending[k] ? -c : c;
-                    }
-                }
-
-                return x.i.CompareTo(y.i);
-            });
-            outputs = indexed.Select(x => x.o).ToList();
+            outputs = SqlOrdering.SortRows(outputs, o => o.Keys, s.OrderBy, ignoreCase);
         }
 
-        var offset = s.Offset is null ? 0 : (int)ToLimit(s.Offset, outer);
-        var limit = s.Limit is null ? long.MaxValue : ToLimit(s.Limit, outer);
-        var result = outputs.Skip(offset).Take((int)Math.Min(limit, int.MaxValue)).Select(o => o.Values).ToList();
-
+        var result = Page(outputs.Select(o => o.Values).ToList(), s.Limit, s.Offset, outer);
         return new QueryResult(items.Select(i => i.Name).ToArray(), result, 0);
     }
 
-    private long ToLimit(Expr expr, EvalContext? outer)
+    /// <summary>
+    /// Applies OFFSET then LIMIT. A NULL limit means no limit, and a negative one does too, as in SQLite; a negative offset
+    /// skips nothing.
+    /// </summary>
+    private List<T> Page<T>(List<T> rows, Expr? limit, Expr? offset, EvalContext? outer)
     {
-        var value = Evaluator.Eval(expr, new EvalContext(new Scope([]), EvalContext.NoRow, _parameters, this, outer));
-        return value is null ? long.MaxValue : (long)SqlValue.ToDouble(Evaluator.ToNumber(value));
+        var skip = offset is null ? 0L : Math.Max(0L, ToLimit(offset, outer) ?? 0L);
+        var take = limit is null ? null : ToLimit(limit, outer);
+        var count = take is null or < 0 ? long.MaxValue : take.Value;
+        return rows.Skip((int)Math.Min(skip, int.MaxValue)).Take((int)Math.Min(count, int.MaxValue)).ToList();
     }
 
-    private static int CompareNullsFirst(object? a, object? b, bool? ignoreCase = null)
+    private long? ToLimit(Expr expr, EvalContext? outer)
     {
-        if (a is null || b is null)
-        {
-            if (a is null && b is null)
-            {
-                return 0;
-            }
-
-            // Where the dialect sorts NULL last, NULL is greater than every value.
-            var nullIsLowest = Dialect.NullsSortFirst(DialectScope.Current);
-            return (a is null) == nullIsLowest ? -1 : 1;
-        }
-
-        return SqlValue.Compare(a, b, ignoreCase);
+        var value = Evaluator.Eval(expr, new EvalContext(new Scope([]), EvalContext.NoRow, _parameters, this, outer));
+        return value is null ? null : (long)SqlValue.ToDouble(Evaluator.ToNumber(value));
     }
 
     private IEnumerable<List<object?[]>> Groups(SelectStmt s, List<object?[]> rows, EvalContext baseContext)
@@ -202,7 +395,8 @@ internal sealed class Executor : ISubqueryRunner
             {
                 foreach (var column in scope.Columns)
                 {
-                    if (item.StarTable is null || string.Equals(column.Table, item.StarTable, StringComparison.OrdinalIgnoreCase))
+                    // A column hidden by a USING join is not part of *.
+                    if (!column.Hidden && (item.StarTable is null || string.Equals(column.Table, item.StarTable, StringComparison.OrdinalIgnoreCase)))
                     {
                         result.Add(new Projection(new ColumnRef(column.Table, column.Column), column.Column, null));
                     }
@@ -236,13 +430,29 @@ internal sealed class Executor : ISubqueryRunner
         return values;
     }
 
-    /// <summary>ORDER BY keys. A bare name that matches a select alias sorts by that output column.</summary>
+    /// <summary>
+    /// ORDER BY keys. A position (a bare integer) sorts by that output column, and a bare name that matches a select alias
+    /// sorts by that output column.
+    /// </summary>
     private object?[] OrderKeys(IReadOnlyList<OrderItem> order, List<Projection> items, object?[] values, EvalContext context)
     {
         var keys = new object?[order.Count];
         for (var k = 0; k < order.Count; k++)
         {
             var expr = order[k].Expr;
+            if (expr is Literal { Value: long position })
+            {
+                if (position < 1 || position > items.Count)
+                {
+                    throw new RelationalInMemoryException(
+                        RelationalInMemoryErrorCode.InvalidValue,
+                        "ORDER BY position is out of range of the result columns.");
+                }
+
+                keys[k] = values[position - 1];
+                continue;
+            }
+
             var alias = expr is ColumnRef { Table: null } column
                 ? items.FindIndex(i => string.Equals(i.Alias, column.Column, StringComparison.OrdinalIgnoreCase))
                 : -1;
@@ -252,35 +462,66 @@ internal sealed class Executor : ISubqueryRunner
         return keys;
     }
 
-    private (Scope Scope, List<object?[]> Rows) Source(SelectStmt s)
+    private (Scope Scope, List<object?[]> Rows) Source(FromSource? from, IReadOnlyList<JoinClause> joins)
     {
-        if (s.From is null)
+        if (from is null)
         {
             return (new Scope([]), [EvalContext.NoRow]);
         }
 
-        var (scope, rows) = Load(s.From);
-        foreach (var join in s.Joins)
+        var (scope, rows) = Load(from);
+        foreach (var join in joins)
         {
             var (rightScope, rightRows) = Load(join.Source);
-            var combined = new Scope(scope.Columns.Concat(rightScope.Columns).ToList());
+            var (on, shared) = JoinCondition(join, scope, rightScope);
+            // The right side's USING columns are hidden: the left side's copy is the one that is shown.
+            var rightColumns = rightScope.Columns
+                .Select((c, i) => shared.Any(p => p.Right == i) ? c with { Hidden = true } : c);
+            var combined = new Scope(scope.Columns.Concat(rightColumns).ToList());
+            var leftWidth = scope.Columns.Count;
+            var rightWidth = rightScope.Columns.Count;
+            var keepLeft = join.Kind is "LEFT" or "FULL";
+            var keepRight = join.Kind is "RIGHT" or "FULL";
+            var rightMatched = new bool[rightRows.Count];
+
             var result = new List<object?[]>();
             foreach (var left in rows)
             {
                 var matched = false;
-                foreach (var right in rightRows)
+                for (var j = 0; j < rightRows.Count; j++)
                 {
-                    var row = Concat(left, right);
-                    if (join.On is null || Evaluator.Predicate(join.On, new EvalContext(combined, row, _parameters, this)) == true)
+                    var row = Concat(left, rightRows[j]);
+                    if (on is null || Evaluator.Predicate(on, new EvalContext(combined, row, _parameters, this)) == true)
                     {
                         result.Add(row);
                         matched = true;
+                        rightMatched[j] = true;
                     }
                 }
 
-                if (!matched && join.Kind == "LEFT")
+                if (!matched && keepLeft)
                 {
-                    result.Add(Concat(left, new object?[rightScope.Columns.Count]));
+                    result.Add(Concat(left, new object?[rightWidth]));
+                }
+            }
+
+            if (keepRight)
+            {
+                for (var j = 0; j < rightRows.Count; j++)
+                {
+                    if (rightMatched[j])
+                    {
+                        continue;
+                    }
+
+                    var row = Concat(new object?[leftWidth], rightRows[j]);
+                    // A USING column of an unmatched right row takes the right side's value, as COALESCE would.
+                    foreach (var (leftIndex, rightIndex) in shared)
+                    {
+                        row[leftIndex] = rightRows[j][rightIndex];
+                    }
+
+                    result.Add(row);
                 }
             }
 
@@ -291,13 +532,61 @@ internal sealed class Executor : ISubqueryRunner
         return (scope, rows);
     }
 
+    /// <summary>
+    /// The condition of a join. USING and NATURAL compare the columns the two sides share, and return the pairs of positions
+    /// they compare, so the right side's copies can be hidden.
+    /// </summary>
+    private static (Expr? On, List<(int Left, int Right)> Shared) JoinCondition(JoinClause join, Scope left, Scope right)
+    {
+        if (join.On is not null || join.Using is null && !join.Natural)
+        {
+            return (join.On, []);
+        }
+
+        var names = join.Using ?? left.Columns
+            .Where(c => !c.Hidden)
+            .Select(c => c.Column)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Where(name => right.Columns.Any(c => string.Equals(c.Column, name, StringComparison.OrdinalIgnoreCase)))
+            .ToList();
+
+        var shared = new List<(int Left, int Right)>();
+        Expr? on = null;
+        foreach (var name in names)
+        {
+            var leftIndex = left.Resolve(null, name);
+            var rightIndex = right.Resolve(null, name);
+            if (leftIndex < 0 || rightIndex < 0)
+            {
+                throw new RelationalInMemoryException(
+                    RelationalInMemoryErrorCode.NotFound,
+                    $"cannot join using column {name} - column not present in both tables.");
+            }
+
+            shared.Add((leftIndex, rightIndex));
+            var equal = new BinaryOp(
+                "=",
+                new ColumnRef(left.Columns[leftIndex].Table, name),
+                new ColumnRef(right.Columns[rightIndex].Table, name));
+            on = on is null ? equal : new BinaryOp("AND", on, equal);
+        }
+
+        return (on, shared);
+    }
+
     private (Scope Scope, List<object?[]> Rows) Load(FromSource source)
     {
         if (source.Subquery is not null)
         {
-            var derived = Select(source.Subquery, outer: null);
+            var derived = RunQuery(source.Subquery, outer: null);
             var columns = derived.Columns.Select(c => new ScopeColumn(source.Alias, c)).ToList();
             return (new Scope(columns), derived.Rows);
+        }
+
+        if (_ctes.TryGetValue(source.Table!, out var cte))
+        {
+            var columns = cte.Columns.Select(c => new ScopeColumn(source.Alias, c)).ToList();
+            return (new Scope(columns), cte.Rows);
         }
 
         var table = _catalog.Get(source.Table!);
@@ -327,11 +616,25 @@ internal sealed class Executor : ISubqueryRunner
             : s.Columns.Count == 0
             ? Enumerable.Range(0, def.Columns.Count).ToArray()
             : s.Columns.Select(c => ColumnIndex(def, c)).ToArray();
-        var listedColumns = new HashSet<int>(targets);
+
+        IReadOnlyList<string>? target = s.Upsert?.Target;
+        if (target is not null && !table.HasUniqueKeyOn(target))
+        {
+            throw new RelationalInMemoryException(
+                RelationalInMemoryErrorCode.InvalidValue,
+                $"ON CONFLICT target does not match a primary key or unique index of table {def.Name}.");
+        }
+
+        // An INSERT ... SELECT inserts the query's rows, which are read before any of them is written.
+        IEnumerable<IReadOnlyList<Expr>> source = s.Query is null
+            ? s.Rows
+            : RunQuery(s.Query, outer: null).Rows
+                .Select(row => (IReadOnlyList<Expr>)row.Select(value => (Expr)new Literal(value)).ToList())
+                .ToList();
 
         var constant = new EvalContext(new Scope([]), EvalContext.NoRow, _parameters, this);
         var inserted = new List<object?[]>();
-        foreach (var values in s.Rows)
+        foreach (var values in source)
         {
             if (values.Count != targets.Length)
             {
@@ -340,23 +643,37 @@ internal sealed class Executor : ISubqueryRunner
                     $"{values.Count} values for {targets.Length} columns in table {def.Name}.");
             }
 
-            var row = new object?[def.Columns.Count];
-            // A column the statement does not list takes its database default, if it has one; otherwise it is NULL.
-            for (var i = 0; i < def.Columns.Count; i++)
+            var row = NewRow(def, targets, values, constant);
+            table.AssignSequence(row);
+            if (s.ReplaceConflicts)
             {
-                if (!listedColumns.Contains(i) && def.Columns[i].Default is { } defaultExpr)
+                // REPLACE deletes each existing row that holds a key the new row takes, then inserts the new row.
+                while (table.FindConflict(row, null) is long replaced)
                 {
-                    row[i] = SqlValue.Coerce(Evaluator.Eval(defaultExpr, constant), def.Columns[i].Affinity, def.Columns[i].Name, def.Columns[i].MaxLength);
+                    DeleteRow(def.Name, replaced);
+                }
+            }
+            else if (s.Upsert is not null || s.IgnoreConflicts)
+            {
+                var conflict = table.FindConflict(row, target);
+                if (conflict is long existing)
+                {
+                    // DO UPDATE changes the existing row; DO NOTHING and OR IGNORE leave it, and skip the new row.
+                    if (s.Upsert is { DoNothing: false } update && UpdateExisting(table, existing, row, update) is { } updated)
+                    {
+                        inserted.Add(updated);
+                    }
+
+                    continue;
+                }
+
+                // OR IGNORE also skips a row that breaks a NOT NULL or CHECK constraint.
+                if (s.IgnoreConflicts && !ConstraintsHold(def, row))
+                {
+                    continue;
                 }
             }
 
-            for (var i = 0; i < targets.Length; i++)
-            {
-                var column = def.Columns[targets[i]];
-                row[targets[i]] = SqlValue.Coerce(Evaluator.Eval(values[i], constant), column.Affinity, column.Name, column.MaxLength);
-            }
-
-            table.AssignSequence(row);
             CheckRow(def, row);
             table.Insert(row);
             inserted.Add(row);
@@ -366,10 +683,85 @@ internal sealed class Executor : ISubqueryRunner
         return Returning(s.Returning, def, inserted, inserted.Count);
     }
 
+    /// <summary>A row for an insert. The listed columns take their values; an unlisted column takes its default, or NULL.</summary>
+    private object?[] NewRow(TableDef def, int[] targets, IReadOnlyList<Expr> values, EvalContext context)
+    {
+        var listed = new HashSet<int>(targets);
+        var row = new object?[def.Columns.Count];
+        for (var i = 0; i < def.Columns.Count; i++)
+        {
+            if (!listed.Contains(i) && def.Columns[i].Default is { } defaultExpr)
+            {
+                row[i] = SqlValue.Coerce(Evaluator.Eval(defaultExpr, context), def.Columns[i].Affinity, def.Columns[i].Name, def.Columns[i].MaxLength);
+            }
+        }
+
+        for (var i = 0; i < targets.Length; i++)
+        {
+            var column = def.Columns[targets[i]];
+            row[targets[i]] = SqlValue.Coerce(Evaluator.Eval(values[i], context), column.Affinity, column.Name, column.MaxLength);
+        }
+
+        return row;
+    }
+
+    /// <summary>
+    /// ON CONFLICT DO UPDATE: sets the listed columns of the existing row. The table's columns name the existing row, and
+    /// excluded.column names the row that was proposed. Returns null when the WHERE clause leaves the row alone.
+    /// </summary>
+    private object?[]? UpdateExisting(TableData table, long rowId, object?[] proposed, UpsertClause update)
+    {
+        var def = table.Def;
+        var scope = new Scope(
+            def.Columns.Select(c => new ScopeColumn(def.Name, c.Name, c.Collation))
+                .Concat(def.Columns.Select(c => new ScopeColumn("excluded", c.Name, c.Collation, Hidden: true)))
+                .ToList());
+        var old = table.Rows[rowId];
+        var context = new EvalContext(scope, Concat(old, proposed), _parameters, this);
+        if (update.Where is not null && Evaluator.Predicate(update.Where, context) != true)
+        {
+            return null;
+        }
+
+        var row = (object?[])old.Clone();
+        foreach (var (column, value) in update.Sets)
+        {
+            var index = ColumnIndex(def, column);
+            var definition = def.Columns[index];
+            row[index] = SqlValue.Coerce(Evaluator.Eval(value, context), definition.Affinity, definition.Name, definition.MaxLength);
+        }
+
+        CheckRow(def, row);
+        CheckReferencedKeyChange(def, old, row);
+        table.AssignSequence(row);
+        table.Update(rowId, row);
+        _writtenRows.Add((def, row));
+        return row;
+    }
+
+    /// <summary>True when a row breaks neither its NOT NULL constraints nor its CHECK constraints.</summary>
+    private bool ConstraintsHold(TableDef def, object?[] row)
+    {
+        try
+        {
+            CheckRow(def, row);
+            return true;
+        }
+        catch (RelationalInMemoryException exception) when (exception.Code is RelationalInMemoryErrorCode.NotNullViolation or RelationalInMemoryErrorCode.CheckViolation)
+        {
+            return false;
+        }
+    }
+
     private QueryResult Update(UpdateStmt s)
     {
         var table = _catalog.GetForWrite(s.Table);
         var def = table.Def;
+        if (s.From is not null)
+        {
+            return UpdateFrom(s, table, s.From);
+        }
+
         var scope = RowEvaluator.ScopeOf(def, s.Alias);
         var setColumns = s.Sets.Select(set => ColumnIndex(def, set.Column)).ToArray();
 
@@ -394,13 +786,18 @@ internal sealed class Executor : ISubqueryRunner
             _writtenRows.Add((def, row));
         }
 
-        return Returning(s.Returning, def, updated, updated.Count);
+        return Returning(s.Returning, def, updated, updated.Count, s.Alias);
     }
 
     private QueryResult Delete(DeleteStmt s)
     {
         var table = _catalog.GetForWrite(s.Table);
         var def = table.Def;
+        if (s.Using is not null)
+        {
+            return DeleteUsing(s, table, s.Using);
+        }
+
         var removed = new List<object?[]>();
         long affected = 0;
         foreach (var rowId in MatchingRowIds(table, s.Where, s.Alias))
@@ -416,7 +813,185 @@ internal sealed class Executor : ISubqueryRunner
             DeleteRow(def.Name, rowId);
         }
 
-        return Returning(s.Returning, def, removed, affected);
+        return Returning(s.Returning, def, removed, affected, s.Alias);
+    }
+
+    /// <summary>UPDATE ... FROM: each target row is updated by the first row of the FROM tables that satisfies the WHERE clause.</summary>
+    private QueryResult UpdateFrom(UpdateStmt s, TableData table, FromItems from)
+    {
+        var def = table.Def;
+        var (fromScope, fromRows) = Source(from.First, from.Joins);
+        var scope = new Scope(RowEvaluator.ScopeOf(def, s.Alias).Columns.Concat(fromScope.Columns).ToList());
+        var setColumns = s.Sets.Select(set => ColumnIndex(def, set.Column)).ToArray();
+
+        var updated = new List<object?[]>();
+        foreach (var rowId in table.Rows.Keys.OrderBy(k => k).ToList())
+        {
+            var old = table.Rows[rowId];
+            foreach (var fromRow in fromRows)
+            {
+                var context = new EvalContext(scope, Concat(old, fromRow), _parameters, this);
+                if (s.Where is not null && Evaluator.Predicate(s.Where, context) != true)
+                {
+                    continue;
+                }
+
+                var row = (object?[])old.Clone();
+                for (var k = 0; k < s.Sets.Count; k++)
+                {
+                    var column = def.Columns[setColumns[k]];
+                    row[setColumns[k]] = SqlValue.Coerce(Evaluator.Eval(s.Sets[k].Value, context), column.Affinity, column.Name, column.MaxLength);
+                }
+
+                CheckRow(def, row);
+                CheckReferencedKeyChange(def, old, row);
+                table.AssignSequence(row);
+                table.Update(rowId, row);
+                updated.Add(row);
+                _writtenRows.Add((def, row));
+                break;
+            }
+        }
+
+        return Returning(s.Returning, def, updated, updated.Count, s.Alias);
+    }
+
+    /// <summary>DELETE ... USING: a target row is deleted when some row of the USING tables satisfies the WHERE clause with it.</summary>
+    private QueryResult DeleteUsing(DeleteStmt s, TableData table, FromItems usingItems)
+    {
+        var def = table.Def;
+        var (usingScope, usingRows) = Source(usingItems.First, usingItems.Joins);
+        var scope = new Scope(RowEvaluator.ScopeOf(def, s.Alias).Columns.Concat(usingScope.Columns).ToList());
+
+        var removed = new List<object?[]>();
+        long affected = 0;
+        foreach (var rowId in table.Rows.Keys.OrderBy(k => k).ToList())
+        {
+            if (!table.Rows.TryGetValue(rowId, out var old))
+            {
+                continue;
+            }
+
+            var matched = usingRows.Any(usingRow =>
+                s.Where is null || Evaluator.Predicate(s.Where, new EvalContext(scope, Concat(old, usingRow), _parameters, this)) == true);
+            if (!matched)
+            {
+                continue;
+            }
+
+            removed.Add(old);
+            affected++;
+            DeleteRow(def.Name, rowId);
+        }
+
+        return Returning(s.Returning, def, removed, affected, s.Alias);
+    }
+
+    /// <summary>
+    /// MERGE. Each source row is matched against the target rows that satisfy the ON condition. A matched target row takes
+    /// the first WHEN MATCHED clause that applies; a source row that matches nothing takes the first WHEN NOT MATCHED clause
+    /// that applies, and is inserted. A target row may be matched by one source row only.
+    /// </summary>
+    private QueryResult Merge(MergeStmt s)
+    {
+        if (s.Target.Table is null)
+        {
+            throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotSupported, "The target of MERGE must be a table.");
+        }
+
+        var table = _catalog.GetForWrite(s.Target.Table);
+        var def = table.Def;
+        var targetScope = RowEvaluator.ScopeOf(def, s.Target.Alias);
+        var (sourceScope, sourceRows) = Load(s.Source);
+        var scope = new Scope(targetScope.Columns.Concat(sourceScope.Columns).ToList());
+        var nullTarget = new object?[def.Columns.Count];
+        var touched = new HashSet<long>();
+        long affected = 0;
+
+        foreach (var sourceRow in sourceRows)
+        {
+            var matched = false;
+            foreach (var rowId in table.Rows.Keys.OrderBy(k => k).ToList())
+            {
+                if (!table.Rows.TryGetValue(rowId, out var old))
+                {
+                    continue;
+                }
+
+                var context = new EvalContext(scope, Concat(old, sourceRow), _parameters, this);
+                if (Evaluator.Predicate(s.On, context) != true)
+                {
+                    continue;
+                }
+
+                matched = true;
+                if (!touched.Add(rowId))
+                {
+                    throw new RelationalInMemoryException(
+                        RelationalInMemoryErrorCode.InvalidValue,
+                        "MERGE matched a target row more than once; each target row may match one source row.");
+                }
+
+                var clause = s.Clauses.FirstOrDefault(c => c.Matched && (c.Condition is null || Evaluator.Predicate(c.Condition, context) == true));
+                if (clause is null)
+                {
+                    continue;
+                }
+
+                if (clause.Action == "DELETE")
+                {
+                    DeleteRow(def.Name, rowId);
+                    affected++;
+                    continue;
+                }
+
+                var row = (object?[])old.Clone();
+                foreach (var (column, value) in clause.Sets)
+                {
+                    var index = ColumnIndex(def, column);
+                    var definition = def.Columns[index];
+                    row[index] = SqlValue.Coerce(Evaluator.Eval(value, context), definition.Affinity, definition.Name, definition.MaxLength);
+                }
+
+                CheckRow(def, row);
+                CheckReferencedKeyChange(def, old, row);
+                table.AssignSequence(row);
+                table.Update(rowId, row);
+                _writtenRows.Add((def, row));
+                affected++;
+            }
+
+            if (matched)
+            {
+                continue;
+            }
+
+            var unmatched = new EvalContext(scope, Concat(nullTarget, sourceRow), _parameters, this);
+            var insert = s.Clauses.FirstOrDefault(c => !c.Matched && (c.Condition is null || Evaluator.Predicate(c.Condition, unmatched) == true));
+            if (insert is null)
+            {
+                continue;
+            }
+
+            var targets = insert.Columns is null
+                ? Enumerable.Range(0, def.Columns.Count).ToArray()
+                : insert.Columns.Select(c => ColumnIndex(def, c)).ToArray();
+            if (insert.Values.Count != targets.Length)
+            {
+                throw new RelationalInMemoryException(
+                    RelationalInMemoryErrorCode.InvalidValue,
+                    $"{insert.Values.Count} values for {targets.Length} columns in table {def.Name}.");
+            }
+
+            var newRow = NewRow(def, targets, insert.Values, unmatched);
+            table.AssignSequence(newRow);
+            CheckRow(def, newRow);
+            table.Insert(newRow);
+            _writtenRows.Add((def, newRow));
+            affected++;
+        }
+
+        return new QueryResult(QueryResult.NoColumns, [], affected);
     }
 
     private List<long> MatchingRowIds(TableData table, Expr? where, string? alias)
@@ -619,14 +1194,14 @@ internal sealed class Executor : ISubqueryRunner
             RelationalInMemoryErrorCode.ForeignKeyViolation,
             $"FOREIGN KEY constraint failed on {table}({string.Join(", ", columns)}): {reason}.");
 
-    private QueryResult Returning(IReadOnlyList<SelectItem>? items, TableDef def, List<object?[]> rows, long affected)
+    private QueryResult Returning(IReadOnlyList<SelectItem>? items, TableDef def, List<object?[]> rows, long affected, string? alias = null)
     {
         if (items is null)
         {
             return QueryResult.Empty(affected);
         }
 
-        var scope = RowEvaluator.ScopeOf(def);
+        var scope = RowEvaluator.ScopeOf(def, alias);
         var projections = ExpandItems(items, scope);
         var context = new EvalContext(scope, EvalContext.NoRow, _parameters, this);
         var projected = rows.Select(row => Project(projections, context.WithRow(row))).ToList();

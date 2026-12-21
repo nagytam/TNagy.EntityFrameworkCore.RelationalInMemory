@@ -7,14 +7,17 @@ internal sealed class Parser
     private static readonly HashSet<string> ClauseWords = new(StringComparer.OrdinalIgnoreCase)
     {
         "FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "JOIN", "INNER", "LEFT", "RIGHT",
-        "CROSS", "OUTER", "ON", "UNION", "RETURNING", "AND", "OR", "NOT", "THEN", "WHEN", "ELSE", "END",
-        "SET", "VALUES", "AS", "ESCAPE", "IS", "IN", "LIKE", "BETWEEN", "ASC", "DESC", "COLLATE", "FETCH", "ROWS",
+        "CROSS", "OUTER", "FULL", "NATURAL", "USING", "ON", "UNION", "INTERSECT", "EXCEPT", "RETURNING", "AND", "OR",
+        "NOT", "THEN", "WHEN", "ELSE", "END", "SET", "VALUES", "AS", "ESCAPE", "IS", "IN", "LIKE", "BETWEEN", "ASC",
+        "DESC", "COLLATE", "FETCH", "ROWS", "NULLS", "CONFLICT", "DO",
     };
 
     private readonly List<Token> _tokens;
     private readonly string _sql;
     private readonly RelationalInMemoryCompatibility _compatibility;
     private int _index;
+    // True while the SET list of ON DUPLICATE KEY UPDATE is read, where VALUES(column) means the proposed row.
+    private bool _duplicateKeyUpdate;
 
     private Parser(string sql, RelationalInMemoryCompatibility compatibility)
     {
@@ -128,12 +131,30 @@ internal sealed class Parser
 
     private Statement Statement()
     {
-        if (IsWord("SELECT"))
+        if (IsWord("WITH"))
         {
-            return Select();
+            // A WITH clause before a write belongs to the write; otherwise it starts a query.
+            var start = _index;
+            var (ctes, recursive) = CteList();
+            if (IsWriteStart())
+            {
+                return new WithWriteStmt(ctes, recursive, Statement());
+            }
+
+            _index = start;
         }
 
-        if (IsWord("INSERT"))
+        if (StartsQuery() || IsSymbol("("))
+        {
+            return Query();
+        }
+
+        if (IsWord("MERGE"))
+        {
+            return Merge();
+        }
+
+        if (IsWord("INSERT") || IsWord("REPLACE"))
         {
             return Insert();
         }
@@ -221,7 +242,104 @@ internal sealed class Parser
         throw Error($"Unsupported statement starting with '{Peek().Text}'");
     }
 
-    private SelectStmt Select()
+    /// <summary>True when a query starts at the given token: SELECT or WITH.</summary>
+    private bool StartsQuery(int offset = 0) => IsWord("SELECT", offset) || IsWord("WITH", offset);
+
+    /// <summary>
+    /// A query: one or more SELECTs joined by UNION, INTERSECT or EXCEPT, then the ORDER BY, LIMIT and OFFSET that apply
+    /// to the whole result. Set operations associate to the left.
+    /// </summary>
+    private QueryStmt Query()
+    {
+        var query = QueryTerm();
+        while (IsWord("UNION") || IsWord("INTERSECT") || IsWord("EXCEPT"))
+        {
+            var kind = Advance().Text.ToUpperInvariant();
+            var all = AcceptWord("ALL");
+            if (!all)
+            {
+                AcceptWord("DISTINCT");
+            }
+
+            var right = QueryTerm();
+            query = new SetOpStmt(query, kind, all, right, [], null, null);
+        }
+
+        var (orderBy, limit, offset) = OrderAndLimit();
+        if (orderBy.Count == 0 && limit is null && offset is null)
+        {
+            return query;
+        }
+
+        return query switch
+        {
+            SetOpStmt op => op with { OrderBy = orderBy, Limit = limit, Offset = offset },
+            SelectStmt select => select with { OrderBy = orderBy, Limit = limit, Offset = offset },
+            _ => throw Error("ORDER BY, LIMIT and OFFSET must follow a SELECT or a set operation."),
+        };
+    }
+
+    /// <summary>One operand of a query: a parenthesised query, a WITH clause, or a single SELECT without its ORDER BY or LIMIT.</summary>
+    private QueryStmt QueryTerm()
+    {
+        if (AcceptSymbol("("))
+        {
+            var inner = Query();
+            ExpectSymbol(")");
+            return inner;
+        }
+
+        if (IsWord("WITH"))
+        {
+            return With();
+        }
+
+        return SelectCore();
+    }
+
+    /// <summary>WITH [RECURSIVE] name [(columns)] AS (query), ...: the common table expressions and whether RECURSIVE was given.</summary>
+    private (List<CteDef> Ctes, bool Recursive) CteList()
+    {
+        ExpectWord("WITH");
+        var recursive = AcceptWord("RECURSIVE");
+        var ctes = new List<CteDef>();
+        do
+        {
+            var name = Identifier();
+            List<string>? columns = null;
+            if (AcceptSymbol("("))
+            {
+                columns = [Identifier()];
+                while (AcceptSymbol(","))
+                {
+                    columns.Add(Identifier());
+                }
+
+                ExpectSymbol(")");
+            }
+
+            ExpectWord("AS");
+            ExpectSymbol("(");
+            var query = Query();
+            ExpectSymbol(")");
+            ctes.Add(new CteDef(name, columns, query));
+        }
+        while (AcceptSymbol(","));
+
+        return (ctes, recursive);
+    }
+
+    /// <summary>A WITH clause followed by the query that reads the common table expressions.</summary>
+    private WithStmt With()
+    {
+        var (ctes, recursive) = CteList();
+        return new WithStmt(ctes, recursive, Query());
+    }
+
+    private bool IsWriteStart() => IsWord("INSERT") || IsWord("UPDATE") || IsWord("DELETE") || IsWord("MERGE") || IsWord("REPLACE");
+
+    /// <summary>SELECT through HAVING. The ORDER BY, LIMIT and OFFSET of a query are read by <see cref="Query"/>.</summary>
+    private SelectStmt SelectCore()
     {
         ExpectWord("SELECT");
         var distinct = AcceptWord("DISTINCT");
@@ -240,25 +358,7 @@ internal sealed class Parser
         var joins = new List<JoinClause>();
         if (AcceptWord("FROM"))
         {
-            from = Source();
-            while (true)
-            {
-                var kind = JoinKind();
-                if (kind is null)
-                {
-                    break;
-                }
-
-                var source = Source();
-                Expr? on = null;
-                if (kind != "CROSS")
-                {
-                    ExpectWord("ON");
-                    on = Expression();
-                }
-
-                joins.Add(new JoinClause(kind, source, on));
-            }
+            (from, joins) = FromAndJoins();
         }
 
         Expr? where = AcceptWord("WHERE") ? Expression() : null;
@@ -276,18 +376,17 @@ internal sealed class Parser
 
         Expr? having = AcceptWord("HAVING") ? Expression() : null;
 
+        return new SelectStmt(distinct, items, from, joins, where, groupBy, having, [], null, null);
+    }
+
+    /// <summary>ORDER BY, then LIMIT or the SQL-standard OFFSET and FETCH clauses.</summary>
+    private (List<OrderItem> OrderBy, Expr? Limit, Expr? Offset) OrderAndLimit()
+    {
         var orderBy = new List<OrderItem>();
         if (AcceptWord("ORDER"))
         {
             ExpectWord("BY");
-            do
-            {
-                var expr = Expression();
-                var desc = AcceptWord("DESC");
-                AcceptWord("ASC");
-                orderBy.Add(new OrderItem(expr, desc));
-            }
-            while (AcceptSymbol(","));
+            orderBy = OrderItems();
         }
 
         Expr? limit = null;
@@ -335,41 +434,95 @@ internal sealed class Parser
             }
         }
 
-        return new SelectStmt(distinct, items, from, joins, where, groupBy, having, orderBy, limit, offset);
+        return (orderBy, limit, offset);
     }
 
-    private string? JoinKind()
+    /// <summary>
+    /// Reads the start of a join: a comma, or NATURAL, then the kind. Returns a null kind when no join follows.
+    /// </summary>
+    /// <summary>A FROM list: the first table, then the joins, commas and NATURAL joins that follow it.</summary>
+    private (FromSource First, List<JoinClause> Joins) FromAndJoins()
+    {
+        var first = Source();
+        var joins = new List<JoinClause>();
+        while (true)
+        {
+            var (kind, natural) = JoinHead();
+            if (kind is null)
+            {
+                break;
+            }
+
+            var source = Source();
+            Expr? on = null;
+            IReadOnlyList<string>? usingColumns = null;
+            if (kind != "CROSS" && !natural)
+            {
+                if (AcceptWord("USING"))
+                {
+                    usingColumns = IdentifierList();
+                }
+                else
+                {
+                    ExpectWord("ON");
+                    on = Expression();
+                }
+            }
+
+            joins.Add(new JoinClause(kind, source, on, usingColumns, natural));
+        }
+
+        return (first, joins);
+    }
+
+    /// <summary>The tables after FROM in UPDATE or USING in DELETE.</summary>
+    private FromItems ParseFromItems()
+    {
+        var (first, joins) = FromAndJoins();
+        return new FromItems(first, joins);
+    }
+
+    private (string? Kind, bool Natural) JoinHead()
     {
         if (AcceptSymbol(","))
         {
-            return "CROSS";
+            return ("CROSS", false);
         }
 
+        var natural = AcceptWord("NATURAL");
         if (AcceptWord("JOIN"))
         {
-            return "INNER";
+            return ("INNER", natural);
         }
 
         if (AcceptWord("INNER"))
         {
             ExpectWord("JOIN");
-            return "INNER";
+            return ("INNER", natural);
         }
 
-        if (AcceptWord("CROSS"))
+        if (!natural && AcceptWord("CROSS"))
         {
             ExpectWord("JOIN");
-            return "CROSS";
+            return ("CROSS", false);
         }
 
-        if (AcceptWord("LEFT"))
+        foreach (var kind in new[] { "LEFT", "RIGHT", "FULL" })
         {
-            AcceptWord("OUTER");
-            ExpectWord("JOIN");
-            return "LEFT";
+            if (AcceptWord(kind))
+            {
+                AcceptWord("OUTER");
+                ExpectWord("JOIN");
+                return (kind, natural);
+            }
         }
 
-        return null;
+        if (natural)
+        {
+            throw Error("Expected JOIN after NATURAL.");
+        }
+
+        return (null, false);
     }
 
     private SelectItem SelectItem()
@@ -404,7 +557,7 @@ internal sealed class Parser
     {
         if (AcceptSymbol("("))
         {
-            var subquery = Select();
+            var subquery = Query();
             ExpectSymbol(")");
             AcceptWord("AS");
             return new FromSource(null, subquery, Identifier());
@@ -426,7 +579,29 @@ internal sealed class Parser
 
     private InsertStmt Insert()
     {
-        ExpectWord("INSERT");
+        // REPLACE INTO is the SQLite and MySQL spelling of INSERT OR REPLACE.
+        var replace = AcceptWord("REPLACE");
+        var ignore = false;
+        if (!replace)
+        {
+            ExpectWord("INSERT");
+            if (AcceptWord("OR"))
+            {
+                if (AcceptWord("IGNORE"))
+                {
+                    ignore = true;
+                }
+                else if (AcceptWord("REPLACE"))
+                {
+                    replace = true;
+                }
+                else
+                {
+                    throw Error("Expected IGNORE or REPLACE after INSERT OR.");
+                }
+            }
+        }
+
         ExpectWord("INTO");
         var table = Identifier();
 
@@ -445,7 +620,14 @@ internal sealed class Parser
         if (AcceptWord("DEFAULT"))
         {
             ExpectWord("VALUES");
-            return new InsertStmt(table, columns, [[]], Returning());
+            return new InsertStmt(table, columns, [[]], Returning(), ReplaceConflicts: replace);
+        }
+
+        if (StartsQuery() || IsSymbol("(") && StartsQuery(1))
+        {
+            var query = Query();
+            var queryUpsert = Upsert();
+            return new InsertStmt(table, columns, [], Returning(), query, queryUpsert, ignore, replace);
         }
 
         ExpectWord("VALUES");
@@ -464,16 +646,48 @@ internal sealed class Parser
         }
         while (AcceptSymbol(","));
 
-        return new InsertStmt(table, columns, rows, Returning());
+        var upsert = Upsert();
+        return new InsertStmt(table, columns, rows, Returning(), null, upsert, ignore, replace);
     }
 
-    private UpdateStmt Update()
+    /// <summary>ON CONFLICT [(target)] DO NOTHING | DO UPDATE SET column = value, ... [WHERE condition]. Null when absent.</summary>
+    private UpsertClause? Upsert()
     {
+        if (IsWord("ON") && IsWord("DUPLICATE", 1))
+        {
+            // MySQL: no conflict target; any unique key counts, and VALUES(column) is the proposed value.
+            ExpectWord("ON");
+            ExpectWord("DUPLICATE");
+            ExpectWord("KEY");
+            ExpectWord("UPDATE");
+            _duplicateKeyUpdate = true;
+            try
+            {
+                return new UpsertClause(null, DoNothing: false, AssignmentList(), null);
+            }
+            finally
+            {
+                _duplicateKeyUpdate = false;
+            }
+        }
+
+        if (!AcceptWord("ON"))
+        {
+            return null;
+        }
+
+        ExpectWord("CONFLICT");
+        IReadOnlyList<string>? target = IsSymbol("(") ? IdentifierList() : null;
+
+        ExpectWord("DO");
+        if (AcceptWord("NOTHING"))
+        {
+            return new UpsertClause(target, DoNothing: true, Sets: [], Where: null);
+        }
+
         ExpectWord("UPDATE");
-        var table = Identifier();
-        var alias = AcceptWord("AS") ? Identifier() : null;
         ExpectWord("SET");
-        var sets = new List<(string, Expr)>();
+        var sets = new List<(string Column, Expr Value)>();
         do
         {
             var column = Identifier();
@@ -483,7 +697,19 @@ internal sealed class Parser
         while (AcceptSymbol(","));
 
         var where = AcceptWord("WHERE") ? Expression() : null;
-        return new UpdateStmt(table, alias, sets, where, Returning());
+        return new UpsertClause(target, DoNothing: false, sets, where);
+    }
+
+    private UpdateStmt Update()
+    {
+        ExpectWord("UPDATE");
+        var table = Identifier();
+        var alias = AcceptWord("AS") ? Identifier() : null;
+        ExpectWord("SET");
+        var sets = AssignmentList();
+        var from = AcceptWord("FROM") ? ParseFromItems() : null;
+        var where = AcceptWord("WHERE") ? Expression() : null;
+        return new UpdateStmt(table, alias, sets, where, Returning(), from);
     }
 
     private DeleteStmt Delete()
@@ -492,8 +718,67 @@ internal sealed class Parser
         ExpectWord("FROM");
         var table = Identifier();
         var alias = AcceptWord("AS") ? Identifier() : null;
+        var usingItems = AcceptWord("USING") ? ParseFromItems() : null;
         var where = AcceptWord("WHERE") ? Expression() : null;
-        return new DeleteStmt(table, alias, where, Returning());
+        return new DeleteStmt(table, alias, where, Returning(), usingItems);
+    }
+
+    /// <summary>
+    /// MERGE INTO target [AS alias] USING source ON condition, then one or more WHEN [NOT] MATCHED [AND condition] THEN
+    /// UPDATE SET ... | DELETE | INSERT [(columns)] VALUES (...) clauses.
+    /// </summary>
+    private MergeStmt Merge()
+    {
+        ExpectWord("MERGE");
+        ExpectWord("INTO");
+        var target = Source();
+        ExpectWord("USING");
+        var source = Source();
+        ExpectWord("ON");
+        var on = Expression();
+
+        var clauses = new List<MergeClause>();
+        while (AcceptWord("WHEN"))
+        {
+            var matched = !AcceptWord("NOT");
+            ExpectWord("MATCHED");
+            var condition = AcceptWord("AND") ? Expression() : null;
+            ExpectWord("THEN");
+            if (matched && AcceptWord("UPDATE"))
+            {
+                ExpectWord("SET");
+                clauses.Add(new MergeClause(true, condition, "UPDATE", AssignmentList(), null, []));
+            }
+            else if (matched && AcceptWord("DELETE"))
+            {
+                clauses.Add(new MergeClause(true, condition, "DELETE", [], null, []));
+            }
+            else if (!matched && AcceptWord("INSERT"))
+            {
+                IReadOnlyList<string>? columns = IsSymbol("(") ? IdentifierList() : null;
+                ExpectWord("VALUES");
+                ExpectSymbol("(");
+                var values = new List<Expr> { Expression() };
+                while (AcceptSymbol(","))
+                {
+                    values.Add(Expression());
+                }
+
+                ExpectSymbol(")");
+                clauses.Add(new MergeClause(false, condition, "INSERT", [], columns, values));
+            }
+            else
+            {
+                throw Error("Expected UPDATE, DELETE or INSERT in a WHEN clause of MERGE");
+            }
+        }
+
+        if (clauses.Count == 0)
+        {
+            throw Error("MERGE needs at least one WHEN clause");
+        }
+
+        return new MergeStmt(target, source, on, clauses);
     }
 
     private IReadOnlyList<SelectItem>? Returning()
@@ -1009,6 +1294,55 @@ internal sealed class Parser
         throw Error("Unknown referential action");
     }
 
+    /// <summary>The terms of an ORDER BY list, after the BY keyword.</summary>
+    private List<OrderItem> OrderItems()
+    {
+        var orderBy = new List<OrderItem>();
+        do
+        {
+            var expr = Expression();
+            var desc = AcceptWord("DESC");
+            if (!desc)
+            {
+                AcceptWord("ASC");
+            }
+
+            bool? nullsFirst = null;
+            if (AcceptWord("NULLS"))
+            {
+                if (AcceptWord("FIRST"))
+                {
+                    nullsFirst = true;
+                }
+                else
+                {
+                    ExpectWord("LAST");
+                    nullsFirst = false;
+                }
+            }
+
+            orderBy.Add(new OrderItem(expr, desc, nullsFirst));
+        }
+        while (AcceptSymbol(","));
+
+        return orderBy;
+    }
+
+    /// <summary>A comma-separated list of column = value pairs, as in SET.</summary>
+    private List<(string Column, Expr Value)> AssignmentList()
+    {
+        var sets = new List<(string Column, Expr Value)>();
+        do
+        {
+            var column = Identifier();
+            ExpectSymbol("=");
+            sets.Add((column, Expression()));
+        }
+        while (AcceptSymbol(","));
+
+        return sets;
+    }
+
     private string[] IdentifierList()
     {
         ExpectSymbol("(");
@@ -1200,9 +1534,9 @@ internal sealed class Parser
                 {
                     var all = Advance().Text.Equals("ALL", StringComparison.OrdinalIgnoreCase);
                     ExpectSymbol("(");
-                    if (IsWord("SELECT"))
+                    if (StartsQuery())
                     {
-                        var select = Select();
+                        var select = Query();
                         ExpectSymbol(")");
                         left = new Quantified(left, normalized, all, select, null);
                     }
@@ -1275,9 +1609,9 @@ internal sealed class Parser
     private Expr InTail(Expr operand, bool negated)
     {
         ExpectSymbol("(");
-        if (IsWord("SELECT"))
+        if (StartsQuery())
         {
-            var subquery = Select();
+            var subquery = Query();
             ExpectSymbol(")");
             return new InExpr(operand, null, subquery, negated);
         }
@@ -1415,9 +1749,9 @@ internal sealed class Parser
 
             case TokenKind.Symbol when token.Text == "(":
                 _index++;
-                if (IsWord("SELECT"))
+                if (StartsQuery())
                 {
-                    var subquery = Select();
+                    var subquery = Query();
                     ExpectSymbol(")");
                     return new ScalarSubquery(subquery);
                 }
@@ -1486,7 +1820,7 @@ internal sealed class Parser
             case "EXISTS":
                 _index++;
                 ExpectSymbol("(");
-                var select = Select();
+                var select = Query();
                 ExpectSymbol(")");
                 return new Exists(select, false);
 
@@ -1507,16 +1841,95 @@ internal sealed class Parser
         return ColumnOrCall();
     }
 
+    /// <summary>OVER ( [PARTITION BY ...] [ORDER BY ...] [ROWS|RANGE frame] ). A named window is not supported.</summary>
+    private Expr WindowOver(Call call)
+    {
+        if (!IsSymbol("("))
+        {
+            throw NotSupported("Named windows (OVER name) are not supported; write the window in OVER (...).");
+        }
+
+        ExpectSymbol("(");
+        var partition = new List<Expr>();
+        if (AcceptWord("PARTITION"))
+        {
+            ExpectWord("BY");
+            partition.Add(Expression());
+            while (AcceptSymbol(","))
+            {
+                partition.Add(Expression());
+            }
+        }
+
+        var order = new List<OrderItem>();
+        if (AcceptWord("ORDER"))
+        {
+            ExpectWord("BY");
+            order = OrderItems();
+        }
+
+        WindowFrame? frame = null;
+        if (IsWord("ROWS") || IsWord("RANGE"))
+        {
+            var rows = Advance().Text.Equals("ROWS", StringComparison.OrdinalIgnoreCase);
+            if (AcceptWord("BETWEEN"))
+            {
+                var start = FrameBound(start: true);
+                ExpectWord("AND");
+                frame = new WindowFrame(rows, start, FrameBound(start: false));
+            }
+            else
+            {
+                frame = new WindowFrame(rows, FrameBound(start: true), new WindowFrameBound("CURRENT", null));
+            }
+        }
+
+        ExpectSymbol(")");
+        return new WindowCall(call, partition, order, frame);
+    }
+
+    /// <summary>One frame bound: UNBOUNDED PRECEDING or FOLLOWING, CURRENT ROW, or an offset with PRECEDING or FOLLOWING.</summary>
+    private WindowFrameBound FrameBound(bool start)
+    {
+        if (AcceptWord("UNBOUNDED"))
+        {
+            if (AcceptWord("PRECEDING"))
+            {
+                return start ? new WindowFrameBound("UNBOUNDED_PRECEDING", null) : throw Error("A frame cannot end at UNBOUNDED PRECEDING");
+            }
+
+            ExpectWord("FOLLOWING");
+            return start ? throw Error("A frame cannot start at UNBOUNDED FOLLOWING") : new WindowFrameBound("UNBOUNDED_FOLLOWING", null);
+        }
+
+        if (AcceptWord("CURRENT"))
+        {
+            ExpectWord("ROW");
+            return new WindowFrameBound("CURRENT", null);
+        }
+
+        var offset = Expression();
+        if (AcceptWord("PRECEDING"))
+        {
+            return new WindowFrameBound("PRECEDING", offset);
+        }
+
+        ExpectWord("FOLLOWING");
+        return new WindowFrameBound("FOLLOWING", offset);
+    }
+
     private Expr ColumnOrCall()
     {
-        var name = Identifier();
+        // Inside ON DUPLICATE KEY UPDATE, VALUES(column) is a function call, though VALUES is otherwise a reserved word.
+        var name = _duplicateKeyUpdate && IsWord("VALUES") && IsSymbol("(", 1) ? Advance().Text : Identifier();
         if (AcceptSymbol("("))
         {
             var distinct = AcceptWord("DISTINCT");
             if (AcceptSymbol("*"))
             {
                 ExpectSymbol(")");
-                return new Call(name, [], distinct, Star: true);
+                var star = new Call(name, [], distinct, Star: true);
+                return AcceptWord("OVER") ? WindowOver(star) : star;
             }
 
             var args = new List<Expr>();
@@ -1530,7 +1943,14 @@ internal sealed class Parser
             }
 
             ExpectSymbol(")");
-            return new Call(name, args, distinct, Star: false);
+            var call = new Call(name, args, distinct, Star: false);
+            if (_duplicateKeyUpdate && string.Equals(name, "VALUES", StringComparison.OrdinalIgnoreCase)
+                && args is [ColumnRef { Table: null } proposed])
+            {
+                return new ColumnRef("excluded", proposed.Column);
+            }
+
+            return AcceptWord("OVER") ? WindowOver(call) : call;
         }
 
         if (AcceptSymbol("."))
