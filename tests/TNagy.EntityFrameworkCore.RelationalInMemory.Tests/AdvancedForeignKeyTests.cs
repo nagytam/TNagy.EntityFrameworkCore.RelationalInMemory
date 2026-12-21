@@ -1,4 +1,3 @@
-using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using TNagy.EntityFrameworkCore.RelationalInMemory.Tests.Model;
@@ -55,10 +54,10 @@ public class AdvancedForeignKeyTests : RelationalInMemoryTestBase
         using var context = CreateContext();
         SeedCustomerWithOrder(context);
 
-        var sqliteException = Assert.ThrowsExactly<SqliteException>(() =>
+        var exception = Assert.ThrowsExactly<RelationalInMemoryException>(() =>
             context.Database.ExecuteSqlRaw("INSERT INTO OrderLines (OrderId, Quantity) VALUES (777, 1)"));
 
-        Assert.AreEqual(19, sqliteException.SqliteErrorCode);
+        Assert.AreEqual(RelationalInMemoryErrorCode.ForeignKeyViolation, exception.Code);
         Assert.AreEqual(0, context.OrderLines.Count());
     }
 
@@ -85,10 +84,10 @@ public class AdvancedForeignKeyTests : RelationalInMemoryTestBase
         using var context = CreateContext();
         SeedCustomerWithOrder(context);
 
-        var exception = Assert.ThrowsExactly<SqliteException>(() =>
+        var exception = Assert.ThrowsExactly<RelationalInMemoryException>(() =>
             context.Database.ExecuteSqlRaw("UPDATE Orders SET CustomerId = 88888"));
 
-        Assert.AreEqual(19, exception.SqliteErrorCode);
+        Assert.AreEqual(RelationalInMemoryErrorCode.ForeignKeyViolation, exception.Code);
         Assert.AreNotEqual(88888, context.Orders.Single().CustomerId, "the rejected update must not be applied");
     }
 
@@ -98,10 +97,10 @@ public class AdvancedForeignKeyTests : RelationalInMemoryTestBase
         using var context = CreateContext();
         SeedCustomerWithOrder(context);
 
-        var exception = Assert.ThrowsExactly<SqliteException>(() =>
+        var exception = Assert.ThrowsExactly<RelationalInMemoryException>(() =>
             context.Database.ExecuteSqlRaw("UPDATE Orders SET CustomerId = NULL"));
 
-        Assert.AreEqual(1299, exception.SqliteExtendedErrorCode);
+        Assert.AreEqual(RelationalInMemoryErrorCode.NotNullViolation, exception.Code);
     }
 
     [TestMethod]
@@ -154,10 +153,10 @@ public class AdvancedForeignKeyTests : RelationalInMemoryTestBase
         SeedCustomerWithOrder(context);
 
         using var tx = context.Database.BeginTransaction();
-        var exception = Assert.ThrowsExactly<SqliteException>(() =>
+        var exception = Assert.ThrowsExactly<RelationalInMemoryException>(() =>
             context.Database.ExecuteSqlRaw("DELETE FROM Customers"));
 
-        Assert.AreEqual(19, exception.SqliteErrorCode);
+        Assert.AreEqual(RelationalInMemoryErrorCode.ForeignKeyViolation, exception.Code);
         tx.Rollback();
         Assert.AreEqual(1, context.Customers.Count());
     }
@@ -217,7 +216,7 @@ public class AdvancedForeignKeyTests : RelationalInMemoryTestBase
         using var context = CreateContext();
         using var tx = context.Database.BeginTransaction();
 
-        // SQLite ignores PRAGMA foreign_keys inside a transaction, so enforcement stays on.
+        // PRAGMA foreign_keys is a no-op inside a transaction, so enforcement stays on.
         context.Database.ExecuteSqlRaw("PRAGMA foreign_keys = OFF");
 
         Assert.AreEqual(1L, ScalarPragma(context, "foreign_keys"));

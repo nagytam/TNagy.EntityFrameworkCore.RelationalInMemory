@@ -1,0 +1,171 @@
+using System.Globalization;
+
+namespace TNagy.EntityFrameworkCore.RelationalInMemory.Engine;
+
+/// <summary>
+/// Reads the store type names of every emulated dialect: which storage class a name stores, how long a text
+/// column may be, and whether the engine knows the name at all. Names are the ones the dialects write, and the
+/// names their documentation lists (SQL Server, PostgreSQL, MySQL, MariaDB, Oracle, Db2 and SQLite).
+/// </summary>
+internal static class StoreTypes
+{
+    private static readonly HashSet<string> IntegerNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "smallint", "int", "integer", "bigint", "tinyint", "mediumint", "int1", "int2", "int3", "int4", "int8",
+        "bit", "boolean", "bool", "serial", "bigserial", "smallserial", "year",
+    };
+
+    private static readonly HashSet<string> RealNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "real", "float", "float4", "float8", "double", "binary_float", "binary_double", "decfloat",
+    };
+
+    private static readonly HashSet<string> BlobNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "binary", "varbinary", "bytea", "blob", "longblob", "mediumblob", "tinyblob", "raw", "image", "rowversion",
+    };
+
+    private static readonly HashSet<string> SizedTextNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "char", "character", "varchar", "nchar", "nvarchar", "varchar2", "nvarchar2",
+    };
+
+    /// <summary>Names stored as text: character, exact decimal, date and time, structured text, spatial and network types.</summary>
+    private static readonly HashSet<string> TextNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        // Character and large text.
+        "text", "ntext", "tinytext", "mediumtext", "longtext", "clob", "nclob", "long", "longvarchar",
+        "graphic", "vargraphic", "dbclob", "string", "name", "sysname",
+        // Exact decimals and money: stored as exact text.
+        "decimal", "dec", "numeric", "fixed", "number", "money", "smallmoney",
+        // Date and time.
+        "date", "time", "timetz", "timestamp", "timestamptz", "datetime", "datetime2", "smalldatetime", "datetimeoffset",
+        "interval",
+        // Identifiers, structured and document types.
+        "uuid", "uniqueidentifier", "xml", "xmltype", "json", "jsonb", "enum", "set", "sql_variant", "inet4", "inet6",
+        "inet", "cidr", "macaddr", "macaddr8", "rowid", "urowid", "bfile",
+        // Spatial and text-search types.
+        "hierarchyid", "geography", "geometry", "tsvector", "tsquery", "point", "line", "lseg", "box", "path", "polygon",
+        "circle", "int4range", "int8range", "numrange", "tsrange", "tstzrange", "daterange", "varbit",
+    };
+
+    /// <summary>The base name of a type: the first word, with any size arguments removed.</summary>
+    public static string BaseName(string typeText)
+    {
+        var end = typeText.IndexOf('(', StringComparison.Ordinal);
+        var head = end < 0 ? typeText : typeText[..end];
+        return head.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)[0];
+    }
+
+    /// <summary>
+    /// The storage class of a type name. Exact decimals, money and NUMBER with a scale are text, so they keep every digit.
+    /// Multi-word names are read by their full form first: <c>bit varying</c> is text, <c>long raw</c> is binary.
+    /// </summary>
+    public static ColumnAffinity AffinityOf(string typeText)
+    {
+        if (typeText.Length == 0)
+        {
+            return ColumnAffinity.Text;
+        }
+
+        var words = Words(typeText);
+        if (words.StartsWith("bit varying") || words == "varbit")
+        {
+            return ColumnAffinity.Text;
+        }
+
+        if (words.StartsWith("long raw") || words.StartsWith("character for bit data"))
+        {
+            return ColumnAffinity.Blob;
+        }
+
+        var name = BaseName(typeText);
+        var args = Arguments(typeText);
+        if (string.Equals(name, "number", StringComparison.OrdinalIgnoreCase))
+        {
+            return args.Count > 1 && args[1] > 0 ? ColumnAffinity.Text : ColumnAffinity.Integer;
+        }
+
+        if (IntegerNames.Contains(name))
+        {
+            return ColumnAffinity.Integer;
+        }
+
+        if (RealNames.Contains(name))
+        {
+            return ColumnAffinity.Real;
+        }
+
+        if (BlobNames.Contains(name))
+        {
+            return ColumnAffinity.Blob;
+        }
+
+        return ColumnAffinity.Text;
+    }
+
+    /// <summary>
+    /// True when the engine knows the type name of a dialect. An unknown name is rejected when a table is created,
+    /// rather than being stored as text without notice.
+    /// </summary>
+    public static bool IsKnown(string typeText)
+    {
+        if (typeText.Length == 0)
+        {
+            return true;
+        }
+
+        var words = Words(typeText);
+        if (words.StartsWith("bit varying") || words == "varbit" || words.StartsWith("long raw")
+            || words.StartsWith("character for bit data") || words.StartsWith("timestamp with")
+            || words.StartsWith("double precision") || words.StartsWith("interval"))
+        {
+            return true;
+        }
+
+        var name = BaseName(typeText);
+        return IntegerNames.Contains(name) || RealNames.Contains(name) || BlobNames.Contains(name)
+            || SizedTextNames.Contains(name) || TextNames.Contains(name);
+    }
+
+    /// <summary>The maximum length of a sized text type, such as nvarchar(50). Null when unbounded (max, text, clob).</summary>
+    public static int? MaxLengthOf(string typeText)
+    {
+        if (!SizedTextNames.Contains(BaseName(typeText)))
+        {
+            return null;
+        }
+
+        var args = Arguments(typeText);
+        return args.Count > 0 && args[0] > 0 ? args[0] : null;
+    }
+
+    /// <summary>The integer size arguments of a type, such as 18 and 2 for decimal(18, 2). Non-numeric arguments, such as max, are skipped.</summary>
+    public static List<int> Arguments(string typeText)
+    {
+        var result = new List<int>();
+        var open = typeText.IndexOf('(', StringComparison.Ordinal);
+        var close = typeText.IndexOf(')', StringComparison.Ordinal);
+        if (open < 0 || close < open)
+        {
+            return result;
+        }
+
+        foreach (var part in typeText[(open + 1)..close].Split(','))
+        {
+            if (int.TryParse(part.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var value))
+            {
+                result.Add(value);
+            }
+        }
+
+        return result;
+    }
+
+    /// <summary>The type text in lower case with the size arguments removed and single spaces between words.</summary>
+    private static string Words(string typeText)
+    {
+        var withoutArguments = System.Text.RegularExpressions.Regex.Replace(typeText, @"\([^)]*\)", " ");
+        return string.Join(' ', withoutArguments.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)).ToLowerInvariant();
+    }
+}

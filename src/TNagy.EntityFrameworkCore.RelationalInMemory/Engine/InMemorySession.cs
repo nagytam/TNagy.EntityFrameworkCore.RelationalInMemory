@@ -1,0 +1,389 @@
+using System.Data;
+using TNagy.EntityFrameworkCore.RelationalInMemory.Engine.Sql;
+
+namespace TNagy.EntityFrameworkCore.RelationalInMemory.Engine;
+
+/// <summary>
+/// One connection's view of a database: its transaction, savepoints and settings.
+/// </summary>
+internal sealed class InMemorySession : IDisposable
+{
+    private readonly InMemoryDatabase _database;
+    private readonly RelationalInMemoryCompatibility _compatibility;
+    private Transaction? _transaction;
+
+    public InMemorySession(InMemoryDatabase database, bool foreignKeys, RelationalInMemoryCompatibility compatibility)
+    {
+        _database = database;
+        ForeignKeys = foreignKeys;
+        _compatibility = compatibility;
+    }
+
+    public bool ForeignKeys { get; set; }
+
+    public bool InTransaction => _transaction is not null;
+
+    /// <summary>Parses and runs one statement with the given parameters (names without a prefix).</summary>
+    public QueryResult Execute(string sql, IReadOnlyDictionary<string, object?> parameters)
+    {
+        using var dialect = DialectScope.Enter(_compatibility);
+        try
+        {
+            return ExecuteStatement(sql, parameters);
+        }
+        catch (RelationalInMemoryException exception)
+        {
+            throw exception.InDialect(_compatibility);
+        }
+    }
+
+    private QueryResult ExecuteStatement(string sql, IReadOnlyDictionary<string, object?> parameters)
+    {
+        var statement = Parser.ParseStatement(sql, _compatibility);
+        switch (statement)
+        {
+            case TransactionStmt transaction:
+                return RunTransactionStatement(transaction);
+
+            case PragmaStmt pragma when string.Equals(pragma.Name, "foreign_keys", StringComparison.OrdinalIgnoreCase):
+                if (pragma.Value is null)
+                {
+                    return new QueryResult(["foreign_keys"], [[ForeignKeys ? 1L : 0L]], 0);
+                }
+
+                // The setting cannot change inside a transaction: the statement is a no-op there.
+                if (!InTransaction)
+                {
+                    ForeignKeys = Truthy(pragma.Value);
+                }
+
+                return QueryResult.Empty();
+
+            case SelectStmt or PragmaStmt:
+                return new Executor(ReadCatalog(), parameters, ForeignKeys).Run(statement);
+
+            default:
+                return Write(statement, parameters);
+        }
+    }
+
+    public void Begin(IsolationLevel level)
+    {
+        if (_transaction is not null)
+        {
+            throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotSupported, "A transaction is already active.");
+        }
+
+        _transaction = new Transaction(ToEngineIsolation(level), _database.Committed);
+    }
+
+    public void Commit()
+    {
+        var transaction = RequireTransaction();
+        try
+        {
+            if (transaction.Working is not null)
+            {
+                _database.Publish(transaction.Base, transaction.Working);
+            }
+        }
+        catch (RelationalInMemoryException exception)
+        {
+            throw exception.InDialect(_compatibility);
+        }
+        finally
+        {
+            EndTransaction(transaction);
+        }
+    }
+
+    public void Rollback()
+    {
+        if (_transaction is { } transaction)
+        {
+            EndTransaction(transaction);
+        }
+    }
+
+    public void Savepoint(string name)
+    {
+        var transaction = RequireTransaction();
+        EnsureWriter(transaction);
+        transaction.Savepoints.Add((name, transaction.Working!));
+    }
+
+    public void RollbackToSavepoint(string name)
+    {
+        var transaction = RequireTransaction();
+        var index = FindSavepoint(transaction, name);
+        transaction.Working = transaction.Savepoints[index].State;
+        transaction.Savepoints.RemoveRange(index + 1, transaction.Savepoints.Count - index - 1);
+        _database.ActiveWorking = transaction.Working;
+    }
+
+    public void ReleaseSavepoint(string name)
+    {
+        var transaction = RequireTransaction();
+        var index = FindSavepoint(transaction, name);
+        transaction.Savepoints.RemoveRange(index, transaction.Savepoints.Count - index);
+    }
+
+    public void Dispose() => Rollback();
+
+    /// <summary>The tables and indexes as DDL, tables first. Reflects this session's transaction, if any.</summary>
+    internal IReadOnlyList<SchemaObject> SchemaObjects()
+    {
+        var catalog = ReadCatalog();
+        var tables = catalog.Tables.OrderBy(t => t.Def.Name, StringComparer.OrdinalIgnoreCase).ToList();
+        var objects = new List<SchemaObject>();
+        foreach (var table in tables)
+        {
+            objects.Add(new SchemaObject("table", table.Def.Name, Ddl.CreateTable(table.Def, _compatibility)));
+        }
+
+        foreach (var table in tables)
+        {
+            foreach (var index in table.Def.Indexes)
+            {
+                objects.Add(new SchemaObject("index", index.Name, Ddl.CreateIndex(table.Def.Name, index, _compatibility)));
+            }
+        }
+
+        return objects;
+    }
+
+    /// <summary>The AUTOINCREMENT counters of the tables that have one. Reflects this session's transaction, if any.</summary>
+    internal IReadOnlyList<(string Table, long Value)> Sequences() =>
+        ReadCatalog().Tables
+            .Where(t => t.Def.Columns.Any(c => c.Autoincrement))
+            .Select(t => (t.Def.Name, t.Sequence))
+            .ToList();
+
+    /// <summary>Sets a table's AUTOINCREMENT counter exactly. Used by restore.</summary>
+    internal void SetSequence(string table, long value) =>
+        Mutate(catalog => catalog.GetForWrite(table).ReplaceSequence(value));
+
+    /// <summary>Applies a schema or counter change like a write statement: inside the transaction, or as its own commit.</summary>
+    internal void Mutate(Action<Catalog> change)
+    {
+        if (_transaction is { } transaction)
+        {
+            EnsureWriter(transaction);
+            var working = transaction.Working!.Clone();
+            change(working);
+            transaction.Working = working;
+            _database.ActiveWorking = working;
+            return;
+        }
+
+        AcquireWriter();
+        try
+        {
+            var baseCatalog = _database.Committed;
+            var working = baseCatalog.Clone();
+            change(working);
+            _database.Publish(baseCatalog, working);
+        }
+        finally
+        {
+            _database.WriterLock.Release();
+        }
+    }
+
+    /// <summary>One table or index of the schema, with the DDL that creates it.</summary>
+    internal sealed record SchemaObject(string Type, string Name, string Sql);
+
+    private QueryResult RunTransactionStatement(TransactionStmt statement)
+    {
+        switch (statement.Kind)
+        {
+            case "BEGIN":
+                Begin(statement.Isolation is null ? IsolationLevel.Serializable : ParseIsolation(statement.Isolation));
+                break;
+
+            case "COMMIT":
+                Commit();
+                break;
+
+            case "ROLLBACK":
+                RequireTransaction();
+                Rollback();
+                break;
+
+            case "ROLLBACK TO":
+                RollbackToSavepoint(statement.Name!);
+                break;
+
+            case "SAVEPOINT":
+                Savepoint(statement.Name!);
+                break;
+
+            case "RELEASE":
+                ReleaseSavepoint(statement.Name!);
+                break;
+        }
+
+        return QueryResult.Empty();
+    }
+
+    private QueryResult Write(Statement statement, IReadOnlyDictionary<string, object?> parameters)
+    {
+        if (_transaction is { } transaction)
+        {
+            EnsureWriter(transaction);
+            var working = transaction.Working!.Clone();
+            var result = new Executor(working, parameters, ForeignKeys).Run(statement);
+            transaction.Working = working;
+            _database.ActiveWorking = working;
+            return result;
+        }
+
+        // Autocommit: the statement is its own transaction.
+        AcquireWriter();
+        try
+        {
+            var baseCatalog = _database.Committed;
+            var working = baseCatalog.Clone();
+            var result = new Executor(working, parameters, ForeignKeys).Run(statement);
+            _database.Publish(baseCatalog, working);
+            return result;
+        }
+        finally
+        {
+            _database.WriterLock.Release();
+        }
+    }
+
+    /// <summary>Takes the writer lock for the transaction on its first write and sets its working state.</summary>
+    private void EnsureWriter(Transaction transaction)
+    {
+        if (transaction.Working is not null)
+        {
+            return;
+        }
+
+        AcquireWriter();
+        if (transaction.Isolation is IsolationLevel.Snapshot or IsolationLevel.Serializable)
+        {
+            // Snapshot and serializable transactions keep the state they began with.
+            // A serializable transaction also needs its reads to still hold once it writes: any table a commit
+            // changed since BEGIN makes the transaction fail (a table-level conflict, since reads are not tracked per table).
+            if (transaction.Isolation == IsolationLevel.Serializable && _database.ChangedSince(transaction.Base))
+            {
+                _database.WriterLock.Release();
+                throw new RelationalInMemoryException(
+                    RelationalInMemoryErrorCode.WriteConflict,
+                    "A table was changed by another transaction after this serializable transaction began.");
+            }
+
+            transaction.HoldsLock = true;
+            transaction.Working = transaction.Base.Clone();
+        }
+        else
+        {
+            // Read committed and read uncommitted writers start from the latest committed state.
+            transaction.HoldsLock = true;
+            transaction.Base = _database.Committed;
+            transaction.Working = transaction.Base.Clone();
+        }
+
+        _database.ActiveWorking = transaction.Working;
+    }
+
+    private void AcquireWriter() => _database.AcquireWriter();
+
+    private void EndTransaction(Transaction transaction)
+    {
+        if (transaction.HoldsLock)
+        {
+            _database.ActiveWorking = null;
+            _database.WriterLock.Release();
+        }
+
+        _transaction = null;
+    }
+
+    /// <summary>The catalog a read sees: its own writes, the snapshot, or the latest committed state.</summary>
+    private Catalog ReadCatalog()
+    {
+        if (_transaction is null)
+        {
+            return _database.Committed;
+        }
+
+        if (_transaction.Working is not null)
+        {
+            return _transaction.Working;
+        }
+
+        return _transaction.Isolation switch
+        {
+            IsolationLevel.Snapshot or IsolationLevel.Serializable => _transaction.Base,
+            IsolationLevel.ReadUncommitted => _database.ActiveWorking ?? _database.Committed,
+            _ => _database.Committed,
+        };
+    }
+
+    private Transaction RequireTransaction() =>
+        _transaction ?? throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotSupported, "No transaction is active.");
+
+    private static int FindSavepoint(Transaction transaction, string name)
+    {
+        for (var i = transaction.Savepoints.Count - 1; i >= 0; i--)
+        {
+            if (string.Equals(transaction.Savepoints[i].Name, name, StringComparison.OrdinalIgnoreCase))
+            {
+                return i;
+            }
+        }
+
+        throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotFound, $"No such savepoint: {name}.");
+    }
+
+    private static IsolationLevel ToEngineIsolation(IsolationLevel level) => level switch
+    {
+        IsolationLevel.Snapshot or IsolationLevel.RepeatableRead => IsolationLevel.Snapshot,
+        IsolationLevel.ReadUncommitted => IsolationLevel.ReadUncommitted,
+        IsolationLevel.ReadCommitted => IsolationLevel.ReadCommitted,
+        IsolationLevel.Serializable or IsolationLevel.Unspecified => IsolationLevel.Serializable,
+        _ => throw new ArgumentException($"The isolation level '{level}' is not supported.", nameof(level)),
+    };
+
+    private static IsolationLevel ParseIsolation(string text) => text.ToUpperInvariant() switch
+    {
+        "SNAPSHOT" => IsolationLevel.Snapshot,
+        "READ UNCOMMITTED" => IsolationLevel.ReadUncommitted,
+        "SERIALIZABLE" => IsolationLevel.Serializable,
+        "READ COMMITTED" => IsolationLevel.ReadCommitted,
+        _ => throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotSupported, $"Unknown isolation level {text}."),
+    };
+
+    private static bool Truthy(object value) => value switch
+    {
+        long l => l != 0,
+        double d => d != 0,
+        string s => s.Equals("ON", StringComparison.OrdinalIgnoreCase) || s.Equals("TRUE", StringComparison.OrdinalIgnoreCase),
+        _ => false,
+    };
+
+    private sealed class Transaction
+    {
+        public Transaction(IsolationLevel isolation, Catalog snapshot)
+        {
+            Isolation = isolation;
+            Base = snapshot;
+        }
+
+        public IsolationLevel Isolation { get; }
+
+        /// <summary>The state the transaction started from (snapshot) or from its lock (serialised).</summary>
+        public Catalog Base { get; set; }
+
+        /// <summary>The transaction's own state. Null until its first write.</summary>
+        public Catalog? Working { get; set; }
+
+        public bool HoldsLock { get; set; }
+
+        public List<(string Name, Catalog State)> Savepoints { get; } = [];
+    }
+}

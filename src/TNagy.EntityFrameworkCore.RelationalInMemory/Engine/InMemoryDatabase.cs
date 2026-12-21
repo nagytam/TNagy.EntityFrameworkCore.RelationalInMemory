@@ -1,0 +1,158 @@
+namespace TNagy.EntityFrameworkCore.RelationalInMemory.Engine;
+
+/// <summary>
+/// One in-memory database: its committed catalog, the single-writer lock, and the commit step.
+/// </summary>
+/// <remarks>
+/// Readers never block: they read a published catalog. Writers serialise on <see cref="WriterLock"/>, which a
+/// transaction holds from its first write until it commits or rolls back. A commit publishes the changed tables
+/// under <c>_publishGate</c> and fails when a snapshot transaction's table was changed by another commit after
+/// the snapshot began (first committer wins).
+/// </remarks>
+internal sealed class InMemoryDatabase
+{
+    private readonly object _publishGate = new();
+
+    public InMemoryDatabase(string name)
+    {
+        Name = name;
+        Committed = new Catalog();
+    }
+
+    public string Name { get; }
+
+    /// <summary>The latest committed state. Replaced, never changed, on each commit.</summary>
+    public volatile Catalog Committed;
+
+    /// <summary>The working state of the transaction that currently holds the writer lock, for read uncommitted readers.</summary>
+    public volatile Catalog? ActiveWorking;
+
+    public SemaphoreSlim WriterLock { get; } = new(1, 1);
+
+    /// <summary>How long a writer waits for the lock before it fails with <see cref="RelationalInMemoryErrorCode.LockTimeout"/>.</summary>
+    public TimeSpan LockTimeout { get; set; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>True when the committed state has at least one table.</summary>
+    public bool HasTables() => Committed.Tables.Any();
+
+    /// <summary>Removes every table and row. Used by <c>EnsureDeleted</c> on an unnamed database.</summary>
+    public void Reset()
+    {
+        lock (_publishGate)
+        {
+            Committed = new Catalog();
+            ActiveWorking = null;
+        }
+    }
+
+    /// <summary>
+    /// Publishes the tables a transaction changed. <paramref name="base"/> is the state the transaction worked from.
+    /// </summary>
+    /// <exception cref="RelationalInMemoryException">A changed table was also changed by another commit since <paramref name="base"/>.</exception>
+    public void Publish(Catalog @base, Catalog working)
+    {
+        lock (_publishGate)
+        {
+            var committed = Committed;
+            var changed = ChangedTables(@base, working);
+
+            foreach (var name in changed)
+            {
+                if (!ReferenceEquals(committed.Find(name), @base.Find(name)))
+                {
+                    throw new RelationalInMemoryException(
+                        RelationalInMemoryErrorCode.WriteConflict,
+                        $"Table '{name}' was changed by another transaction after this snapshot began.");
+                }
+            }
+
+            var merged = committed.Clone();
+            foreach (var name in changed)
+            {
+                var table = working.Find(name);
+                if (table is null)
+                {
+                    merged.Remove(name);
+                }
+                else
+                {
+                    merged.Replace(table);
+                }
+            }
+
+            Committed = merged;
+        }
+    }
+
+    /// <summary>
+    /// Creates the tables that do not exist yet, in one commit. Existing tables are left as they are.
+    /// Returns true when this call created at least one table.
+    /// </summary>
+    public bool CreateTables(IEnumerable<TableDef> definitions)
+    {
+        var list = definitions.ToList();
+
+        // Fast path: when every table exists, nothing is written, so the writer lock is not needed.
+        if (list.All(d => Committed.Contains(d.Name)))
+        {
+            return false;
+        }
+
+        AcquireWriter();
+        try
+        {
+            var baseCatalog = Committed;
+            var working = baseCatalog.Clone();
+            var created = false;
+            foreach (var definition in list)
+            {
+                if (!working.Contains(definition.Name))
+                {
+                    working.Add(new TableData(definition));
+                    created = true;
+                }
+            }
+
+            if (created)
+            {
+                Publish(baseCatalog, working);
+            }
+
+            return created;
+        }
+        finally
+        {
+            WriterLock.Release();
+        }
+    }
+
+    /// <summary>Waits for the writer lock; the caller must release it.</summary>
+    internal void AcquireWriter()
+    {
+        if (!WriterLock.Wait(LockTimeout))
+        {
+            throw new RelationalInMemoryException(
+                RelationalInMemoryErrorCode.LockTimeout,
+                $"Database '{Name}' is locked by another writer; the lock timeout of {LockTimeout.TotalSeconds:0} seconds expired.");
+        }
+    }
+
+    /// <summary>True when a commit has changed any table since <paramref name="snapshot"/> was the committed state.</summary>
+    public bool ChangedSince(Catalog snapshot) => ChangedTables(snapshot, Committed).Count > 0;
+
+    private static List<string> ChangedTables(Catalog @base, Catalog working)
+    {
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var table in @base.Tables)
+        {
+            names.Add(table.Def.Name);
+        }
+
+        foreach (var table in working.Tables)
+        {
+            names.Add(table.Def.Name);
+        }
+
+        return names.Where(n => !ReferenceEquals(@base.Find(n), working.Find(n))).ToList();
+    }
+}

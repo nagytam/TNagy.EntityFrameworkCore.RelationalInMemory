@@ -1,0 +1,296 @@
+namespace TNagy.EntityFrameworkCore.RelationalInMemory.Engine;
+
+/// <summary>The storage kinds the provider maps CLR types to. Each dialect names them differently.</summary>
+internal enum StoreKind
+{
+    Int16,
+    Int32,
+    Int64,
+    Boolean,
+    Single,
+    Double,
+    Decimal,
+    Text,
+    Binary,
+    Guid,
+    DateTime,
+    Time,
+    Date,
+    DateTimeOffset,
+    TimeOfDay,
+    UnsignedInt64,
+}
+
+/// <summary>The SQL and value rules of each emulated database.</summary>
+internal static class Dialect
+{
+    private static bool IsMySqlFamily(RelationalInMemoryCompatibility c) =>
+        c is RelationalInMemoryCompatibility.MySql or RelationalInMemoryCompatibility.MariaDb;
+
+    /// <summary>Writes an identifier the way the dialect quotes it.</summary>
+    public static string Quote(RelationalInMemoryCompatibility c, string name) => c switch
+    {
+        RelationalInMemoryCompatibility.SqlServer => "[" + name.Replace("]", "]]", StringComparison.Ordinal) + "]",
+        _ when IsMySqlFamily(c) => "`" + name.Replace("`", "``", StringComparison.Ordinal) + "`",
+        _ => "\"" + name.Replace("\"", "\"\"", StringComparison.Ordinal) + "\"",
+    };
+
+    /// <summary>The prefix of a parameter marker in SQL text. Oracle uses a colon; the others use @.</summary>
+    public static string ParameterPrefix(RelationalInMemoryCompatibility c) =>
+        c == RelationalInMemoryCompatibility.Oracle ? ":" : "@";
+
+    /// <summary>The store type name of a storage kind, with its length or precision.</summary>
+    public static string TypeName(RelationalInMemoryCompatibility c, StoreKind kind) => c switch
+    {
+        RelationalInMemoryCompatibility.SqlServer => kind switch
+        {
+            StoreKind.Int16 => "smallint",
+            StoreKind.Int32 => "int",
+            StoreKind.Int64 => "bigint",
+            StoreKind.Boolean => "bit",
+            StoreKind.Single => "real",
+            StoreKind.Double => "float",
+            StoreKind.Decimal => "decimal(18, 2)",
+            StoreKind.UnsignedInt64 => "numeric(20, 0)",
+            StoreKind.Text => "nvarchar(max)",
+            StoreKind.Binary => "varbinary(max)",
+            StoreKind.Guid => "uniqueidentifier",
+            StoreKind.DateTime => "datetime2",
+            StoreKind.Date => "date",
+            StoreKind.DateTimeOffset => "datetimeoffset",
+            StoreKind.Time or StoreKind.TimeOfDay => "time",
+            _ => throw Unknown(c, kind),
+        },
+        RelationalInMemoryCompatibility.PostgreSql => kind switch
+        {
+            StoreKind.Int16 => "smallint",
+            StoreKind.Int32 => "integer",
+            StoreKind.Int64 => "bigint",
+            StoreKind.Boolean => "boolean",
+            StoreKind.Single => "real",
+            StoreKind.Double => "double precision",
+            StoreKind.Decimal => "numeric(18, 2)",
+            StoreKind.UnsignedInt64 => "numeric(20, 0)",
+            StoreKind.Text => "text",
+            StoreKind.Binary => "bytea",
+            StoreKind.Guid => "uuid",
+            StoreKind.DateTime => "timestamp",
+            StoreKind.Date => "date",
+            StoreKind.DateTimeOffset => "timestamp with time zone",
+            StoreKind.Time => "interval",
+            StoreKind.TimeOfDay => "time",
+            _ => throw Unknown(c, kind),
+        },
+        RelationalInMemoryCompatibility.MySql => MySqlTypeName(kind),
+        RelationalInMemoryCompatibility.MariaDb => kind switch
+        {
+            StoreKind.Guid => "uuid",
+            _ => MySqlTypeName(kind),
+        },
+        RelationalInMemoryCompatibility.Oracle => kind switch
+        {
+            StoreKind.Int16 => "NUMBER(5)",
+            StoreKind.Int32 => "NUMBER(10)",
+            StoreKind.Int64 => "NUMBER(19)",
+            StoreKind.Boolean => "NUMBER(1)",
+            StoreKind.Single => "BINARY_FLOAT",
+            StoreKind.Double => "BINARY_DOUBLE",
+            StoreKind.Decimal => "NUMBER(18, 2)",
+            StoreKind.UnsignedInt64 => "VARCHAR2(20)",
+            StoreKind.Text => "CLOB",
+            StoreKind.Binary => "BLOB",
+            StoreKind.Guid => "VARCHAR2(36)",
+            StoreKind.DateTime => "TIMESTAMP",
+            StoreKind.Date => "DATE",
+            StoreKind.DateTimeOffset => "TIMESTAMP WITH TIME ZONE",
+            StoreKind.Time => "INTERVAL DAY TO SECOND",
+            StoreKind.TimeOfDay => "VARCHAR2(16)",
+            _ => throw Unknown(c, kind),
+        },
+        RelationalInMemoryCompatibility.Sqlite => kind switch
+        {
+            StoreKind.Int16 or StoreKind.Int32 or StoreKind.Int64 or StoreKind.Boolean => "INTEGER",
+            StoreKind.Single or StoreKind.Double => "REAL",
+            StoreKind.Decimal or StoreKind.UnsignedInt64 => "NUMERIC",
+            StoreKind.Binary => "BLOB",
+            _ => "TEXT",
+        },
+        _ => kind switch
+        {
+            StoreKind.Int16 => "SMALLINT",
+            StoreKind.Int32 => "INTEGER",
+            StoreKind.Int64 => "BIGINT",
+            StoreKind.Boolean => "SMALLINT",
+            StoreKind.Single => "REAL",
+            StoreKind.Double => "DOUBLE",
+            StoreKind.Decimal => "DECIMAL(18, 2)",
+            StoreKind.UnsignedInt64 => "DECIMAL(20, 0)",
+            StoreKind.Text => "CLOB(2G)",
+            StoreKind.Binary => "BLOB(2G)",
+            StoreKind.Guid => "CHAR(36)",
+            StoreKind.DateTime => "TIMESTAMP",
+            StoreKind.Date => "DATE",
+            StoreKind.DateTimeOffset => "VARCHAR(64)",
+            StoreKind.Time or StoreKind.TimeOfDay => "TIME",
+            _ => throw Unknown(c, kind),
+        },
+    };
+
+    private static string MySqlTypeName(StoreKind kind) => kind switch
+    {
+        StoreKind.Int16 => "smallint",
+        StoreKind.Int32 => "int",
+        StoreKind.Int64 => "bigint",
+        StoreKind.Boolean => "tinyint(1)",
+        StoreKind.Single => "float",
+        StoreKind.Double => "double",
+        StoreKind.Decimal => "decimal(18, 2)",
+        StoreKind.UnsignedInt64 => "decimal(20, 0)",
+        StoreKind.Text => "longtext",
+        StoreKind.Binary => "longblob",
+        StoreKind.Guid => "char(36)",
+        StoreKind.DateTime => "datetime(6)",
+        StoreKind.Date => "date",
+        StoreKind.DateTimeOffset => "varchar(64)",
+        StoreKind.Time or StoreKind.TimeOfDay => "time(6)",
+        _ => throw new ArgumentOutOfRangeException(nameof(kind), kind, null),
+    };
+
+    private static ArgumentOutOfRangeException Unknown(RelationalInMemoryCompatibility c, StoreKind kind) =>
+        new(nameof(kind), kind, $"No {c} type for this storage kind.");
+
+    /// <summary>The column clause that makes an integer primary key generate its values.</summary>
+    public static string IdentityClause(RelationalInMemoryCompatibility c) => c switch
+    {
+        RelationalInMemoryCompatibility.SqlServer => "IDENTITY(1,1)",
+        RelationalInMemoryCompatibility.Sqlite => "PRIMARY KEY AUTOINCREMENT",
+        _ when IsMySqlFamily(c) => "AUTO_INCREMENT",
+        _ => "GENERATED BY DEFAULT AS IDENTITY",
+    };
+
+    /// <summary>Literal for a boolean value. PostgreSQL has TRUE and FALSE; the others use 1 and 0.</summary>
+    public static string BooleanLiteral(RelationalInMemoryCompatibility c, bool value) =>
+        c == RelationalInMemoryCompatibility.PostgreSql
+            ? (value ? "TRUE" : "FALSE")
+            : (value ? "1" : "0");
+
+    /// <summary>True when NULL sorts before every other value in ascending order.</summary>
+    public static bool NullsSortFirst(RelationalInMemoryCompatibility c) =>
+        c is RelationalInMemoryCompatibility.SqlServer or RelationalInMemoryCompatibility.Sqlite || IsMySqlFamily(c);
+
+    /// <summary>True when a sized text column (varchar(n)) rejects longer values. SQLite stores them and ignores the size.</summary>
+    public static bool EnforcesTextLength(RelationalInMemoryCompatibility c) =>
+        c != RelationalInMemoryCompatibility.Sqlite;
+
+    /// <summary>True when text comparisons ignore ASCII letter case (the default collation of SQL Server and MySQL family).</summary>
+    public static bool CaseInsensitiveText(RelationalInMemoryCompatibility c) =>
+        c == RelationalInMemoryCompatibility.SqlServer || IsMySqlFamily(c);
+
+    /// <summary>True when an empty string is stored and read as NULL (Oracle).</summary>
+    public static bool EmptyStringIsNull(RelationalInMemoryCompatibility c) =>
+        c == RelationalInMemoryCompatibility.Oracle;
+
+    /// <summary>True when dividing by zero yields NULL instead of an error (MySQL family, in non-strict expressions).</summary>
+    public static bool DivideByZeroIsNull(RelationalInMemoryCompatibility c) => IsMySqlFamily(c) || c == RelationalInMemoryCompatibility.Sqlite;
+
+    /// <summary>True when <c>||</c> is logical OR (the MySQL family by default), not string concatenation.</summary>
+    public static bool PipesAreOr(RelationalInMemoryCompatibility c) => IsMySqlFamily(c);
+
+    /// <summary>True when <c>/</c> on two integers yields a fraction (the MySQL family and Oracle), not a truncated integer.</summary>
+    public static bool DivideReturnsFraction(RelationalInMemoryCompatibility c) =>
+        IsMySqlFamily(c) || c == RelationalInMemoryCompatibility.Oracle;
+
+    /// <summary>True when LIKE ignores ASCII letter case: SQL Server, the MySQL family and SQLite. PostgreSQL, Oracle and Db2 are case-sensitive.</summary>
+    public static bool LikeIgnoresCase(RelationalInMemoryCompatibility c) =>
+        CaseInsensitiveText(c) || c == RelationalInMemoryCompatibility.Sqlite;
+
+    /// <summary>True when the dialect pages with OFFSET ... FETCH (SQL Server, Oracle, Db2), rather than LIMIT ... OFFSET.</summary>
+    public static bool UsesFetchPaging(RelationalInMemoryCompatibility c) =>
+        c is RelationalInMemoryCompatibility.SqlServer or RelationalInMemoryCompatibility.Oracle or RelationalInMemoryCompatibility.Db2;
+
+    /// <summary>The standard SQLSTATE and the native error number the dialect reports for an engine error.</summary>
+    public static (int NativeNumber, string SqlState) ErrorOf(RelationalInMemoryCompatibility c, RelationalInMemoryErrorCode code)
+    {
+        return c switch
+        {
+            RelationalInMemoryCompatibility.Sqlite => code switch
+            {
+                RelationalInMemoryErrorCode.PrimaryKeyViolation => (1555, "23000"),
+                RelationalInMemoryErrorCode.UniqueViolation => (2067, "23000"),
+                RelationalInMemoryErrorCode.ForeignKeyViolation => (787, "23000"),
+                RelationalInMemoryErrorCode.NotNullViolation => (1299, "23000"),
+                RelationalInMemoryErrorCode.CheckViolation => (275, "23000"),
+                RelationalInMemoryErrorCode.LockTimeout => (5, "HY000"),
+                RelationalInMemoryErrorCode.WriteConflict => (5, "HY000"),
+                RelationalInMemoryErrorCode.InvalidValue => (19, "HY000"),
+                _ => (1, "HY000"),
+            },
+            RelationalInMemoryCompatibility.SqlServer => code switch
+            {
+                RelationalInMemoryErrorCode.PrimaryKeyViolation => (2627, "23000"),
+                RelationalInMemoryErrorCode.UniqueViolation => (2601, "23000"),
+                RelationalInMemoryErrorCode.ForeignKeyViolation => (547, "23000"),
+                RelationalInMemoryErrorCode.NotNullViolation => (515, "23000"),
+                RelationalInMemoryErrorCode.CheckViolation => (547, "23000"),
+                RelationalInMemoryErrorCode.SyntaxError => (102, "42000"),
+                RelationalInMemoryErrorCode.NotFound => (208, "42S02"),
+                RelationalInMemoryErrorCode.LockTimeout => (1222, "40001"),
+                RelationalInMemoryErrorCode.WriteConflict => (3960, "40001"),
+                RelationalInMemoryErrorCode.InvalidValue => (8152, "22001"),
+                _ => (50000, "0A000"),
+            },
+            RelationalInMemoryCompatibility.PostgreSql => code switch
+            {
+                RelationalInMemoryErrorCode.PrimaryKeyViolation or RelationalInMemoryErrorCode.UniqueViolation => (23505, "23505"),
+                RelationalInMemoryErrorCode.ForeignKeyViolation => (23503, "23503"),
+                RelationalInMemoryErrorCode.NotNullViolation => (23502, "23502"),
+                RelationalInMemoryErrorCode.CheckViolation => (23514, "23514"),
+                RelationalInMemoryErrorCode.SyntaxError => (42601, "42601"),
+                RelationalInMemoryErrorCode.NotFound => (42704, "42P01"),
+                RelationalInMemoryErrorCode.LockTimeout => (55, "55P03"),
+                RelationalInMemoryErrorCode.WriteConflict => (40001, "40001"),
+                RelationalInMemoryErrorCode.InvalidValue => (22001, "22001"),
+                _ => (0, "0A000"),
+            },
+            RelationalInMemoryCompatibility.MySql or RelationalInMemoryCompatibility.MariaDb => code switch
+            {
+                RelationalInMemoryErrorCode.PrimaryKeyViolation or RelationalInMemoryErrorCode.UniqueViolation => (1062, "23000"),
+                RelationalInMemoryErrorCode.ForeignKeyViolation => (1452, "23000"),
+                RelationalInMemoryErrorCode.NotNullViolation => (1048, "23000"),
+                RelationalInMemoryErrorCode.CheckViolation => (3819, "HY000"),
+                RelationalInMemoryErrorCode.SyntaxError => (1064, "42000"),
+                RelationalInMemoryErrorCode.NotFound => (1146, "42S02"),
+                RelationalInMemoryErrorCode.LockTimeout => (1205, "HY000"),
+                RelationalInMemoryErrorCode.WriteConflict => (1213, "40001"),
+                RelationalInMemoryErrorCode.InvalidValue => (1406, "22001"),
+                _ => (1235, "42000"),
+            },
+            RelationalInMemoryCompatibility.Oracle => code switch
+            {
+                RelationalInMemoryErrorCode.PrimaryKeyViolation or RelationalInMemoryErrorCode.UniqueViolation => (1, "23000"),
+                RelationalInMemoryErrorCode.ForeignKeyViolation => (2291, "23000"),
+                RelationalInMemoryErrorCode.NotNullViolation => (1400, "23000"),
+                RelationalInMemoryErrorCode.CheckViolation => (2290, "23000"),
+                RelationalInMemoryErrorCode.SyntaxError => (900, "42000"),
+                RelationalInMemoryErrorCode.NotFound => (942, "42000"),
+                RelationalInMemoryErrorCode.LockTimeout => (54, "61000"),
+                RelationalInMemoryErrorCode.WriteConflict => (8177, "72000"),
+                RelationalInMemoryErrorCode.InvalidValue => (12899, "72000"),
+                _ => (3001, "0A000"),
+            },
+            _ => code switch
+            {
+                RelationalInMemoryErrorCode.PrimaryKeyViolation or RelationalInMemoryErrorCode.UniqueViolation => (-803, "23505"),
+                RelationalInMemoryErrorCode.ForeignKeyViolation => (-530, "23503"),
+                RelationalInMemoryErrorCode.NotNullViolation => (-407, "23502"),
+                RelationalInMemoryErrorCode.CheckViolation => (-545, "23512"),
+                RelationalInMemoryErrorCode.SyntaxError => (-104, "42601"),
+                RelationalInMemoryErrorCode.NotFound => (-204, "42704"),
+                RelationalInMemoryErrorCode.LockTimeout => (-913, "40001"),
+                RelationalInMemoryErrorCode.WriteConflict => (-911, "40001"),
+                RelationalInMemoryErrorCode.InvalidValue => (-302, "22001"),
+                _ => (-4471, "0A000"),
+            },
+        };
+    }
+}

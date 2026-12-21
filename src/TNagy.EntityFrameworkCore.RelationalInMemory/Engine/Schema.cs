@@ -1,0 +1,128 @@
+using TNagy.EntityFrameworkCore.RelationalInMemory.Engine.Sql;
+
+namespace TNagy.EntityFrameworkCore.RelationalInMemory.Engine;
+
+/// <summary>The storage class of a column. Values are stored as the matching CLR type.</summary>
+internal enum ColumnAffinity
+{
+    /// <summary>64-bit integer, stored as <see cref="long"/>.</summary>
+    Integer,
+
+    /// <summary>Double precision, stored as <see cref="double"/>.</summary>
+    Real,
+
+    /// <summary>Text, stored as <see cref="string"/>.</summary>
+    Text,
+
+    /// <summary>Binary data, stored as <see cref="byte"/> arrays.</summary>
+    Blob,
+}
+
+/// <summary>What a foreign key does to dependent rows when its principal is deleted or its key changes.</summary>
+internal enum ReferentialAction
+{
+    /// <summary>Reject the change while dependents exist.</summary>
+    NoAction,
+
+    /// <summary>Same as <see cref="NoAction"/>; kept for schemas that name it explicitly.</summary>
+    Restrict,
+
+    /// <summary>Delete the dependents.</summary>
+    Cascade,
+
+    /// <summary>Set the dependents' foreign key columns to NULL.</summary>
+    SetNull,
+}
+
+/// <summary>
+/// A column of a table. <see cref="StoreType"/> is the type as the dialect writes it (for example nvarchar(50));
+/// <see cref="MaxLength"/> is the length limit of a sized text type, or null when it is unbounded.
+/// </summary>
+internal sealed record ColumnDef(
+    string Name,
+    ColumnAffinity Affinity,
+    bool NotNull,
+    bool Autoincrement,
+    string StoreType = "",
+    int? MaxLength = null)
+{
+    /// <summary>
+    /// The value an INSERT gives the column when it does not list it: a database default, applied when the statement
+    /// omits the column (for example when the value is the CLR default and EF leaves it out). Null when there is none.
+    /// </summary>
+    internal Expr? Default { get; init; }
+
+    /// <summary>
+    /// The default as SQL text, written back by the DDL of a backup. Null when the default is a constant that the DDL
+    /// writes from <see cref="Default"/>.
+    /// </summary>
+    internal string? DefaultSql { get; init; }
+}
+
+/// <summary>A foreign key from this table's columns to the principal's columns.</summary>
+internal sealed record ForeignKeyDef(
+    string[] Columns,
+    string PrincipalTable,
+    string[] PrincipalColumns,
+    ReferentialAction OnDelete);
+
+/// <summary>A check constraint. <see cref="Sql"/> is the boolean expression text, parsed when the table is used.</summary>
+internal sealed record CheckDef(string Name, string Sql)
+{
+    /// <summary>The parsed expression. Set by the parser.</summary>
+    internal Expr? Expression { get; init; }
+}
+
+/// <summary>An index. A unique index enforces its columns; <see cref="FilterSql"/> limits the rows it covers.</summary>
+internal sealed record IndexDef(string Name, string[] Columns, bool Unique, string? FilterSql)
+{
+    /// <summary>The parsed filter. Set by the parser when <see cref="FilterSql"/> is not null.</summary>
+    internal Expr? Filter { get; init; }
+}
+
+/// <summary>The definition of a table.</summary>
+internal sealed class TableDef
+{
+    public TableDef(
+        string name,
+        IReadOnlyList<ColumnDef> columns,
+        string[]? primaryKey,
+        IReadOnlyList<ForeignKeyDef> foreignKeys,
+        IReadOnlyList<CheckDef> checks,
+        IReadOnlyList<IndexDef> indexes)
+    {
+        Name = name;
+        Columns = columns;
+        PrimaryKey = primaryKey;
+        ForeignKeys = foreignKeys;
+        Checks = checks;
+        Indexes = indexes;
+    }
+
+    public string Name { get; }
+
+    public IReadOnlyList<ColumnDef> Columns { get; }
+
+    /// <summary>The primary key columns, or null when the table has none.</summary>
+    public string[]? PrimaryKey { get; }
+
+    public IReadOnlyList<ForeignKeyDef> ForeignKeys { get; }
+
+    public IReadOnlyList<CheckDef> Checks { get; }
+
+    /// <summary>Indexes declared on the table, excluding the primary key, which is enforced as a unique index.</summary>
+    public IReadOnlyList<IndexDef> Indexes { get; }
+
+    public int ColumnIndex(string name)
+    {
+        for (var i = 0; i < Columns.Count; i++)
+        {
+            if (string.Equals(Columns[i].Name, name, StringComparison.OrdinalIgnoreCase))
+            {
+                return i;
+            }
+        }
+
+        return -1;
+    }
+}
