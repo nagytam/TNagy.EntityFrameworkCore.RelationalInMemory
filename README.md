@@ -260,10 +260,10 @@ The schema can be inspected with `PRAGMA table_info('Table')`, `PRAGMA index_lis
 
 - The engine implements the SQL that EF Core generates for these dialects plus a common subset of SQL. It is not a
   complete SQL database. Statements outside that subset fail with a `NotSupported` or `SyntaxError` error code.
-- **Not emulated.** Collations other than case folding; trailing-space comparison rules (`CHAR` padding); the
-  `DEFAULT` clause; `TOP` and `ROWNUM`; `MERGE`; `OUTPUT INSERTED.` (SQL Server) and the `INSERT … SELECT FROM NEW TABLE`
+- **Not emulated.** Collations beyond their case rule (accent and locale rules are ignored); trailing-space comparison
+  rules (`CHAR` padding); `TOP` and `ROWNUM`; `MERGE`; `OUTPUT INSERTED.` (SQL Server) and the `INSERT … SELECT FROM NEW TABLE`
   form (Db2) for generated keys; PL/SQL and procedural blocks; stored routines, triggers, views and sequences; full-text
-  and spatial types; JSON and XML types; time zones and `DATETIMEOFFSET`; the dialects' number formatting and
+  and spatial types; XML types; time zones and `DATETIMEOFFSET`; the dialects' number formatting and
   integer overflow errors; locking hints; `EXPLAIN`.
 - Query plans are not computed: lookups scan the table. Unique indexes are still enforced, so uniqueness
   is checked on every write, but queries do not use non-unique or filtered indexes for speed.

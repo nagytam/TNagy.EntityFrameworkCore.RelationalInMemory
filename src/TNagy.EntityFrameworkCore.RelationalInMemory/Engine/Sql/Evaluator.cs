@@ -5,7 +5,7 @@ using System.Text.RegularExpressions;
 namespace TNagy.EntityFrameworkCore.RelationalInMemory.Engine.Sql;
 
 /// <summary>A column visible to an expression: the alias of its source and its name.</summary>
-internal sealed record ScopeColumn(string Table, string Column);
+internal sealed record ScopeColumn(string Table, string Column, string? Collation = null);
 
 /// <summary>The columns a row exposes, in row order.</summary>
 internal sealed class Scope
@@ -117,7 +117,11 @@ internal static class Evaluator
         Between b => ContainsAggregate(b.Operand) || ContainsAggregate(b.Low) || ContainsAggregate(b.High),
         Like l => ContainsAggregate(l.Operand) || ContainsAggregate(l.Pattern) || (l.Escape is not null && ContainsAggregate(l.Escape)),
         TruthTest t => ContainsAggregate(t.Operand),
-        Quantified q => ContainsAggregate(q.Left),
+        Quantified q => ContainsAggregate(q.Left) || (q.Array is not null && ContainsAggregate(q.Array)),
+        CollateExpr c => ContainsAggregate(c.Operand),
+        SubscriptExpr s => ContainsAggregate(s.Operand) || ContainsAggregate(s.Index),
+        ArrayExpr arrayExpr => arrayExpr.Items.Any(ContainsAggregate),
+        RowExpr row => row.Items.Any(ContainsAggregate),
         CaseExpr c => (c.Operand is not null && ContainsAggregate(c.Operand))
             || c.Whens.Any(w => ContainsAggregate(w.When) || ContainsAggregate(w.Then))
             || (c.Else is not null && ContainsAggregate(c.Else)),
@@ -169,6 +173,18 @@ internal static class Evaluator
 
             case Quantified quantified:
                 return EvalQuantified(quantified, ctx);
+
+            case CollateExpr collate:
+                return Eval(collate.Operand, ctx);
+
+            case SubscriptExpr subscript:
+                return EvalSubscript(subscript, ctx);
+
+            case ArrayExpr arrayExpr:
+                return ArrayValues.Format(arrayExpr.Items.Select(item => Eval(item, ctx)).ToList());
+
+            case RowExpr:
+                throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotSupported, "A row value is only supported as an operand of OVERLAPS.");
 
             case CaseExpr caseExpr:
                 return EvalCase(caseExpr, ctx);
@@ -259,7 +275,7 @@ internal static class Evaluator
 
     private static object? EvalBinary(BinaryOp binary, EvalContext ctx)
     {
-        if (binary.Op == "AND")
+        if (binary.Op == "AND" || (binary.Op == "&&" && Dialect.DoubleAmpersandIsAnd(DialectScope.Current)))
         {
             var left = SqlValue.Truth(Eval(binary.Left, ctx));
             if (left == false)
@@ -274,6 +290,11 @@ internal static class Evaluator
             }
 
             return left is null || right is null ? null : Bool(true);
+        }
+
+        if (binary.Op == "OVERLAPS")
+        {
+            return EvalOverlaps(binary, ctx);
         }
 
         if (binary.Op == "XOR")
@@ -319,10 +340,15 @@ internal static class Evaluator
             case "<=":
             case ">":
             case ">=":
-                var result = Compare3(binary.Op, a, b);
+                var result = Compare3(binary.Op, a, b, CollationOf(binary.Left, ctx) ?? CollationOf(binary.Right, ctx));
                 return result is null ? null : Bool(result.Value);
 
             case "||":
+                if (IsArrayExpression(binary.Left) || IsArrayExpression(binary.Right))
+                {
+                    return ConcatArrays(binary.Left, a, binary.Right, b);
+                }
+
                 return a is null || b is null ? null : Text(a) + Text(b);
 
             case "+" when DialectScope.Current == RelationalInMemoryCompatibility.SqlServer && a is string && b is string:
@@ -332,9 +358,22 @@ internal static class Evaluator
             case "&":
             case "|":
             case "^":
+            case "#":
             case "<<":
             case ">>":
-                return a is null || b is null ? null : Bitwise(binary.Op, ToInteger(a), ToInteger(b));
+                return a is null || b is null ? null : Bitwise(binary.Op == "#" ? "^" : binary.Op, ToInteger(a), ToInteger(b));
+
+            case "&&":
+            case "@>":
+            case "<@":
+            case "?":
+            case "?|":
+            case "?&":
+            case "->":
+            case "->>":
+            case "#>":
+            case "#>>":
+                return a is null || b is null ? null : ExtendedOperators.Apply(binary.Op, a, b, DialectScope.Current);
 
             default:
                 return Arithmetic(binary.Op, a, b);
@@ -342,14 +381,14 @@ internal static class Evaluator
     }
 
     /// <summary>Applies a comparison operator with SQL NULL semantics: null when either side is NULL.</summary>
-    private static bool? Compare3(string op, object? a, object? b)
+    private static bool? Compare3(string op, object? a, object? b, bool? ignoreCase = null)
     {
         if (a is null || b is null)
         {
             return null;
         }
 
-        var order = SqlValue.Compare(a, b);
+        var order = SqlValue.Compare(a, b, ignoreCase);
         return op switch
         {
             "=" => order == 0,
@@ -439,13 +478,14 @@ internal static class Evaluator
 
         var sawNull = false;
         var found = false;
+        var collation = CollationOf(inExpr.Operand, ctx);
         foreach (var candidate in candidates)
         {
             if (candidate is null)
             {
                 sawNull = true;
             }
-            else if (SqlValue.Compare(operand, candidate) == 0)
+            else if (SqlValue.Compare(operand, candidate, collation) == 0)
             {
                 found = true;
                 break;
@@ -471,8 +511,9 @@ internal static class Evaluator
         var value = Eval(between.Operand, ctx);
         var low = Eval(between.Low, ctx);
         var high = Eval(between.High, ctx);
-        var aboveLow = Compare3(">=", value, low);
-        var belowHigh = Compare3("<=", value, high);
+        var collation = CollationOf(between.Operand, ctx);
+        var aboveLow = Compare3(">=", value, low, collation);
+        var belowHigh = Compare3("<=", value, high, collation);
         bool? inside = aboveLow == false || belowHigh == false ? false
             : aboveLow is null || belowHigh is null ? (bool?)null
             : true;
@@ -499,10 +540,27 @@ internal static class Evaluator
     private static object? EvalQuantified(Quantified quantified, EvalContext ctx)
     {
         var left = Eval(quantified.Left, ctx);
-        var sawNull = false;
-        foreach (var row in Run(quantified.Select, ctx).Rows)
+        IEnumerable<object?> candidates;
+        if (quantified.Select is not null)
         {
-            var result = Compare3(quantified.Op, left, row[0]);
+            candidates = Run(quantified.Select, ctx).Rows.Select(row => row[0]);
+        }
+        else
+        {
+            var items = ArrayValues.ItemsOf(Eval(quantified.Array!, ctx));
+            if (items is null)
+            {
+                return null;
+            }
+
+            candidates = items;
+        }
+
+        var collation = CollationOf(quantified.Left, ctx);
+        var sawNull = false;
+        foreach (var candidate in candidates)
+        {
+            var result = Compare3(quantified.Op, left, candidate, collation);
             if (result is null)
             {
                 sawNull = true;
@@ -539,7 +597,7 @@ internal static class Evaluator
         var text = Text(pattern);
         var regex = like.Kind switch
         {
-            "LIKE" => LikeRegex(text, escape, Dialect.LikeIgnoresCase(DialectScope.Current)),
+            "LIKE" => LikeRegex(text, escape, CollationOf(like.Operand, ctx) ?? Dialect.LikeIgnoresCase(DialectScope.Current)),
             "ILIKE" => LikeRegex(text, escape, ignoreCase: true),
             "SIMILAR" => SimilarRegex(text, escape),
             "GLOB" => GlobRegex(text),
@@ -654,6 +712,127 @@ internal static class Evaluator
         catch (ArgumentException e)
         {
             throw new RelationalInMemoryException(RelationalInMemoryErrorCode.InvalidValue, "Invalid pattern: " + e.Message);
+        }
+    }
+
+    /// <summary>
+    /// OVERLAPS as PostgreSQL defines it. A period is half-open, [start, end), and a period whose start equals its end
+    /// is the single instant start. Periods given with the end before the start are swapped first.
+    /// </summary>
+    private static object? EvalOverlaps(BinaryOp binary, EvalContext ctx)
+    {
+        if (binary.Left is not RowExpr left || binary.Right is not RowExpr right || left.Items.Count != 2 || right.Items.Count != 2)
+        {
+            throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotSupported, "OVERLAPS compares two rows of two values each.");
+        }
+
+        var s1 = Eval(left.Items[0], ctx);
+        var e1 = Eval(left.Items[1], ctx);
+        var s2 = Eval(right.Items[0], ctx);
+        var e2 = Eval(right.Items[1], ctx);
+        if (s1 is null || e1 is null || s2 is null || e2 is null)
+        {
+            return null;
+        }
+
+        if (SqlValue.Compare(s1, e1) > 0) (s1, e1) = (e1, s1);
+        if (SqlValue.Compare(s2, e2) > 0) (s2, e2) = (e2, s2);
+
+        var instant1 = SqlValue.Compare(s1, e1) == 0;
+        var instant2 = SqlValue.Compare(s2, e2) == 0;
+        bool overlap;
+        if (instant1 && instant2)
+        {
+            overlap = SqlValue.Compare(s1, s2) == 0;
+        }
+        else if (instant1)
+        {
+            overlap = SqlValue.Compare(s2, s1) <= 0 && SqlValue.Compare(s1, e2) < 0;
+        }
+        else if (instant2)
+        {
+            overlap = SqlValue.Compare(s1, s2) <= 0 && SqlValue.Compare(s2, e1) < 0;
+        }
+        else
+        {
+            overlap = SqlValue.Compare(s1, e2) < 0 && SqlValue.Compare(s2, e1) < 0;
+        }
+
+        return Bool(overlap);
+    }
+
+    private static object? EvalSubscript(SubscriptExpr subscript, EvalContext ctx)
+    {
+        var items = ArrayValues.ItemsOf(Eval(subscript.Operand, ctx));
+        var index = Eval(subscript.Index, ctx);
+        if (items is null || index is null)
+        {
+            return null;
+        }
+
+        var position = ToInteger(index);
+        return position >= 1 && position <= items.Count ? items[(int)position - 1] : null;
+    }
+
+    /// <summary>The case rule an explicit COLLATE clause gives an operand, or null when there is none.</summary>
+    /// <summary>
+    /// The case rule that applies to an operand: an explicit COLLATE clause, or the collation the column was declared with.
+    /// Null when neither applies, so the dialect's default is used.
+    /// </summary>
+    internal static bool? CollationOf(Expr expr, EvalContext? ctx = null)
+    {
+        switch (expr)
+        {
+            case CollateExpr collate:
+                return Collations.IgnoresCase(collate.Collation);
+
+            case ColumnRef column when ctx is not null:
+                for (var current = ctx; current is not null; current = current.Outer)
+                {
+                    var index = current.Scope.Resolve(column.Table, column.Column);
+                    if (index >= 0)
+                    {
+                        var collation = current.Scope.Columns[index].Collation;
+                        return collation is null ? null : Collations.IgnoresCase(collation);
+                    }
+                }
+
+                return null;
+
+            default:
+                return null;
+        }
+    }
+
+    /// <summary>
+    /// Arrays have no static type here, so || joins arrays only when an operand is written as an array (ARRAY[...] or
+    /// a cast to an array type). Otherwise || is text concatenation.
+    /// </summary>
+    private static bool IsArrayExpression(Expr expr) =>
+        expr is ArrayExpr || (expr is CastExpr cast && cast.TypeName.EndsWith("[]", StringComparison.Ordinal));
+
+    private static object? ConcatArrays(Expr leftExpr, object? a, Expr rightExpr, object? b)
+    {
+        var items = new List<object?>();
+        AppendArrayOperand(items, leftExpr, a);
+        AppendArrayOperand(items, rightExpr, b);
+        return ArrayValues.Format(items);
+    }
+
+    private static void AppendArrayOperand(List<object?> items, Expr expr, object? value)
+    {
+        if (value is null)
+        {
+            return;
+        }
+
+        if (IsArrayExpression(expr))
+        {
+            items.AddRange(ArrayValues.ItemsOf(value)!);
+        }
+        else
+        {
+            items.Add(value);
         }
     }
 
@@ -827,7 +1006,17 @@ internal static class Evaluator
             return null;
         }
 
+        if (typeName.EndsWith("[]", StringComparison.Ordinal))
+        {
+            var element = typeName[..^2];
+            return ArrayValues.Format(ArrayValues.ItemsOf(value)!.Select(item => Cast(item, element)).ToList());
+        }
+
         var upper = typeName.ToUpperInvariant();
+        if (upper is "JSON" or "JSONB")
+        {
+            return JsonValues.Normalize(value);
+        }
         if (upper.Contains("INT", StringComparison.Ordinal))
         {
             return (long)SqlValue.ToDouble(ToNumber(value));

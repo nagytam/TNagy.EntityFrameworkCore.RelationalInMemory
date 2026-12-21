@@ -35,6 +35,13 @@ internal static class Ddl
                 part.Append(" DEFAULT ").Append(defaultText);
             }
 
+            if (column.Collation is { } collation)
+            {
+                // A plain collation name is written bare; any other name is quoted so the parser reads it back whole.
+                var bare = collation.All(ch => char.IsLetterOrDigit(ch) || ch == '_');
+                part.Append(" COLLATE ").Append(bare ? collation : Quote(compatibility, collation));
+            }
+
             if (column.Autoincrement && compatibility != RelationalInMemoryCompatibility.Sqlite)
             {
                 part.Append(' ').Append(Dialect.IdentityClause(compatibility));

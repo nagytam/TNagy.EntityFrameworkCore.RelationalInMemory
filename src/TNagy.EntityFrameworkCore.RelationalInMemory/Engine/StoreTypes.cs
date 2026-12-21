@@ -68,6 +68,12 @@ internal static class StoreTypes
             return ColumnAffinity.Text;
         }
 
+        // An array is stored as its text literal, such as {1,2}.
+        if (typeText.EndsWith("[]", StringComparison.Ordinal))
+        {
+            return ColumnAffinity.Text;
+        }
+
         var words = Words(typeText);
         if (words.StartsWith("bit varying") || words == "varbit")
         {
@@ -113,6 +119,11 @@ internal static class StoreTypes
         if (typeText.Length == 0)
         {
             return true;
+        }
+
+        if (typeText.EndsWith("[]", StringComparison.Ordinal))
+        {
+            return IsKnown(typeText[..^2]);
         }
 
         var words = Words(typeText);

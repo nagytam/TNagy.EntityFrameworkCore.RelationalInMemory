@@ -52,6 +52,9 @@ internal sealed record ColumnDef(
     /// </summary>
     internal Expr? Default { get; init; }
 
+    /// <summary>The collation the column gives its text, from a COLLATE clause, or null for the dialect's default.</summary>
+    internal string? Collation { get; init; }
+
     /// <summary>
     /// The default as SQL text, written back by the DDL of a backup. Null when the default is a constant that the DDL
     /// writes from <see cref="Default"/>.

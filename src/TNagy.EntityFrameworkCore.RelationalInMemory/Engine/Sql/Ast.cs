@@ -51,7 +51,19 @@ internal sealed record ScalarSubquery(SelectStmt Select) : Expr;
 internal sealed record TruthTest(Expr Operand, bool? Value, bool Negated) : Expr;
 
 /// <summary>A comparison with ANY, SOME or ALL of a subquery's first column: <c>left op ANY (SELECT ...)</c>.</summary>
-internal sealed record Quantified(Expr Left, string Op, bool All, SelectStmt Select) : Expr;
+internal sealed record Quantified(Expr Left, string Op, bool All, SelectStmt? Select, Expr? Array) : Expr;
+
+/// <summary>An expression with a COLLATE clause, such as <c>name COLLATE NOCASE</c>.</summary>
+internal sealed record CollateExpr(Expr Operand, string Collation) : Expr;
+
+/// <summary>A PostgreSQL array subscript, <c>array[index]</c>, 1-based.</summary>
+internal sealed record SubscriptExpr(Expr Operand, Expr Index) : Expr;
+
+/// <summary>An array constructor, <c>ARRAY[1, 2]</c>.</summary>
+internal sealed record ArrayExpr(IReadOnlyList<Expr> Items) : Expr;
+
+/// <summary>A parenthesised row, <c>(a, b)</c>. A row is only an operand of OVERLAPS.</summary>
+internal sealed record RowExpr(IReadOnlyList<Expr> Items) : Expr;
 
 internal abstract record Statement;
 

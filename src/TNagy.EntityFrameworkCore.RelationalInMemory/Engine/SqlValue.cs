@@ -88,7 +88,7 @@ internal static class SqlValue
     }
 
     /// <summary>Orders two non-null values. Numbers compare by value, text ordinally, blobs bytewise. Different kinds order by kind.</summary>
-    public static int Compare(object a, object b)
+    public static int Compare(object a, object b, bool? ignoreCase = null)
     {
         if (IsNumber(a) && IsNumber(b))
         {
@@ -102,7 +102,7 @@ internal static class SqlValue
 
         if (a is string sa && b is string sb)
         {
-            return Dialect.CaseInsensitiveText(DialectScope.Current)
+            return (ignoreCase ?? Dialect.CaseInsensitiveText(DialectScope.Current))
                 ? string.Compare(sa, sb, StringComparison.OrdinalIgnoreCase)
                 : string.CompareOrdinal(sa, sb);
         }
@@ -158,6 +158,7 @@ internal static class SqlValue
         return value switch
         {
             null => null,
+            bool b => b,
             long l => l != 0,
             double d => d != 0,
             string s => ParseLeadingNumber(s) is double n ? n != 0 : false,

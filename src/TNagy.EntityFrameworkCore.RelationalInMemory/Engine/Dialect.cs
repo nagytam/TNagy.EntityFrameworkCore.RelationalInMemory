@@ -193,6 +193,12 @@ internal static class Dialect
     /// <summary>True when dividing by zero yields NULL instead of an error (MySQL family, in non-strict expressions).</summary>
     public static bool DivideByZeroIsNull(RelationalInMemoryCompatibility c) => IsMySqlFamily(c) || c == RelationalInMemoryCompatibility.Sqlite;
 
+    /// <summary>True when <c>&amp;&amp;</c> is logical AND (the MySQL family), not the PostgreSQL array overlap operator.</summary>
+    public static bool DoubleAmpersandIsAnd(RelationalInMemoryCompatibility c) => IsMySqlFamily(c);
+
+    /// <summary>True when <c>-&gt;</c> and <c>-&gt;&gt;</c> take a MySQL JSON path such as <c>'$.a[0]'</c>, not only a key.</summary>
+    public static bool JsonPathOperators(RelationalInMemoryCompatibility c) => IsMySqlFamily(c);
+
     /// <summary>True when <c>||</c> is logical OR (the MySQL family by default), not string concatenation.</summary>
     public static bool PipesAreOr(RelationalInMemoryCompatibility c) => IsMySqlFamily(c);
 
