@@ -48,7 +48,7 @@ Failures are reported as `RelationalInMemoryException`, whose `Code` is one of t
 | Foreign key metadata in the schema | `PRAGMA foreign_key_list('Table')` | `ForeignKeyMetadata_IsCreatedInSchema`, `ForeignKeyMetadata_DescribesCompositeAndAlternateKeyTargets` |
 | Orphans found after the fact | `PRAGMA foreign_key_check` | `ForeignKeyCheck_FindsOrphans_InsertedBypassingEf`, `DeferredCheck_ViaForeignKeyCheckPragma_ReportsAllViolationsAtOnce` |
 | Enforcement is off when asked | `enforceForeignKeys: false` | `ForeignKeys_AreOff_WhenDisabled`, `OrphanRows_CanBeInserted_WhenForeignKeysAreDisabled` |
-| Foreign key pragma cannot change inside a transaction | `PRAGMA foreign_keys` is a no-op inside a transaction, as in SQLite | `ForeignKeyPragma_CannotBeDisabledInsideTransaction` |
+| Foreign key pragma cannot change inside a transaction | `PRAGMA foreign_keys` is a no-op inside a transaction | `ForeignKeyPragma_CannotBeDisabledInsideTransaction` |
 
 ## Indexes
 
@@ -92,12 +92,12 @@ does not depend on a scan. `EXPLAIN` is not supported.
 
 ## Schema statements (DDL)
 
-The engine reads SQLite-style DDL, and the schema it writes to a backup is the same DDL, so a backup restores by running it.
+The engine reads the DDL of the emulated dialect, and the schema it writes to a backup is that same DDL, so a backup restores by running it.
 
 | Feature | How it is enforced | Tests |
 |---------|--------------------|-------|
 | `CREATE TABLE IF NOT EXISTS`, `CREATE INDEX IF NOT EXISTS`, `DROP INDEX [IF EXISTS]` | Skipped or dropped when present or missing | `CreateTable_IfNotExists_KeepsExistingTableAndRows`, `CreateIndex_IfNotExists_CanBeRepeated`, `DropIndex_RemovesIndexFromSchema_AndItsUniqueRule`, `DropIndex_IfExists_IsNoOp_WhenMissing` |
-| A single `INTEGER` primary key generates its value | Rowid alias, as in SQLite; `AUTOINCREMENT` also keeps deleted ids from being reused | `IntegerPrimaryKey_GeneratesIds_WhenValueIsOmitted`, `IntegerPrimaryKey_DeclaredAsTableConstraint_GeneratesIds`, `EfStyleColumnConstraints_NamedPrimaryKey_WithAutoincrement_GeneratesIds` |
+| A single `INTEGER` primary key generates its value | Identity column of the emulated dialect (in `Sqlite` mode, `INTEGER PRIMARY KEY` is the rowid alias); the counter never reuses deleted ids | `IntegerPrimaryKey_GeneratesIds_WhenValueIsOmitted`, `IntegerPrimaryKey_DeclaredAsTableConstraint_GeneratesIds`, `EfStyleColumnConstraints_NamedPrimaryKey_WithAutoincrement_GeneratesIds` |
 | Column-level `CONSTRAINT name ...`, `UNIQUE`, `REFERENCES` | Named column constraints; `UNIQUE` becomes a unique index; `REFERENCES` becomes a foreign key | `ColumnLevelUnique_IsEnforced_AndListedAsUniqueIndex`, `ColumnLevelReferences_IsEnforced_AndKeepsOnDeleteAction`, `ReferencesWithoutColumnList_ResolvesToPrincipalPrimaryKey` |
 | Named table constraints and checks | The name is kept in the schema | `NamedTableConstraints_KeepTheirNames_InSchema`, `NamedCheckConstraint_KeepsItsName_InBackup_AndStillEnforces` |
 | Type arguments such as `VARCHAR(20)` or `DECIMAL(10, 2)` | Arguments are skipped; affinity comes from the type name | `ParameterizedTypeNames_AreAccepted_WithTheirAffinity` |

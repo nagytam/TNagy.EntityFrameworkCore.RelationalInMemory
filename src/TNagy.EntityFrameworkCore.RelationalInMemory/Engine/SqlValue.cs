@@ -10,12 +10,14 @@ namespace TNagy.EntityFrameworkCore.RelationalInMemory.Engine;
 internal static class SqlValue
 {
     /// <summary>Converts a value to the CLR type stored for <paramref name="affinity"/>.</summary>
-    public static object? Coerce(object? value, ColumnAffinity affinity, string column)
+    public static object? Coerce(object? value, ColumnAffinity affinity, string column, int? maxLength = null)
     {
         if (value is null or DBNull)
         {
             return null;
         }
+
+        var dialect = DialectScope.Current;
 
         try
         {
@@ -42,12 +44,27 @@ internal static class SqlValue
                     };
 
                 case ColumnAffinity.Text:
-                    return value switch
+                    var text = value switch
                     {
                         string s => s,
                         char c => c.ToString(),
                         _ => Convert.ToString(value, CultureInfo.InvariantCulture),
                     };
+
+                    // Oracle stores an empty string as NULL.
+                    if (text is not null && text.Length == 0 && Dialect.EmptyStringIsNull(dialect))
+                    {
+                        return null;
+                    }
+
+                    if (text is not null && maxLength is int limit && Dialect.EnforcesTextLength(dialect) && text.Length > limit)
+                    {
+                        throw new RelationalInMemoryException(
+                            RelationalInMemoryErrorCode.InvalidValue,
+                            $"String or binary data would be truncated in column '{column}': the value has {text.Length} characters and the limit is {limit}.");
+                    }
+
+                    return text;
 
                 case ColumnAffinity.Blob:
                     return value switch
@@ -82,7 +99,9 @@ internal static class SqlValue
 
         if (a is string sa && b is string sb)
         {
-            return string.CompareOrdinal(sa, sb);
+            return Dialect.CaseInsensitiveText(DialectScope.Current)
+                ? string.Compare(sa, sb, StringComparison.OrdinalIgnoreCase)
+                : string.CompareOrdinal(sa, sb);
         }
 
         if (a is byte[] ba && b is byte[] bb)
@@ -111,7 +130,9 @@ internal static class SqlValue
             null => 0,
             long l => l.GetHashCode(),
             double d => (d == Math.Floor(d) && Math.Abs(d) < long.MaxValue) ? ((long)d).GetHashCode() : d.GetHashCode(),
-            string s => StringComparer.Ordinal.GetHashCode(s),
+            string s => Dialect.CaseInsensitiveText(DialectScope.Current)
+                ? StringComparer.OrdinalIgnoreCase.GetHashCode(s)
+                : StringComparer.Ordinal.GetHashCode(s),
             byte[] b => BytesHash(b),
             _ => value.GetHashCode(),
         };

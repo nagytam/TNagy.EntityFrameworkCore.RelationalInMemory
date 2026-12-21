@@ -8,21 +8,23 @@ internal sealed class Parser
     {
         "FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "JOIN", "INNER", "LEFT", "RIGHT",
         "CROSS", "OUTER", "ON", "UNION", "RETURNING", "AND", "OR", "NOT", "THEN", "WHEN", "ELSE", "END",
-        "SET", "VALUES", "AS", "ESCAPE", "IS", "IN", "LIKE", "BETWEEN", "ASC", "DESC", "COLLATE",
+        "SET", "VALUES", "AS", "ESCAPE", "IS", "IN", "LIKE", "BETWEEN", "ASC", "DESC", "COLLATE", "FETCH", "ROWS",
     };
 
     private readonly List<Token> _tokens;
+    private readonly RelationalInMemoryCompatibility _compatibility;
     private int _index;
 
-    private Parser(string sql)
+    private Parser(string sql, RelationalInMemoryCompatibility compatibility)
     {
-        _tokens = new Lexer(sql).Tokenize();
+        _compatibility = compatibility;
+        _tokens = new Lexer(sql, compatibility).Tokenize();
     }
 
-    /// <summary>Parses one statement. A trailing semicolon is allowed.</summary>
-    public static Statement ParseStatement(string sql)
+    /// <summary>Parses one statement written in the dialect. A trailing semicolon is allowed.</summary>
+    public static Statement ParseStatement(string sql, RelationalInMemoryCompatibility compatibility)
     {
-        var parser = new Parser(sql);
+        var parser = new Parser(sql, compatibility);
         var statement = parser.Statement();
         parser.AcceptSymbol(";");
         parser.ExpectEnd();
@@ -30,9 +32,9 @@ internal sealed class Parser
     }
 
     /// <summary>Parses a standalone expression, such as a check constraint or an index filter.</summary>
-    public static Expr ParseExpression(string sql)
+    public static Expr ParseExpression(string sql, RelationalInMemoryCompatibility compatibility)
     {
-        var parser = new Parser(sql);
+        var parser = new Parser(sql, compatibility);
         var expr = parser.Expression();
         parser.ExpectEnd();
         return expr;
@@ -302,6 +304,34 @@ internal sealed class Parser
                 limit = Expression();
             }
         }
+        else
+        {
+            // OFFSET n ROWS [FETCH FIRST|NEXT m ROWS ONLY]: SQL Server, Oracle and Db2.
+            if (AcceptWord("OFFSET"))
+            {
+                offset = Expression();
+                if (!AcceptWord("ROWS"))
+                {
+                    ExpectWord("ROW");
+                }
+            }
+
+            if (AcceptWord("FETCH"))
+            {
+                if (!AcceptWord("FIRST"))
+                {
+                    ExpectWord("NEXT");
+                }
+
+                limit = Expression();
+                if (!AcceptWord("ROWS"))
+                {
+                    ExpectWord("ROW");
+                }
+
+                ExpectWord("ONLY");
+            }
+        }
 
         return new SelectStmt(distinct, items, from, joins, where, groupBy, having, orderBy, limit, offset);
     }
@@ -564,9 +594,6 @@ internal sealed class Parser
         public List<CheckDef> Checks { get; } = [];
 
         public List<IndexDef> Indexes { get; } = [];
-
-        /// <summary>Columns declared with exactly the type name INTEGER. Only these become the rowid alias.</summary>
-        public HashSet<string> IntegerColumns { get; } = new(StringComparer.OrdinalIgnoreCase);
     }
 
     private CreateTableStmt CreateTable(bool ifNotExists)
@@ -615,11 +642,11 @@ internal sealed class Parser
 
         ExpectSymbol(")");
 
-        // As in SQLite, a single INTEGER primary key is the rowid alias: a missing value is generated.
-        if (parts.PrimaryKey is [var keyColumn])
+        // SQLite emulation: a single primary key declared with exactly the type INTEGER is the rowid alias, so a missing value is generated.
+        if (_compatibility == RelationalInMemoryCompatibility.Sqlite && parts.PrimaryKey is [var keyColumn])
         {
             var position = parts.Columns.FindIndex(c => string.Equals(c.Name, keyColumn, StringComparison.OrdinalIgnoreCase));
-            if (position >= 0 && parts.IntegerColumns.Contains(parts.Columns[position].Name))
+            if (position >= 0 && string.Equals(parts.Columns[position].StoreType, "INTEGER", StringComparison.OrdinalIgnoreCase))
             {
                 parts.Columns[position] = parts.Columns[position] with { Autoincrement = true };
             }
@@ -632,15 +659,7 @@ internal sealed class Parser
     private void ColumnDefinition(TableParts parts)
     {
         var name = Identifier();
-        var typeName = Peek().Kind == TokenKind.Word && !IsColumnConstraintWord()
-            ? Advance().Text
-            : string.Empty;
-        if (typeName.Length > 0 && IsSymbol("("))
-        {
-            SkipTypeArguments();
-        }
-
-        var affinity = AffinityOf(typeName);
+        var typeText = TypeName();
 
         var notNull = false;
         var autoincrement = false;
@@ -668,13 +687,30 @@ internal sealed class Parser
                 isPrimaryKey = true;
                 AcceptWord("ASC");
                 AcceptWord("DESC");
-                if (AcceptWord("AUTOINCREMENT"))
-                {
-                    autoincrement = true;
-                }
             }
-            else if (AcceptWord("AUTOINCREMENT"))
+            else if (AcceptWord("IDENTITY"))
             {
+                // SQL Server: IDENTITY or IDENTITY(seed, increment).
+                SkipParenthesized();
+                autoincrement = true;
+            }
+            else if (AcceptWord("AUTO_INCREMENT") || AcceptWord("AUTOINCREMENT"))
+            {
+                // MySQL and MariaDB: AUTO_INCREMENT. SQLite: AUTOINCREMENT, after PRIMARY KEY.
+                autoincrement = true;
+            }
+            else if (AcceptWord("GENERATED"))
+            {
+                // Oracle, Db2 and PostgreSQL: GENERATED {ALWAYS | BY DEFAULT} AS IDENTITY [(options)].
+                if (!AcceptWord("ALWAYS"))
+                {
+                    ExpectWord("BY");
+                    ExpectWord("DEFAULT");
+                }
+
+                ExpectWord("AS");
+                ExpectWord("IDENTITY");
+                SkipParenthesized();
                 autoincrement = true;
             }
             else if (AcceptWord("CHECK"))
@@ -714,31 +750,102 @@ internal sealed class Parser
             SetPrimaryKey(parts, [name]);
         }
 
-        if (string.Equals(typeName, "INTEGER", StringComparison.OrdinalIgnoreCase))
+        // SERIAL types are an integer column that generates its values.
+        var baseName = StoreTypes.BaseName(typeText);
+        if (baseName is "serial" or "bigserial" or "smallserial")
         {
-            parts.IntegerColumns.Add(name);
+            autoincrement = true;
+            typeText = baseName switch
+            {
+                "serial" => "integer",
+                "bigserial" => "bigint",
+                _ => "smallint",
+            };
         }
 
-        parts.Columns.Add(new ColumnDef(name, affinity, notNull, autoincrement));
+        var affinity = StoreTypes.AffinityOf(typeText);
+        if (autoincrement && affinity != ColumnAffinity.Integer)
+        {
+            throw Error($"Column {name} generates its values, so it must be an integer type");
+        }
+
+        parts.Columns.Add(new ColumnDef(name, affinity, notNull, autoincrement, typeText, StoreTypes.MaxLengthOf(typeText)));
+    }
+
+    /// <summary>
+    /// Reads the type of a column: one or more words (INTEGER, DOUBLE PRECISION, TIMESTAMP WITH TIME ZONE) and an
+    /// optional argument list. The result is the type as written, with the arguments in one form: nvarchar(max).
+    /// An empty string means the column has no type.
+    /// </summary>
+    private string TypeName()
+    {
+        var words = new List<string>();
+        while (Peek().Kind == TokenKind.Word && !IsColumnConstraintWord())
+        {
+            words.Add(Advance().Text);
+        }
+
+        if (words.Count == 0)
+        {
+            return string.Empty;
+        }
+
+        var text = string.Join(' ', words);
+        if (AcceptSymbol("("))
+        {
+            var args = new List<string>();
+            while (!AcceptSymbol(")"))
+            {
+                if (Peek().Kind == TokenKind.End)
+                {
+                    throw Error("Expected ')'");
+                }
+
+                if (AcceptSymbol(","))
+                {
+                    continue;
+                }
+
+                args.Add(Advance().Text);
+            }
+
+            text += "(" + string.Join(", ", args) + ")";
+        }
+
+        return text;
     }
 
     /// <summary>True when the word starts a column constraint rather than a type name.</summary>
     private bool IsColumnConstraintWord() =>
         IsWord("NOT") || IsWord("NULL") || IsWord("PRIMARY") || IsWord("CHECK") || IsWord("CONSTRAINT")
-        || IsWord("UNIQUE") || IsWord("REFERENCES") || IsWord("AUTOINCREMENT") || IsWord("DEFAULT");
+        || IsWord("UNIQUE") || IsWord("REFERENCES") || IsWord("DEFAULT") || IsWord("IDENTITY")
+        || IsWord("AUTO_INCREMENT") || IsWord("AUTOINCREMENT") || IsWord("GENERATED");
 
-    /// <summary>Skips the size arguments of a type name, such as the (255) in VARCHAR(255) or (10, 2) in DECIMAL(10, 2).</summary>
-    private void SkipTypeArguments()
+    /// <summary>Skips a parenthesised option list, if one follows.</summary>
+    private void SkipParenthesized()
     {
-        ExpectSymbol("(");
-        while (!AcceptSymbol(")"))
+        if (!AcceptSymbol("("))
+        {
+            return;
+        }
+
+        var depth = 1;
+        while (depth > 0)
         {
             if (Peek().Kind == TokenKind.End)
             {
                 throw Error("Expected ')'");
             }
 
-            Advance();
+            var token = Advance();
+            if (token.Kind == TokenKind.Symbol && token.Text == "(")
+            {
+                depth++;
+            }
+            else if (token.Kind == TokenKind.Symbol && token.Text == ")")
+            {
+                depth--;
+            }
         }
     }
 
@@ -799,9 +906,9 @@ internal sealed class Parser
 
                 builder.Append(token.Kind switch
                 {
-                    TokenKind.QuotedIdentifier => "\"" + token.Text.Replace("\"", "\"\"") + "\"",
+                    TokenKind.QuotedIdentifier => Dialect.Quote(_compatibility, token.Text),
                     TokenKind.String => "'" + token.Text.Replace("'", "''") + "'",
-                    TokenKind.Parameter => "@" + token.Text,
+                    TokenKind.Parameter => Dialect.ParameterPrefix(_compatibility) + token.Text,
                     _ => token.Text,
                 });
             }
@@ -862,27 +969,6 @@ internal sealed class Parser
         }
 
         throw Error("Unknown referential action");
-    }
-
-    private static ColumnAffinity AffinityOf(string typeName)
-    {
-        var upper = typeName.ToUpperInvariant();
-        if (upper.Contains("INT", StringComparison.Ordinal))
-        {
-            return ColumnAffinity.Integer;
-        }
-
-        if (upper is "REAL" or "DOUBLE" or "FLOAT")
-        {
-            return ColumnAffinity.Real;
-        }
-
-        if (upper is "BLOB")
-        {
-            return ColumnAffinity.Blob;
-        }
-
-        return ColumnAffinity.Text;
     }
 
     private string[] IdentifierList()
@@ -1129,7 +1215,7 @@ internal sealed class Parser
 
             case TokenKind.String:
                 _index++;
-                return new Literal(token.Text);
+                return new Literal(token.Value);
 
             case TokenKind.Blob:
                 _index++;

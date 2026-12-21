@@ -235,6 +235,17 @@ internal static class Evaluator
         }
     }
 
+    /// <summary>The result of dividing by zero: NULL in the MySQL family and the SQLite emulation, an error elsewhere.</summary>
+    private static object? DivideByZero()
+    {
+        if (Dialect.DivideByZeroIsNull(DialectScope.Current))
+        {
+            return null;
+        }
+
+        throw new RelationalInMemoryException(RelationalInMemoryErrorCode.InvalidValue, "Division by zero.");
+    }
+
     private static object? EvalBinary(BinaryOp binary, EvalContext ctx)
     {
         if (binary.Op == "AND")
@@ -322,8 +333,8 @@ internal static class Evaluator
                 case "+": return lx + ly;
                 case "-": return lx - ly;
                 case "*": return lx * ly;
-                case "/": return ly == 0 ? null : lx / ly;
-                case "%": return ly == 0 ? null : lx % ly;
+                case "/": return ly == 0 ? DivideByZero() : lx / ly;
+                case "%": return ly == 0 ? DivideByZero() : lx % ly;
             }
         }
 
@@ -334,8 +345,8 @@ internal static class Evaluator
             "+" => dx + dy,
             "-" => dx - dy,
             "*" => dx * dy,
-            "/" => dy == 0 ? null : dx / dy,
-            "%" => (object?)(dy == 0 ? null : (double)((long)dx % (long)dy)),
+            "/" => dy == 0 ? DivideByZero() : dx / dy,
+            "%" => (object?)(dy == 0 ? DivideByZero() : (double)((long)dx % (long)dy)),
             _ => throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotSupported, $"Unknown operator {op}."),
         };
     }

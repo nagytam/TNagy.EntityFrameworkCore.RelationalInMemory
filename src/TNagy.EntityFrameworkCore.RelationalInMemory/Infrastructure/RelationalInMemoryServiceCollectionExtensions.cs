@@ -28,7 +28,7 @@ public static class RelationalInMemoryServiceCollectionExtensions
             .TryAdd<LoggingDefinitions, RelationalInMemoryLoggingDefinitions>()
             .TryAdd<IDatabaseProvider, RelationalInMemoryDatabaseProvider>()
             .TryAdd<IRelationalTypeMappingSource, RelationalInMemoryTypeMappingSource>()
-            .TryAdd<ISqlGenerationHelper, RelationalSqlGenerationHelper>()
+            .TryAdd<ISqlGenerationHelper, RelationalInMemorySqlGenerationHelper>()
             .TryAdd<IRelationalConnection, RelationalInMemoryRelationalConnection>()
             .TryAdd<IRelationalDatabaseCreator, RelationalInMemoryDatabaseCreator>()
             .TryAdd<IUpdateSqlGenerator, RelationalInMemoryUpdateSqlGenerator>()

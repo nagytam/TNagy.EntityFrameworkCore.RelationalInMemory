@@ -74,7 +74,7 @@ public class TestDbContext(DbContextOptions<TestDbContext> options) : DbContext(
         {
             entity.Property(p => p.Sku).IsRequired();
             entity.HasIndex(p => p.Sku).IsUnique();
-            entity.ToTable(t => t.HasCheckConstraint("CK_Products_Price", "\"Price\" >= 0"));
+            entity.ToTable(t => t.HasCheckConstraint("CK_Products_Price", "Price >= 0"));
         });
     }
 }

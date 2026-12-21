@@ -28,6 +28,12 @@ public abstract class RelationalInMemoryTestBase
             .UseRelationalInMemory(databaseName, enforceForeignKeys)
             .Options;
 
+    /// <summary>Options for the SQLite dialect, used by tests of SQLite-written DDL.</summary>
+    protected static DbContextOptions<TestDbContext> SqliteOptionsFor(string databaseName, bool enforceForeignKeys = true) =>
+        new DbContextOptionsBuilder<TestDbContext>()
+            .UseRelationalInMemory(databaseName, enforceForeignKeys, RelationalInMemoryCompatibility.Sqlite)
+            .Options;
+
     protected TestDbContext CreateContext(bool enforceForeignKeys = true)
     {
         var context = new TestDbContext(OptionsFor(DatabaseName, enforceForeignKeys));

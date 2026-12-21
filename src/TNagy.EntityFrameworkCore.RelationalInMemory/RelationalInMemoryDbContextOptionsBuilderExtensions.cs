@@ -20,10 +20,15 @@ public static class RelationalInMemoryDbContextOptionsBuilderExtensions
     /// <param name="enforceForeignKeys">
     /// Whether foreign key constraints are enforced. Defaults to <see langword="true"/>.
     /// </param>
+    /// <param name="compatibility">
+    /// The database whose SQL dialect, data types and rules are emulated. Defaults to
+    /// <see cref="RelationalInMemoryCompatibility.PostgreSql"/>. See the README for what each value changes.
+    /// </param>
     public static DbContextOptionsBuilder UseRelationalInMemory(
         this DbContextOptionsBuilder optionsBuilder,
         string? databaseName = null,
-        bool enforceForeignKeys = true)
+        bool enforceForeignKeys = true,
+        RelationalInMemoryCompatibility compatibility = RelationalInMemoryCompatibility.PostgreSql)
     {
         ArgumentNullException.ThrowIfNull(optionsBuilder);
         if (databaseName is not null)
@@ -31,20 +36,21 @@ public static class RelationalInMemoryDbContextOptionsBuilderExtensions
             ArgumentException.ThrowIfNullOrWhiteSpace(databaseName);
         }
 
-        var extension = new RelationalInMemoryOptionsExtension(databaseName, enforceForeignKeys);
+        var extension = new RelationalInMemoryOptionsExtension(databaseName, enforceForeignKeys, compatibility);
         ((IDbContextOptionsBuilderInfrastructure)optionsBuilder).AddOrUpdateExtension(extension);
 
         return optionsBuilder;
     }
 
     /// <summary>
-    /// Generic overload of <see cref="UseRelationalInMemory(DbContextOptionsBuilder, string?, bool)"/>.
+    /// Generic overload of <see cref="UseRelationalInMemory(DbContextOptionsBuilder, string?, bool, RelationalInMemoryCompatibility)"/>.
     /// </summary>
     public static DbContextOptionsBuilder<TContext> UseRelationalInMemory<TContext>(
         this DbContextOptionsBuilder<TContext> optionsBuilder,
         string? databaseName = null,
-        bool enforceForeignKeys = true)
+        bool enforceForeignKeys = true,
+        RelationalInMemoryCompatibility compatibility = RelationalInMemoryCompatibility.PostgreSql)
         where TContext : DbContext
         => (DbContextOptionsBuilder<TContext>)UseRelationalInMemory(
-            (DbContextOptionsBuilder)optionsBuilder, databaseName, enforceForeignKeys);
+            (DbContextOptionsBuilder)optionsBuilder, databaseName, enforceForeignKeys, compatibility);
 }
