@@ -13,9 +13,9 @@ namespace TNagy.EntityFrameworkCore.RelationalInMemory;
 /// Writes and reads an XML snapshot of a database: its tables and indexes, every row, and the AUTOINCREMENT counters.
 /// </summary>
 /// <remarks>
-/// Format (version 2):
+/// Format (version 1):
 /// <code>
-/// &lt;RelationalInMemoryBackup version="2" database="..." createdUtc="..."&gt;
+/// &lt;RelationalInMemoryBackup version="1" database="..." createdUtc="..."&gt;
 ///   &lt;Schema&gt;&lt;Object type="table|index" name="..."&gt;CREATE ...&lt;/Object&gt;&lt;/Schema&gt;
 ///   &lt;Table name="..."&gt;&lt;Row&gt;&lt;Column name="..." type="integer|real|text|textb64|blob" /&gt;&lt;/Row&gt;&lt;/Table&gt;
 ///   &lt;Sequences&gt;&lt;Sequence table="..." value="..." /&gt;&lt;/Sequences&gt;
@@ -28,7 +28,7 @@ namespace TNagy.EntityFrameworkCore.RelationalInMemory;
 /// </remarks>
 internal static class RelationalInMemoryBackup
 {
-    internal const string FormatVersion = "2";
+    internal const string FormatVersion = "1";
     private const string RootElement = "RelationalInMemoryBackup";
 
     internal static void Backup(DbConnection connection, Stream destination, Func<DbTransaction> transaction)

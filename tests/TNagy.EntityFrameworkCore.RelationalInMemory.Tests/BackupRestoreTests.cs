@@ -157,7 +157,7 @@ public class BackupRestoreTests : RelationalInMemoryTestBase
         var root = XDocument.Load(_file).Root!;
 
         Assert.AreEqual("RelationalInMemoryBackup", root.Name.LocalName);
-        Assert.AreEqual("2", (string?)root.Attribute("version"));
+        Assert.AreEqual("1", (string?)root.Attribute("version"));
         Assert.AreEqual(DatabaseName, (string?)root.Attribute("database"));
         Assert.AreEqual(1, root.Descendants("Row").Count(r => r.Parent!.Attribute("name")!.Value == "Customers"));
     }
@@ -236,7 +236,7 @@ public class BackupRestoreTests : RelationalInMemoryTestBase
     public void Restore_WithForeignKeyViolation_RollsBackAndLeavesDataUnchanged()
     {
         File.WriteAllText(_file, """
-            <RelationalInMemoryBackup version="2">
+            <RelationalInMemoryBackup version="1">
               <Schema />
               <Table name="Orders">
                 <Row>

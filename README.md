@@ -180,9 +180,9 @@ values also round-trip.
 - A restore cannot run inside a transaction you opened yourself. A backup can: it then reads the state the
   transaction sees.
 
-**The file format.** Version 2. The root element is `RelationalInMemoryBackup`, with `version`,
+**The file format.** Version 1. The root element is `RelationalInMemoryBackup`, with `version`,
 `database` (the database name) and `createdUtc` attributes. A restore rejects other versions. Files written
-by earlier releases (version 1, which stored SQLite DDL) must be recreated from the database.
+by earlier releases (which stored SQLite DDL under the same version number) must be recreated from the database.
 
 **Limits.**
 - The file is read and written in one pass, but the whole database is held in memory during a restore.
