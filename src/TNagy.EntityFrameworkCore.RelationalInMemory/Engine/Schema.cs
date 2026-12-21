@@ -44,7 +44,14 @@ internal sealed record ColumnDef(
     bool NotNull,
     bool Autoincrement,
     string StoreType = "",
-    int? MaxLength = null);
+    int? MaxLength = null)
+{
+    /// <summary>
+    /// The value an INSERT gives the column when it does not list it: a database default, applied when the statement
+    /// omits the column (for example when the value is the CLR default and EF leaves it out). Null when there is none.
+    /// </summary>
+    internal Expr? Default { get; init; }
+}
 
 /// <summary>A foreign key from this table's columns to the principal's columns.</summary>
 internal sealed record ForeignKeyDef(

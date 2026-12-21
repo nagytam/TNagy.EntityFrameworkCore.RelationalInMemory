@@ -119,6 +119,20 @@ public sealed class RelationalInMemoryDatabaseCreator : RelationalDatabaseCreato
     internal static IReadOnlyList<TableDef> BuildDefinitions(IRelationalModel model, RelationalInMemoryCompatibility compatibility) =>
         model.Tables.Select(table => BuildTable(table, compatibility)).ToList();
 
+    /// <summary>
+    /// The database default of a column: the SQL expression when the model gives one, otherwise the constant.
+    /// Null when the column has no default.
+    /// </summary>
+    private static Expr? DefaultOf(IColumn column, RelationalInMemoryCompatibility compatibility)
+    {
+        if (column.DefaultValueSql is { } sql)
+        {
+            return Parser.ParseExpression(sql, compatibility);
+        }
+
+        return column.DefaultValue is { } value ? new Literal(value) : null;
+    }
+
     private static TableDef BuildTable(ITable table, RelationalInMemoryCompatibility compatibility)
     {
         var columns = table.Columns.Select(column => new ColumnDef(
@@ -127,7 +141,10 @@ public sealed class RelationalInMemoryDatabaseCreator : RelationalDatabaseCreato
             NotNull: !column.IsNullable,
             Autoincrement: IsAutoincrement(table, column),
             StoreType: column.StoreType,
-            MaxLength: StoreTypes.MaxLengthOf(column.StoreType))).ToList();
+            MaxLength: StoreTypes.MaxLengthOf(column.StoreType))
+        {
+            Default = DefaultOf(column, compatibility),
+        }).ToList();
 
         var primaryKey = table.PrimaryKey?.Columns.Select(c => c.Name).ToArray();
 
