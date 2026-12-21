@@ -1,4 +1,3 @@
-using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using TNagy.EntityFrameworkCore.RelationalInMemory.Tests.Model;
@@ -16,7 +15,7 @@ public class ForeignKeyCoverageTests : CoverageTestBase
 
         var ex = Assert.ThrowsExactly<DbUpdateException>(() => context.SaveChanges());
 
-        Assert.AreEqual(ForeignKey, ExtendedCode(ex));
+        Assert.AreEqual(RelationalInMemoryErrorCode.ForeignKeyViolation, ErrorCodeOf(ex));
     }
 
     [TestMethod]
@@ -50,10 +49,10 @@ public class ForeignKeyCoverageTests : CoverageTestBase
         context.SaveChanges();
 
         // Student 1 is enrolled in MATH, not BIO: a match on one column is not enough.
-        var ex = Assert.ThrowsExactly<SqliteException>(() =>
+        var ex = Assert.ThrowsExactly<RelationalInMemoryException>(() =>
             context.Database.ExecuteSqlRaw("INSERT INTO Grades (StudentId, CourseCode, Score) VALUES (1, 'BIO', 70)"));
 
-        Assert.AreEqual(ForeignKey, ex.SqliteExtendedErrorCode);
+        Assert.AreEqual(RelationalInMemoryErrorCode.ForeignKeyViolation, ex.Code);
     }
 
     [TestMethod]
@@ -64,7 +63,7 @@ public class ForeignKeyCoverageTests : CoverageTestBase
 
         var ex = Assert.ThrowsExactly<DbUpdateException>(() => context.SaveChanges());
 
-        Assert.AreEqual(ForeignKey, ExtendedCode(ex));
+        Assert.AreEqual(RelationalInMemoryErrorCode.ForeignKeyViolation, ErrorCodeOf(ex));
     }
 
     [TestMethod]
@@ -105,7 +104,7 @@ public class ForeignKeyCoverageTests : CoverageTestBase
 
         var ex = Assert.ThrowsExactly<DbUpdateException>(() => context.SaveChanges());
 
-        Assert.AreEqual(ForeignKey, ExtendedCode(ex));
+        Assert.AreEqual(RelationalInMemoryErrorCode.ForeignKeyViolation, ErrorCodeOf(ex));
     }
 
     [TestMethod]
@@ -129,11 +128,10 @@ public class ForeignKeyCoverageTests : CoverageTestBase
         context.Invoices.Add(new Invoice { AccountCode = "ACC-2" });
         context.SaveChanges();
 
-        var ex = Assert.ThrowsExactly<SqliteException>(() =>
+        var ex = Assert.ThrowsExactly<RelationalInMemoryException>(() =>
             context.Database.ExecuteSqlRaw("DELETE FROM Accounts WHERE Code = 'ACC-2'"));
 
-        // Statement-level foreign key failures report the primary code 19 (SQLITE_CONSTRAINT).
-        Assert.AreEqual(19, ex.SqliteErrorCode, ex.Message);
+        Assert.AreEqual(RelationalInMemoryErrorCode.ForeignKeyViolation, ex.Code, ex.Message);
         StringAssert.Contains(ex.Message, "FOREIGN KEY constraint failed");
     }
 
@@ -146,10 +144,10 @@ public class ForeignKeyCoverageTests : CoverageTestBase
         context.Invoices.Add(new Invoice { AccountCode = "ACC-3" });
         context.SaveChanges();
 
-        var ex = Assert.ThrowsExactly<SqliteException>(() =>
+        var ex = Assert.ThrowsExactly<RelationalInMemoryException>(() =>
             context.Database.ExecuteSqlRaw("UPDATE Accounts SET Code = 'ACC-4' WHERE Code = 'ACC-3'"));
 
-        Assert.AreEqual(19, ex.SqliteErrorCode, ex.Message);
+        Assert.AreEqual(RelationalInMemoryErrorCode.ForeignKeyViolation, ex.Code, ex.Message);
         StringAssert.Contains(ex.Message, "FOREIGN KEY constraint failed");
     }
 
@@ -181,7 +179,7 @@ public class ForeignKeyCoverageTests : CoverageTestBase
 
         var ex = Assert.ThrowsExactly<DbUpdateException>(() => context.SaveChanges());
 
-        Assert.AreEqual(Check, ExtendedCode(ex));
+        Assert.AreEqual(RelationalInMemoryErrorCode.CheckViolation, ErrorCodeOf(ex));
     }
 
     private CoverageDbContext SeedEnrollment()

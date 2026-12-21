@@ -1,4 +1,3 @@
-using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using TNagy.EntityFrameworkCore.RelationalInMemory.Tests.Model;
@@ -8,13 +7,6 @@ namespace TNagy.EntityFrameworkCore.RelationalInMemory.Tests;
 /// <summary>Shared setup for the database-feature coverage tests, which use <see cref="CoverageDbContext"/>.</summary>
 public abstract class CoverageTestBase
 {
-    // SQLite extended result codes.
-    protected const int ForeignKey = 787;
-    protected const int Unique = 2067;
-    protected const int PrimaryKey = 1555;
-    protected const int NotNull = 1299;
-    protected const int Check = 275;
-
     protected string DatabaseName { get; private set; } = string.Empty;
 
     [TestInitialize]
@@ -33,14 +25,11 @@ public abstract class CoverageTestBase
         return context;
     }
 
-    protected static int ExtendedCode(Action action)
-    {
-        var ex = Assert.ThrowsExactly<SqliteException>(action);
-        return ex.SqliteExtendedErrorCode;
-    }
+    protected static RelationalInMemoryErrorCode ErrorCodeOf(Action action) =>
+        Assert.ThrowsExactly<RelationalInMemoryException>(action).Code;
 
-    protected static int ExtendedCode(DbUpdateException ex) =>
-        ((SqliteException)ex.InnerException!).SqliteExtendedErrorCode;
+    protected static RelationalInMemoryErrorCode ErrorCodeOf(DbUpdateException ex) =>
+        ((RelationalInMemoryException)ex.InnerException!).Code;
 
     /// <summary>Returns the rows of a PRAGMA as a list of column-to-value maps.</summary>
     protected static List<Dictionary<string, object>> Pragma(DbContext context, string sql)

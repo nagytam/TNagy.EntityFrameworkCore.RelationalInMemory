@@ -1,4 +1,3 @@
-using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using TNagy.EntityFrameworkCore.RelationalInMemory.Tests.Model;
@@ -37,10 +36,10 @@ public class PrimaryKeyCoverageTests : CoverageTestBase
         context.Students.Add(new Student { Id = 42, Name = "first" });
         context.SaveChanges();
 
-        var ex = Assert.ThrowsExactly<SqliteException>(() =>
+        var ex = Assert.ThrowsExactly<RelationalInMemoryException>(() =>
             context.Database.ExecuteSqlRaw("INSERT INTO Students (Id, Name) VALUES (42, 'second')"));
 
-        Assert.AreEqual(PrimaryKey, ex.SqliteExtendedErrorCode);
+        Assert.AreEqual(RelationalInMemoryErrorCode.PrimaryKeyViolation, ex.Code);
     }
 
     [TestMethod]
@@ -55,7 +54,7 @@ public class PrimaryKeyCoverageTests : CoverageTestBase
         second.Courses.Add(new Course { Code = "CS101", Title = "Duplicate" });
         var ex = Assert.ThrowsExactly<DbUpdateException>(() => second.SaveChanges());
 
-        Assert.AreEqual(PrimaryKey, ((SqliteException)ex.InnerException!).SqliteExtendedErrorCode);
+        Assert.AreEqual(RelationalInMemoryErrorCode.PrimaryKeyViolation, ErrorCodeOf(ex));
     }
 
     [TestMethod]
@@ -64,10 +63,10 @@ public class PrimaryKeyCoverageTests : CoverageTestBase
         // SQLite allows NULL in non-integer primary keys unless the column is NOT NULL.
         using var context = CreateContext();
 
-        var ex = Assert.ThrowsExactly<SqliteException>(() =>
+        var ex = Assert.ThrowsExactly<RelationalInMemoryException>(() =>
             context.Database.ExecuteSqlRaw("INSERT INTO Courses (Code, Title) VALUES (NULL, 'no key')"));
 
-        Assert.AreEqual(NotNull, ex.SqliteExtendedErrorCode);
+        Assert.AreEqual(RelationalInMemoryErrorCode.NotNullViolation, ex.Code);
     }
 
     [TestMethod]
@@ -80,10 +79,10 @@ public class PrimaryKeyCoverageTests : CoverageTestBase
         context.Enrollments.Add(new Enrollment { StudentId = 1, CourseCode = "MATH" });
         context.SaveChanges();
 
-        var ex = Assert.ThrowsExactly<SqliteException>(() =>
+        var ex = Assert.ThrowsExactly<RelationalInMemoryException>(() =>
             context.Database.ExecuteSqlRaw("INSERT INTO Enrollments (StudentId, CourseCode) VALUES (1, 'MATH')"));
 
-        Assert.AreEqual(PrimaryKey, ex.SqliteExtendedErrorCode);
+        Assert.AreEqual(RelationalInMemoryErrorCode.PrimaryKeyViolation, ex.Code);
     }
 
     [TestMethod]
@@ -126,9 +125,9 @@ public class PrimaryKeyCoverageTests : CoverageTestBase
         context.Enrollments.Add(new Enrollment { StudentId = 5, CourseCode = "BIO" });
         context.SaveChanges();
 
-        var ex = Assert.ThrowsExactly<SqliteException>(() =>
+        var ex = Assert.ThrowsExactly<RelationalInMemoryException>(() =>
             context.Database.ExecuteSqlRaw("UPDATE Students SET Id = 6 WHERE Id = 5"));
 
-        Assert.AreEqual(ForeignKey, ex.SqliteExtendedErrorCode);
+        Assert.AreEqual(RelationalInMemoryErrorCode.ForeignKeyViolation, ex.Code);
     }
 }
