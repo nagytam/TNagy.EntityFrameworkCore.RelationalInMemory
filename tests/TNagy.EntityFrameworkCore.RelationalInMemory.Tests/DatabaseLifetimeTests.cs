@@ -48,11 +48,9 @@ public class DatabaseLifetimeTests : RelationalInMemoryTestBase
         using (var context = new TestDbContext(first))
         {
             context.Database.EnsureCreated();
-            Assert.IsTrue(RelationalInMemoryDatabase.Exists(firstName));
+            // Unnamed databases are owned by their options and are not in the named registry.
+            Assert.IsFalse(RelationalInMemoryDatabase.Exists(firstName));
         }
-
-        RelationalInMemoryDatabase.Drop(firstName);
-        RelationalInMemoryDatabase.Drop(secondName);
     }
 
     [TestMethod]
