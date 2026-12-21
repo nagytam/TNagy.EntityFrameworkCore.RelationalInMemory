@@ -207,6 +207,8 @@ database does: `7 / 2` is `3`.
 | `InvalidValue` | 8152 / 22001 | 22001 / 22001 | 1406 / 22001 | 12899 / 72000 | -302 / 22001 | 19 / HY000 |
 | `NotSupported` | 50000 / 0A000 | 0 / 0A000 | 1235 / 42000 | 3001 / 0A000 | -4471 / 0A000 | 1 / HY000 |
 | `DiskFull` | 1105 / HY000 | 53100 / 53100 | 1021 / HY000 | 1653 / 72000 | -289 / 57011 | 13 / HY000 |
+| `ReadOnly` | 3906 / 25006 | 25006 / 25006 | 1290 / HY000 | 16000 / 42000 | -920 / 25006 | 8 / HY000 |
+| `TooManyConnections` | 10928 / 08004 | 53300 / 53300 | 1040 / 08004 | 18 / 08004 | -1040 / 08004 | 14 / HY000 |
 
 The native numbers are the ones the database reports for the same condition. The SQLSTATE values are the
 standard codes; where a database reports a more specific one, the closest standard code is used. The provider does
@@ -401,8 +403,89 @@ var options = new DbContextOptionsBuilder<AppDbContext>()
   real database; use the delays to test timeouts, cancellation and concurrency behaviour, not to measure speed.
 - Statements are classified by their first keyword. A `WITH` statement counts as a write when its text contains
   `INSERT`, `UPDATE` or `DELETE`.
-- Each call to `SimulateBusyDatabase` or `SimulateDiskFull` replaces the earlier simulation of that kind.
+- Each call to `SimulateBusyDatabase`, `SimulateDiskFull`, `SimulateReadOnly` or `SimulateConnectionLimit` replaces the
+  earlier simulation of that kind.
   Call them after `UseRelationalInMemory`, or they throw `InvalidOperationException`.
+
+### Read-only database
+
+`SimulateReadOnly` makes every write fail with `RelationalInMemoryErrorCode.ReadOnly`, as a replica or a database
+opened read-only does. Reads keep working. DDL counts as a write, so `EnsureCreated` on a new database also fails.
+`EnsureCreated` on a database that already has its tables does nothing, and does not fail.
+
+```csharp
+var options = new DbContextOptionsBuilder<AppDbContext>()
+    .UseRelationalInMemory("tests")
+    .SimulateReadOnly()                        // starts read-only
+    .Options;
+
+var readOnly = options.FindExtension<RelationalInMemoryOptionsExtension>()!.ReadOnly!;
+
+using var context = new AppDbContext(options);
+context.Orders.Add(new Order());
+try
+{
+    context.SaveChanges();                     // fails with DbUpdateException
+}
+catch (DbUpdateException ex) when (ex.InnerException is RelationalInMemoryException { Code: RelationalInMemoryErrorCode.ReadOnly })
+{
+    // The application's read-only handling runs here: route the write elsewhere, or show a message.
+}
+
+readOnly.Disable();                            // writes succeed again
+readOnly.Enable();                             // and read-only again
+```
+
+What the simulation does, and what it does not:
+
+- A refused write has no effect.
+- Commits are not refused. A transaction can hold only writes that ran, and none run while the database is read-only.
+- `ErrorCode` and `SqlState` follow the emulated dialect, using the [Errors](#errors) table. For example, SQL Server
+  reports `3906` and PostgreSQL reports `25006`.
+- The state belongs to the options instance. Every context created from the same options shares it.
+
+### Connection limit
+
+`SimulateConnectionLimit` allows only a fixed number of connections to be open at once. A connection that would exceed the
+limit fails to open with `RelationalInMemoryErrorCode.TooManyConnections`. A connection frees its place when it closes, when
+its context is disposed, or when a fault loses it.
+
+```csharp
+var options = new DbContextOptionsBuilder<AppDbContext>()
+    .UseRelationalInMemory("tests")
+    .SimulateConnectionLimit(2)
+    .Options;
+
+var limit = options.FindExtension<RelationalInMemoryOptionsExtension>()!.ConnectionLimit!;
+
+using var first = new AppDbContext(options);
+using var second = new AppDbContext(options);
+using var third = new AppDbContext(options);
+
+first.Database.OpenConnection();
+second.Database.OpenConnection();
+try
+{
+    third.Database.OpenConnection();           // fails: two connections are open
+}
+catch (RelationalInMemoryException ex) when (ex.Code == RelationalInMemoryErrorCode.TooManyConnections)
+{
+    // The application's pool-exhausted handling runs here: wait, queue the work, or report the failure.
+}
+
+first.Dispose();                               // frees a place
+third.Database.OpenConnection();               // now succeeds
+```
+
+What the simulation does, and what it does not:
+
+- A limit of `0` refuses every connection.
+- Opening a connection that is already open takes no second place.
+- A context that is never disposed keeps its connection open, and so keeps its place. This is the leak a limit exposes.
+- The limit belongs to the options instance, and every context created from the same options shares it. A context built from
+  other options for the same database is not counted against it.
+- `OpenConnections` on the limit reports how many places are taken now.
+- SQLite has no server connection limit. Under SQLite compatibility the error reports SQLite's closest code, `14`.
 
 ## Detecting excessive database activity
 

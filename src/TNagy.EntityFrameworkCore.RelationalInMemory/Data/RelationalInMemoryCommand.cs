@@ -285,6 +285,11 @@ public sealed class RelationalInMemoryCommand : DbCommand
             throw commitFault;
         }
 
+        if (connection.ReadOnly?.CheckWrite(CommandText, connection.Compatibility) is { } readOnlyError)
+        {
+            throw readOnlyError;
+        }
+
         if (connection.DiskFull?.CheckWrite(CommandText, connection.Compatibility) is { } diskError)
         {
             throw diskError;

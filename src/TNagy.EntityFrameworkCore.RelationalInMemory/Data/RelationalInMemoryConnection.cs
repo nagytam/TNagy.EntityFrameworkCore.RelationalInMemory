@@ -11,13 +11,17 @@ namespace TNagy.EntityFrameworkCore.RelationalInMemory.Data;
 /// <param name="Clock">The clock the SQL time functions read, or null for the system clock.</param>
 /// <param name="Faults">The fault injector, or null.</param>
 /// <param name="Recorder">The statement recorder, or null.</param>
+/// <param name="ReadOnly">The read-only simulation, or null.</param>
+/// <param name="ConnectionLimit">The limit on open connections, or null.</param>
 internal sealed record ConnectionSettings(
     BusyDatabaseSimulation? BusyDatabase = null,
     DiskFullSimulation? DiskFull = null,
     ExcessiveStatementCheck? StatementCheck = null,
     TimeProvider? Clock = null,
     FaultInjector? Faults = null,
-    StatementRecorder? Recorder = null);
+    StatementRecorder? Recorder = null,
+    ReadOnlySimulation? ReadOnly = null,
+    ConnectionLimit? ConnectionLimit = null);
 
 /// <summary>An ADO.NET connection to a named or unnamed in-memory database.</summary>
 public sealed class RelationalInMemoryConnection : DbConnection
@@ -28,6 +32,7 @@ public sealed class RelationalInMemoryConnection : DbConnection
     private readonly ConnectionSettings _settings;
     private InMemorySession? _session;
     private ConnectionState _state = ConnectionState.Closed;
+    private bool _holdsConnectionPlace;
 
     internal RelationalInMemoryConnection(
         InMemoryDatabase database,
@@ -49,6 +54,9 @@ public sealed class RelationalInMemoryConnection : DbConnection
 
     /// <summary>The full-disk simulation that decides whether writes and commits fail, or null.</summary>
     internal DiskFullSimulation? DiskFull => _settings.DiskFull;
+
+    /// <summary>The read-only simulation that decides whether writes fail, or null.</summary>
+    internal ReadOnlySimulation? ReadOnly => _settings.ReadOnly;
 
     /// <summary>Whether a table exists in the database as this connection sees it. The connection must be open.</summary>
     internal bool HasTable(string name) => Session.HasTable(name);
@@ -122,6 +130,20 @@ public sealed class RelationalInMemoryConnection : DbConnection
             return;
         }
 
+        // A connection takes its place with the server before it has a session, so a refused open leaves nothing behind.
+        if (_settings.ConnectionLimit is { } limit)
+        {
+            if (!limit.TryAcquire())
+            {
+                throw new RelationalInMemoryException(
+                    RelationalInMemoryErrorCode.TooManyConnections,
+                    $"The server has no free connection: the limit of {limit.MaxConnections} connections is reached (simulated).")
+                    .InDialect(_compatibility);
+            }
+
+            _holdsConnectionPlace = true;
+        }
+
         _session = new InMemorySession(_database, _foreignKeys, _compatibility, _settings.Clock);
         _state = ConnectionState.Open;
     }
@@ -143,6 +165,12 @@ public sealed class RelationalInMemoryConnection : DbConnection
 
         _session = null;
         _state = ConnectionState.Closed;
+
+        if (_holdsConnectionPlace)
+        {
+            _holdsConnectionPlace = false;
+            _settings.ConnectionLimit?.Release();
+        }
     }
 
     /// <inheritdoc />
