@@ -92,3 +92,50 @@ fail on the InMemory provider, including the constraint, transaction and raw SQL
 - Production data or any workload that needs a durable store. Data lives in process memory.
 - Verifying SQL Server, PostgreSQL or MySQL specifics. This provider runs on SQLite. Its SQL and
   its query semantics follow SQLite (see Limitations above).
+
+## Backup and restore to XML
+
+A database can be written to an XML file and restored later, for example to start a test from a known
+state or to keep a fixture that another test run can load.
+
+```csharp
+using var context = new AppDbContext(options);
+
+// Write tables, indices and every row to a file.
+context.Database.BackupToXml("fixture.xml");
+
+// Later, in a fresh database: create the schema from the file and load the rows.
+using var fresh = new AppDbContext(newOptions);
+fresh.Database.RestoreFromXml("fixture.xml");
+```
+
+Streams work as well: `BackupToXml(Stream)` and `RestoreFromXml(Stream)`.
+
+**What is stored.** The file records the schema (the `CREATE` statements of every table and index) and
+each row, with a type for every value. Integers, reals, text, blobs and NULLs round-trip exactly.
+Text that XML cannot carry unchanged, such as control characters, carriage returns, or unpaired
+surrogates, is base64-encoded, so those values also round-trip.
+
+**How a restore behaves.**
+- All existing rows are replaced by the rows in the file.
+- Tables and indices that are missing in the target database are created from the stored schema.
+  Tables that already exist are not altered, so the target must have compatible columns.
+- The restore runs in one transaction. Foreign keys are checked with `PRAGMA foreign_key_check` before
+  the commit. If the data violates a foreign key, or the file is malformed, the database is left unchanged.
+- Foreign key enforcement is restored to its previous setting afterwards.
+- A restore cannot run inside a transaction you opened yourself. A backup can: it then reads the rows
+  you have written so far.
+
+**The file format.** Version 1. The root element is `RelationalInMemoryBackup`, with `version`,
+`database` (the database name) and `createdUtc` attributes. A restore rejects other versions.
+
+**Limits.**
+- The file is read and written in one pass, but the whole database is held in memory during a restore.
+  It is meant for test fixtures and small databases, not for large data sets.
+- The backup does not store EF Core model metadata, migrations history or the context type. Restore the
+  database into a context whose model matches the file.
+- A backup does not preserve the connection's keep-alive state. Restore into a database name you choose.
+
+Backup and restore are tested in `BackupRestoreTests`: round trips across databases, control characters and
+carriage returns, blobs, replacement of existing rows, schema creation from the file, rollback on a
+foreign key violation, version checks, and foreign key enforcement after a restore.
