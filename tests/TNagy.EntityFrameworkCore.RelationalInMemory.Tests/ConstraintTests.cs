@@ -17,7 +17,7 @@ public class UniqueConstraintTests : RelationalInMemoryTestBase
         context.Products.Add(new Product { Sku = "ABC", Price = 2 });
         var exception = Assert.ThrowsExactly<DbUpdateException>(() => context.SaveChanges());
 
-        Assert.AreEqual(SqliteConstraintUnique, SqliteExtendedErrorCode(exception));
+        Assert.AreEqual(RelationalInMemoryErrorCode.UniqueViolation, ErrorCodeOf(exception));
     }
 
     [TestMethod]
@@ -45,7 +45,7 @@ public class UniqueConstraintTests : RelationalInMemoryTestBase
         context.Products.Single(p => p.Sku == "B").Sku = "A";
         var exception = Assert.ThrowsExactly<DbUpdateException>(() => context.SaveChanges());
 
-        Assert.AreEqual(SqliteConstraintUnique, SqliteExtendedErrorCode(exception));
+        Assert.AreEqual(RelationalInMemoryErrorCode.UniqueViolation, ErrorCodeOf(exception));
     }
 
     [TestMethod]
@@ -87,10 +87,10 @@ public class NotNullConstraintTests : RelationalInMemoryTestBase
     {
         using var context = CreateContext();
 
-        var exception = Assert.ThrowsExactly<Microsoft.Data.Sqlite.SqliteException>(() =>
+        var exception = Assert.ThrowsExactly<RelationalInMemoryException>(() =>
             context.Database.ExecuteSqlRaw("INSERT INTO Customers (Name) VALUES (NULL)"));
 
-        Assert.AreEqual(SqliteConstraintNotNull, exception.SqliteExtendedErrorCode);
+        Assert.AreEqual(RelationalInMemoryErrorCode.NotNullViolation, exception.Code);
     }
 
     [TestMethod]
@@ -124,7 +124,7 @@ public class CheckConstraintTests : RelationalInMemoryTestBase
 
         var exception = Assert.ThrowsExactly<DbUpdateException>(() => context.SaveChanges());
 
-        Assert.AreEqual(SqliteConstraintCheck, SqliteExtendedErrorCode(exception));
+        Assert.AreEqual(RelationalInMemoryErrorCode.CheckViolation, ErrorCodeOf(exception));
     }
 
     [TestMethod]
@@ -137,7 +137,7 @@ public class CheckConstraintTests : RelationalInMemoryTestBase
         context.Products.Single().Price = -5;
         var exception = Assert.ThrowsExactly<DbUpdateException>(() => context.SaveChanges());
 
-        Assert.AreEqual(SqliteConstraintCheck, SqliteExtendedErrorCode(exception));
+        Assert.AreEqual(RelationalInMemoryErrorCode.CheckViolation, ErrorCodeOf(exception));
     }
 
     [TestMethod]

@@ -1,5 +1,4 @@
 using System.Data;
-using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -10,8 +9,7 @@ namespace TNagy.EntityFrameworkCore.RelationalInMemory.Tests;
 [TestClass]
 public class TransactionIsolationTests : RelationalInMemoryTestBase
 {
-    // SQLITE_LOCKED_SHAREDCACHE: another connection of the same shared cache holds a write lock on the table.
-    private const int SqliteLockedSharedCache = 262;
+    // Another connection holds the database's writer lock.
 
     [TestMethod]
     public void ReadUncommitted_SeesRowsOfAnotherOpenTransaction()
@@ -33,8 +31,8 @@ public class TransactionIsolationTests : RelationalInMemoryTestBase
     [TestMethod]
     public void ConcurrentWriter_WhileAnotherTransactionWritesTheSameTable_IsRejected()
     {
-        // Shared-cache mode locks whole tables. The second writer waits for the driver's busy timeout (about 30 seconds)
-        // and then fails, so writers that share a database should be serialised rather than run in parallel.
+        // One writer at a time: the second writer waits for the lock, then fails once the lock timeout expires.
+        RelationalInMemoryDatabase.SetLockTimeout(DatabaseName, TimeSpan.FromSeconds(1));
         using var first = CreateContext();
         using var firstTransaction = first.Database.BeginTransaction();
         first.Customers.Add(new Customer { Name = "Holder" });
@@ -44,17 +42,48 @@ public class TransactionIsolationTests : RelationalInMemoryTestBase
         second.Customers.Add(new Customer { Name = "Waiter" });
         var exception = Assert.ThrowsExactly<DbUpdateException>(() => second.SaveChanges());
 
-        Assert.AreEqual(SqliteLockedSharedCache, SqliteExtendedErrorCode(exception));
+        Assert.AreEqual(RelationalInMemoryErrorCode.LockTimeout, ErrorCodeOf(exception));
 
         firstTransaction.Rollback();
     }
 
     [TestMethod]
-    public void SnapshotIsolation_IsNotSupported()
+    public void SnapshotIsolation_ReadsTheStateItBeganWith()
     {
-        using var context = CreateContext();
+        using var reader = CreateContext();
+        using var readerTransaction = reader.Database.BeginTransaction(IsolationLevel.Snapshot);
+        Assert.AreEqual(0, reader.Customers.Count());
 
-        Assert.ThrowsExactly<ArgumentException>(() => context.Database.BeginTransaction(IsolationLevel.Snapshot));
+        using (var writer = CreateContext())
+        {
+            writer.Customers.Add(new Customer { Name = "Later" });
+            writer.SaveChanges();
+        }
+
+        Assert.AreEqual(0, reader.Customers.Count(), "the snapshot must not see the later commit");
+        readerTransaction.Commit();
+
+        using var afterwards = CreateContext();
+        Assert.AreEqual(1, afterwards.Customers.Count());
+    }
+
+    [TestMethod]
+    public void SnapshotIsolation_FirstCommitterWins_WhenTheSameTableChanged()
+    {
+        using var first = CreateContext();
+        using var second = CreateContext();
+        using var firstTransaction = first.Database.BeginTransaction(IsolationLevel.Snapshot);
+        using var secondTransaction = second.Database.BeginTransaction(IsolationLevel.Snapshot);
+
+        first.Customers.Add(new Customer { Name = "First" });
+        first.SaveChanges();
+        firstTransaction.Commit();
+
+        second.Customers.Add(new Customer { Name = "Second" });
+        second.SaveChanges();
+        var exception = Assert.ThrowsExactly<RelationalInMemoryException>(() => secondTransaction.Commit());
+
+        Assert.AreEqual(RelationalInMemoryErrorCode.WriteConflict, exception.Code);
     }
 
     [TestMethod]

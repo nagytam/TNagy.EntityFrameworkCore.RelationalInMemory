@@ -1,4 +1,3 @@
-using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using TNagy.EntityFrameworkCore.RelationalInMemory.Tests.Model;
@@ -26,7 +25,7 @@ public class AdvancedTransactionTests : RelationalInMemoryTestBase
         context.SaveChanges();
 
         tx.RollbackToSavepoint("middle");
-        // Rolled-back rows must also leave the change tracker; SQLite may reuse their row ids.
+        // Rolled-back rows must also leave the change tracker; the engine may reuse their row ids.
         context.ChangeTracker.Clear();
         context.Customers.Add(new Customer { Name = "after" });
         context.SaveChanges();
@@ -148,16 +147,16 @@ public class AdvancedTransactionTests : RelationalInMemoryTestBase
         writer.Customers.Add(new Customer { Name = "hidden" });
         writer.SaveChanges();
 
-        // Shared-cache mode may block the reader with SQLITE_LOCKED instead of returning rows.
+        // The engine may block the reader until the writer's lock timeout instead of returning rows.
         // Either way, the uncommitted row must not be observed.
         try
         {
             using var reader = CreateContext();
             Assert.AreEqual(0, reader.Customers.Count());
         }
-        catch (SqliteException ex)
+        catch (RelationalInMemoryException ex)
         {
-            Assert.AreEqual(6, ex.SqliteErrorCode, "expected SQLITE_LOCKED");
+            Assert.AreEqual(RelationalInMemoryErrorCode.LockTimeout, ex.Code, "expected a lock timeout");
         }
 
         tx.Commit();

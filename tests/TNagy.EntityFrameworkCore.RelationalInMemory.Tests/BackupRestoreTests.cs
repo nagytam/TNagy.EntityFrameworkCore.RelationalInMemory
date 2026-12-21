@@ -1,6 +1,5 @@
 using System.Text;
 using System.Xml.Linq;
-using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using TNagy.EntityFrameworkCore.RelationalInMemory.Tests.Model;
@@ -115,10 +114,11 @@ public class BackupRestoreTests : RelationalInMemoryTestBase
             using var target = new TestDbContext(OptionsFor(targetName));
             target.Database.RestoreFromXml(_file);
 
-            using var command = target.Database.GetDbConnection().CreateCommand();
-            command.CommandText = "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('Customers','Orders','OrderLines','Products')";
-            target.Database.OpenConnection();
-            Assert.AreEqual(4L, command.ExecuteScalar());
+            foreach (var table in new[] { "Customers", "Orders", "OrderLines", "Products" })
+            {
+                Assert.IsNotEmpty(PragmaRows(target, "table_info", table));
+            }
+
             Assert.AreEqual(2, target.Customers.Count());
         }
         finally
@@ -278,7 +278,7 @@ public class BackupRestoreTests : RelationalInMemoryTestBase
     [TestMethod]
     public void Restore_RejectsAnUnsupportedVersion()
     {
-        File.WriteAllText(_file, "<RelationalInMemoryBackup version=\"2\"><Schema /></RelationalInMemoryBackup>");
+        File.WriteAllText(_file, "<RelationalInMemoryBackup version=\"99\"><Schema /></RelationalInMemoryBackup>");
 
         using var target = CreateContext();
         var ex = Assert.ThrowsExactly<InvalidDataException>(() => target.Database.RestoreFromXml(_file));
