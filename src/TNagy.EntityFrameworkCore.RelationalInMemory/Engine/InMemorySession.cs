@@ -199,6 +199,12 @@ internal sealed class InMemorySession : IDisposable
             .Select(t => (t.Def.Name, t.Sequence))
             .ToList();
 
+    /// <summary>The names of a table's generated columns. Their values are computed, so a backup leaves them out.</summary>
+    internal IReadOnlySet<string> GeneratedColumns(string table) =>
+        new HashSet<string>(
+            ReadCatalog().Find(table)?.Def.Columns.Where(c => c.Generated is not null).Select(c => c.Name) ?? [],
+            StringComparer.OrdinalIgnoreCase);
+
     /// <summary>Sets a table's AUTOINCREMENT counter exactly. Used by restore.</summary>
     internal void SetSequence(string table, long value) =>
         Mutate(catalog => catalog.GetForWrite(table).ReplaceSequence(value));

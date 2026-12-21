@@ -60,6 +60,15 @@ internal sealed record ColumnDef(
     /// writes from <see cref="Default"/>.
     /// </summary>
     internal string? DefaultSql { get; init; }
+
+    /// <summary>
+    /// The expression of a generated column (GENERATED ALWAYS AS (...)), computed from the row on every write. Null for an
+    /// ordinary column. A generated column cannot be written by a statement.
+    /// </summary>
+    internal Expr? Generated { get; init; }
+
+    /// <summary>The generated expression as SQL text, written back by the DDL of a backup.</summary>
+    internal string? GeneratedSql { get; init; }
 }
 
 /// <summary>A foreign key from this table's columns to the principal's columns.</summary>

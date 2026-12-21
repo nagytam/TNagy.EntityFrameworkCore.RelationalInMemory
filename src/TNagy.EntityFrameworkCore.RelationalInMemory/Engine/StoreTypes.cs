@@ -47,6 +47,8 @@ internal static class StoreTypes
         // Spatial and text-search types.
         "hierarchyid", "geography", "geometry", "tsvector", "tsquery", "point", "line", "lseg", "box", "path", "polygon",
         "circle", "int4range", "int8range", "numrange", "tsrange", "tstzrange", "daterange", "varbit",
+        // Embedding vectors, such as VECTOR(1536). The dimension is checked when a row is written.
+        "vector",
     };
 
     /// <summary>The base name of a type: the first word, with any size arguments removed.</summary>

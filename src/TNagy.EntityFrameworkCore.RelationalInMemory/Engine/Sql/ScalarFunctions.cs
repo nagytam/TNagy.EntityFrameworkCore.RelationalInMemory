@@ -347,9 +347,115 @@ internal static class ScalarFunctions
                 result = array.ToJsonString();
                 return true;
 
+            // ---- identifiers ----
+            case "NEWID":
+            case "GEN_RANDOM_UUID":
+            case "UUID":
+                Arity(name, args, 0, 0);
+                result = Guid.NewGuid().ToString();
+                return true;
+
+            case "UUIDV7":
+                Arity(name, args, 0, 0);
+                result = UuidV7();
+                return true;
+
+            // ---- vectors: a vector is stored as its text, such as [1,2,3] ----
+            case "VECTOR_DISTANCE":
+                Arity(name, args, 3, 3);
+                result = args.Any(a => a is null) ? null : VectorDistance(S(args[0]), ParseVector(args[1]), ParseVector(args[2]));
+                return true;
+
+            case "VEC_DISTANCE_COSINE":
+            case "VEC_DISTANCE_EUCLIDEAN":
+            case "VEC_DISTANCE_DOT":
+                Arity(name, args, 2, 2);
+                result = args.Any(a => a is null)
+                    ? null
+                    : VectorDistance(name["VEC_DISTANCE_".Length..], ParseVector(args[0]), ParseVector(args[1]));
+                return true;
+
+            case "VECTOR_NORM":
+                Arity(name, args, 1, 1);
+                result = args[0] is null ? null : Math.Sqrt(ParseVector(args[0]).Sum(x => x * x));
+                return true;
+
             default:
                 return false;
         }
+    }
+
+    // ---- vectors and identifiers ----
+
+    /// <summary>The distance between two vectors of the same dimension. The metric is cosine, euclidean or dot (case ignored).</summary>
+    private static double VectorDistance(string metric, double[] a, double[] b)
+    {
+        if (a.Length != b.Length)
+        {
+            throw Invalid($"Vectors of {a.Length} and {b.Length} dimensions cannot be compared.");
+        }
+
+        switch (metric.ToUpperInvariant())
+        {
+            case "EUCLIDEAN":
+                return Math.Sqrt(a.Zip(b, (x, y) => (x - y) * (x - y)).Sum());
+
+            case "DOT":
+                return -a.Zip(b, (x, y) => x * y).Sum();
+
+            case "COSINE":
+            {
+                var dot = a.Zip(b, (x, y) => x * y).Sum();
+                var norms = Math.Sqrt(a.Sum(x => x * x)) * Math.Sqrt(b.Sum(y => y * y));
+                return norms == 0 ? 1 : 1 - dot / norms;
+            }
+
+            default:
+                throw Invalid($"Unknown vector distance metric '{metric}'. Use cosine, euclidean or dot.");
+        }
+    }
+
+    /// <summary>Reads a vector from its text form, [1,2,3] or 1,2,3.</summary>
+    internal static double[] ParseVectorText(string text) => ParseVector(text);
+
+    private static double[] ParseVector(object? value)
+    {
+        var text = S(value).Trim();
+        if (text.StartsWith('[') && text.EndsWith(']'))
+        {
+            text = text[1..^1];
+        }
+
+        if (text.Trim().Length == 0)
+        {
+            return [];
+        }
+
+        return text.Split(',').Select(part =>
+            double.TryParse(part.Trim(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var number)
+                ? number
+                : throw Invalid($"'{S(value)}' is not a vector.")).ToArray();
+    }
+
+    /// <summary>The canonical text of a vector, which is what a vector column stores.</summary>
+    internal static string FormatVector(double[] values) =>
+        "[" + string.Join(",", values.Select(v => v.ToString("R", System.Globalization.CultureInfo.InvariantCulture))) + "]";
+
+    /// <summary>A time-ordered UUID (version 7, RFC 9562): 48 bits of Unix milliseconds, then random bits.</summary>
+    private static string UuidV7()
+    {
+        var bytes = new byte[16];
+        var millis = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        for (var i = 0; i < 6; i++)
+        {
+            bytes[i] = (byte)(millis >> (40 - 8 * i));
+        }
+
+        System.Security.Cryptography.RandomNumberGenerator.Fill(bytes.AsSpan(6));
+        bytes[6] = (byte)((bytes[6] & 0x0F) | 0x70);
+        bytes[8] = (byte)((bytes[8] & 0x3F) | 0x80);
+        var hex = Convert.ToHexString(bytes).ToLowerInvariant();
+        return $"{hex[..8]}-{hex[8..12]}-{hex[12..16]}-{hex[16..20]}-{hex[20..]}";
     }
 
     // ---- helpers ----

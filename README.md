@@ -248,7 +248,11 @@ you deploy to. `PRAGMA foreign_keys` cannot change inside a transaction, as in S
 | Scalar functions | Math (`CEIL`, `FLOOR`, `POWER`, `SQRT`, `MOD`, `GREATEST`, `LEAST`, …), string (`CONCAT`, `CONCAT_WS`, `LPAD`, `RPAD`, `LEFT`, `RIGHT`, `CHARINDEX`, `SPLIT_PART`, …), date and time (`CURRENT_TIMESTAMP`, `DATEADD`, `DATEDIFF`, `DATEPART`, `EXTRACT`, `DATE_TRUNC`, `EOMONTH`, …), regular expressions (`REGEXP_LIKE`, `REGEXP_REPLACE`, `REGEXP_SUBSTR`, `REGEXP_INSTR`, `REGEXP_COUNT`) and SQL/JSON (`JSON_VALUE`, `JSON_QUERY`, `JSON_EXISTS`, `JSON_OBJECT`, `JSON_ARRAY`) |
 | Aggregates | `FILTER (WHERE …)`, ordered-set `WITHIN GROUP` (`PERCENTILE_CONT`, `PERCENTILE_DISC`, `MODE`), `STDDEV`, `VARIANCE` (sample and population), `BOOL_AND`, `BOOL_OR`, `LISTAGG`, `ARRAY_AGG`, `JSON_ARRAYAGG` |
 | Query clauses | `FETCH FIRST n ROWS WITH TIES`, `DISTINCT ON (…)`, `GROUP BY ROLLUP`, `CUBE` and `GROUPING SETS` with `GROUPING()`, `CROSS APPLY`, `OUTER APPLY`, `LATERAL` subqueries, `JSON_TABLE` |
-| Write statements | `MERGE` with `WHEN NOT MATCHED BY SOURCE` and `RETURNING`, `UPDATE … FROM`, `DELETE … USING`, `INSERT … ON CONFLICT` and `ON DUPLICATE KEY UPDATE` |
+| Write statements | `MERGE` with `WHEN NOT MATCHED BY SOURCE` and `RETURNING`, `UPDATE … FROM`, `DELETE … USING`, `INSERT … ON CONFLICT` and `ON DUPLICATE KEY UPDATE`, `TRUNCATE TABLE` (with `RESTART IDENTITY`) |
+| Sequences | `CREATE SEQUENCE` (`START WITH`, `INCREMENT BY`, `CACHE`), `DROP SEQUENCE`, `NEXTVAL`, `CURRVAL` and `NEXT VALUE FOR`. A sequence can be a column default. Values are not returned after a rollback, as in PostgreSQL and SQL Server |
+| Generated columns | `GENERATED ALWAYS AS (expression) [STORED \| VIRTUAL]` and MySQL's `AS (expression)`. The value is computed on every write. Writing the column directly is an error |
+| Vectors | `VECTOR(n)` columns, stored as their canonical text and checked for dimension. `VECTOR_DISTANCE` (cosine, euclidean, dot), `VECTOR_NORM`, and the MariaDB names `VEC_DISTANCE_COSINE` and `VEC_DISTANCE_EUCLIDEAN` |
+| Identifiers | `NEWID`, `GEN_RANDOM_UUID`, `UUID` and `UUIDV7` (time-ordered, RFC 9562) |
 | Backup | XML backup and restore that keeps the schema, indexes, keys and id counters |
 | Dialects | Seven values of `RelationalInMemoryCompatibility`: SQL, types, identity, paging, NULL, text, error and length rules as above |
 
@@ -264,7 +268,7 @@ The schema can be inspected with `PRAGMA table_info('Table')`, `PRAGMA index_lis
 
 - The engine implements the SQL that EF Core generates for these dialects plus a common subset of SQL. It is not a
   complete SQL database. Statements outside that subset fail with a `NotSupported` or `SyntaxError` error code.
-- **Not emulated.** Collations beyond their case rule (accent and locale rules are ignored); trailing-space comparison
+- **Not emulated.** `WITHOUT OVERLAPS` temporal keys and `NOT ENFORCED` constraints; sequence bounds (`MINVALUE`, `MAXVALUE`, `CYCLE`); `TRUNCATE … CASCADE`; vector values are text, so there are no vector indexes and no `<->`-style operators; collations beyond their case rule (accent and locale rules are ignored); trailing-space comparison
   rules (`CHAR` padding); `TOP` and `ROWNUM`; `MERGE_ACTION()`; `TABLESAMPLE`; `FOR UPDATE SKIP LOCKED` and `OF` row locks (the lock is database-wide); `OUTPUT INSERTED.` (SQL Server) and the `INSERT … SELECT FROM NEW TABLE`
   form (Db2) for generated keys; named windows (`OVER w`) and `RANGE` window frames with an offset; `FILTER` and `WITHIN GROUP` with `OVER`;
   date functions read and write UTC, and `DATEPART(weekday)` assumes Sunday is day 1 (`DATEFIRST` 7);

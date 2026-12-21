@@ -216,6 +216,14 @@ internal sealed record DropTableStmt(string Table, bool IfExists) : Statement;
 /// <summary>DROP INDEX [IF EXISTS] name.</summary>
 internal sealed record DropIndexStmt(string Name, bool IfExists) : Statement;
 
+/// <summary>CREATE SEQUENCE. The start and increment default to 1, as in the standard.</summary>
+internal sealed record CreateSequenceStmt(string Name, long Start, long Increment, bool IfNotExists) : Statement;
+
+internal sealed record DropSequenceStmt(string Name, bool IfExists) : Statement;
+
+/// <summary>TRUNCATE TABLE. <see cref="RestartIdentity"/> resets the table's generated-key counter.</summary>
+internal sealed record TruncateStmt(string Table, bool RestartIdentity) : Statement;
+
 /// <summary>BEGIN, COMMIT, ROLLBACK, ROLLBACK TO, SAVEPOINT or RELEASE. <see cref="Kind"/> is the normalised keyword.</summary>
 internal sealed record TransactionStmt(string Kind, string? Name, string? Isolation) : Statement;
 
