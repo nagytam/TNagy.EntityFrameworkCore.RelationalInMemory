@@ -2,4 +2,7 @@
   <Folder Name="/src/">
     <Project Path="src/TNagy.EntityFrameworkCore.RelationalInMemory/TNagy.EntityFrameworkCore.RelationalInMemory.csproj" />
   </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/TNagy.EntityFrameworkCore.RelationalInMemory.Tests/TNagy.EntityFrameworkCore.RelationalInMemory.Tests.csproj" />
+  </Folder>
 </Solution>
