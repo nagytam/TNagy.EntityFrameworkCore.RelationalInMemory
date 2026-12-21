@@ -22,5 +22,5 @@ public sealed class RelationalInMemoryRelationalConnection : RelationalConnectio
 
     /// <inheritdoc />
     protected override DbConnection CreateDbConnection() =>
-        new RelationalInMemoryConnection(_options.Database, _options.EnforceForeignKeys, _options.Compatibility, _options.BusyDatabase, _options.DiskFull);
+        new RelationalInMemoryConnection(_options.Database, _options.EnforceForeignKeys, _options.Compatibility, _options.BusyDatabase, _options.DiskFull, _options.StatementCheck);
 }

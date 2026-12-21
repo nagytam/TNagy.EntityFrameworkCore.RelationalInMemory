@@ -73,43 +73,49 @@ public sealed class RelationalInMemoryCommand : DbCommand
     /// <inheritdoc />
     public override int ExecuteNonQuery()
     {
+        var start = Begin();
         Pause();
-        return RowsAffected(Execute());
+        return RowsAffected(Complete(Execute(), start));
     }
 
     /// <inheritdoc />
     public override object? ExecuteScalar()
     {
+        var start = Begin();
         Pause();
-        return Scalar(Execute());
+        return Scalar(Complete(Execute(), start));
     }
 
     /// <inheritdoc />
     protected override DbDataReader ExecuteDbDataReader(CommandBehavior behavior)
     {
+        var start = Begin();
         Pause();
-        return new RelationalInMemoryDataReader(Execute());
+        return new RelationalInMemoryDataReader(Complete(Execute(), start));
     }
 
     /// <inheritdoc />
     public override async Task<int> ExecuteNonQueryAsync(CancellationToken cancellationToken)
     {
+        var start = Begin();
         await PauseAsync(cancellationToken).ConfigureAwait(false);
-        return RowsAffected(Execute());
+        return RowsAffected(Complete(Execute(), start));
     }
 
     /// <inheritdoc />
     public override async Task<object?> ExecuteScalarAsync(CancellationToken cancellationToken)
     {
+        var start = Begin();
         await PauseAsync(cancellationToken).ConfigureAwait(false);
-        return Scalar(Execute());
+        return Scalar(Complete(Execute(), start));
     }
 
     /// <inheritdoc />
     protected override async Task<DbDataReader> ExecuteDbDataReaderAsync(CommandBehavior behavior, CancellationToken cancellationToken)
     {
+        var start = Begin();
         await PauseAsync(cancellationToken).ConfigureAwait(false);
-        return new RelationalInMemoryDataReader(Execute());
+        return new RelationalInMemoryDataReader(Complete(Execute(), start));
     }
 
     /// <inheritdoc />
@@ -125,6 +131,23 @@ public sealed class RelationalInMemoryCommand : DbCommand
     {
         // As in ADO.NET: no rows gives null, and a SQL NULL gives DBNull.Value.
         return result.Rows.Count == 0 || result.Columns.Length == 0 ? null : result.Rows[0][0] ?? DBNull.Value;
+    }
+
+    /// <summary>Counts the statement against the excessive-statement check, if there is one. Returns the start timestamp.</summary>
+    private long? Begin()
+    {
+        return _connection?.StatementCheck is { } check ? check.Admit(CommandText) : null;
+    }
+
+    /// <summary>Checks the result against the row and duration limits, and returns it unchanged.</summary>
+    private QueryResult Complete(QueryResult result, long? start)
+    {
+        if (start is { } timestamp && _connection?.StatementCheck is { } check)
+        {
+            check.Complete(CommandText, Math.Max((long)result.Rows.Count, result.RowsAffected), timestamp);
+        }
+
+        return result;
     }
 
     /// <summary>Applies the busy-database delay of this statement, if the connection simulates one.</summary>

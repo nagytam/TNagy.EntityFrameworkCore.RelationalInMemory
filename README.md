@@ -403,6 +403,102 @@ var options = new DbContextOptionsBuilder<AppDbContext>()
 - Each call to `SimulateBusyDatabase` or `SimulateDiskFull` replaces the earlier simulation of that kind.
   Call them after `UseRelationalInMemory`, or they throw `InvalidOperationException`.
 
+## Detecting excessive database activity
+
+`CheckExcessiveStatements` watches the statements of a context and reports activity that is too high. It catches
+the problems that show up as query shape rather than speed: N+1 loops, statements that return far more rows than
+expected, and statements that take longer than a budget. Each limit is optional.
+
+| Parameter | Violation | Typical cause |
+|-----------|-----------|---------------|
+| `maxStatements` with `window` | `TooManyStatements`: more statements than allowed in the sliding window (default: one minute) | Chatty request handling, retry storms |
+| `maxRepeatedStatements` | `RepeatedStatement`: the same SQL text ran more times than allowed in the window | N+1 queries: one query per row of a loop |
+| `maxRowsPerStatement` | `TooManyRows`: one statement returned or affected more rows than allowed | Missing `Take`, a filter that is not applied, an unbounded `Include` |
+| `maxStatementDuration` | `TooSlow`: one statement took longer than allowed | Slow queries; combine with `SimulateBusyDatabase` to test budgets |
+| `mode` | `Throw` (the default) or `Record` | `Record` collects violations for assertions at the end of a test |
+| `timeProvider` | The clock of the window | Tests use a manual clock to control time |
+
+A violation is reported as an `ExcessiveStatementException`, which carries the `Violation` with its kind, message,
+SQL text, observed value and limit. It derives from `DbException`, so EF Core reports it through the same path as
+the engine's own errors, and it is found in the inner exceptions of a `DbUpdateException` or a query exception.
+
+### Failing a test on an N+1 query
+
+```csharp
+var options = new DbContextOptionsBuilder<AppDbContext>()
+    .UseRelationalInMemory("tests")
+    .CheckExcessiveStatements(maxRepeatedStatements: 3)
+    .Options;
+
+using var context = new AppDbContext(options);
+
+// Fails with ExcessiveStatementException on the fourth iteration:
+// the same SELECT ran four times, which is the signature of an N+1 query.
+foreach (var customer in context.Customers.ToList())
+{
+    _ = context.Orders.Where(order => order.CustomerId == customer.Id).ToList();
+}
+```
+
+The usual fix is to load the related rows in one statement, for example with `Include`. That path is not covered by the tests here, so check the statement count with the same check.
+
+### Recording violations and asserting at the end
+
+`Record` mode lets the statements run and keeps the violations. Use it to check a whole scenario and then assert
+on the total:
+
+```csharp
+var options = new DbContextOptionsBuilder<AppDbContext>()
+    .UseRelationalInMemory("tests")
+    .CheckExcessiveStatements(
+        maxStatements: 50,
+        window: TimeSpan.FromSeconds(10),
+        maxRowsPerStatement: 1000,
+        maxStatementDuration: TimeSpan.FromMilliseconds(200),
+        mode: StatementCheckMode.Record)
+    .Options;
+
+var check = options.FindExtension<RelationalInMemoryOptionsExtension>()!.StatementCheck!;
+
+// ... run the scenario ...
+
+Assert.AreEqual(0, check.Violations.Count,
+    string.Join(Environment.NewLine, check.Violations.Select(v => v.Message)));
+```
+
+### Testing a time window with a manual clock
+
+The window uses `TimeProvider`, so a test can move time forward without waiting:
+
+```csharp
+sealed class ManualClock : TimeProvider
+{
+    public DateTimeOffset Now { get; set; } = DateTimeOffset.UtcNow;
+    public override DateTimeOffset GetUtcNow() => Now;
+}
+
+var clock = new ManualClock();
+var options = new DbContextOptionsBuilder<AppDbContext>()
+    .UseRelationalInMemory("tests")
+    .CheckExcessiveStatements(maxStatements: 2, window: TimeSpan.FromSeconds(60), timeProvider: clock)
+    .Options;
+
+using var context = new AppDbContext(options);
+_ = context.Customers.Count();
+_ = context.Customers.Count();
+clock.Now = clock.Now.AddSeconds(61);   // the first two statements leave the window
+_ = context.Customers.Count();          // allowed again
+```
+
+### How the checks work
+
+- **Count limits are checked before the statement runs.** A refused statement does not execute.
+- **Row and duration limits are checked after the statement runs.** In `Throw` mode, the statement's effects remain.
+- **The duration includes simulated delays.** Combine `SimulateBusyDatabase` with `maxStatementDuration` to test a time budget.
+- **Repetition is by SQL text.** EF Core parameterizes the values, so the same query with different parameters counts as one repeated statement.
+- **The check is shared.** Every context created from the same options shares its window and its violations.
+- **The window holds the statements of the last `window`.** It is kept in memory and pruned on each statement, so it stays small for typical test sizes.
+
 ## Limitations
 
 - The engine implements the SQL that EF Core generates for these dialects plus a common subset of SQL. It is not a
