@@ -39,6 +39,10 @@ public sealed class RelationalInMemoryOptionsExtension : RelationalOptionsExtens
         BusyDatabase = copy.BusyDatabase;
         DiskFull = copy.DiskFull;
         StatementCheck = copy.StatementCheck;
+        Clock = copy.Clock;
+        Faults = copy.Faults;
+        Recorder = copy.Recorder;
+        RetryPolicy = copy.RetryPolicy;
     }
 
     /// <summary>The name of the in-memory database.</summary>
@@ -82,6 +86,50 @@ public sealed class RelationalInMemoryOptionsExtension : RelationalOptionsExtens
     {
         var copy = (RelationalInMemoryOptionsExtension)Clone();
         copy.StatementCheck = check;
+        return copy;
+    }
+
+    /// <summary>The clock the SQL time functions read, such as CURRENT_TIMESTAMP and GETDATE(). Null for the system clock.</summary>
+    public TimeProvider? Clock { get; private set; }
+
+    /// <summary>Returns a copy of these options that reads SQL time from the given clock. Pass null to use the system clock.</summary>
+    internal RelationalInMemoryOptionsExtension WithClock(TimeProvider? clock)
+    {
+        var copy = (RelationalInMemoryOptionsExtension)Clone();
+        copy.Clock = clock;
+        return copy;
+    }
+
+    /// <summary>The fault injector that makes chosen statements and commits fail. Null when there is none.</summary>
+    public FaultInjector? Faults { get; private set; }
+
+    /// <summary>Returns a copy of these options that uses the given fault injector. Pass null to remove it.</summary>
+    internal RelationalInMemoryOptionsExtension WithFaults(FaultInjector? faults)
+    {
+        var copy = (RelationalInMemoryOptionsExtension)Clone();
+        copy.Faults = faults;
+        return copy;
+    }
+
+    /// <summary>The recorder that keeps every statement the context sends. Null when statements are not recorded.</summary>
+    public StatementRecorder? Recorder { get; private set; }
+
+    /// <summary>Returns a copy of these options that records statements in the given recorder. Pass null to stop recording.</summary>
+    internal RelationalInMemoryOptionsExtension WithRecorder(StatementRecorder? recorder)
+    {
+        var copy = (RelationalInMemoryOptionsExtension)Clone();
+        copy.Recorder = recorder;
+        return copy;
+    }
+
+    /// <summary>How many times, and how long, a transient failure is retried. Null when transient failures are not retried.</summary>
+    public RetryPolicy? RetryPolicy { get; private set; }
+
+    /// <summary>Returns a copy of these options that retries transient failures with the given policy. Pass null to stop retrying.</summary>
+    internal RelationalInMemoryOptionsExtension WithRetryPolicy(RetryPolicy? policy)
+    {
+        var copy = (RelationalInMemoryOptionsExtension)Clone();
+        copy.RetryPolicy = policy;
         return copy;
     }
 
@@ -136,6 +184,10 @@ public sealed class RelationalInMemoryOptionsExtension : RelationalOptionsExtens
             debugInfo["RelationalInMemory:BusyDatabase"] = Extension.BusyDatabase is null ? "off" : "on";
             debugInfo["RelationalInMemory:DiskFull"] = Extension.DiskFull is null ? "off" : "on";
             debugInfo["RelationalInMemory:StatementCheck"] = Extension.StatementCheck is null ? "off" : "on";
+            debugInfo["RelationalInMemory:Clock"] = Extension.Clock is null ? "system" : "simulated";
+            debugInfo["RelationalInMemory:Faults"] = Extension.Faults is null ? "off" : "on";
+            debugInfo["RelationalInMemory:Recorder"] = Extension.Recorder is null ? "off" : "on";
+            debugInfo["RelationalInMemory:RetryPolicy"] = Extension.RetryPolicy is null ? "off" : "on";
         }
     }
 }

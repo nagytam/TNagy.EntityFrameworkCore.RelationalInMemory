@@ -1,5 +1,6 @@
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using TNagy.EntityFrameworkCore.RelationalInMemory;
+using TNagy.EntityFrameworkCore.RelationalInMemory.Infrastructure;
 
 namespace Microsoft.EntityFrameworkCore;
 
@@ -174,6 +175,132 @@ public static class RelationalInMemoryDbContextOptionsBuilderExtensions
         => (DbContextOptionsBuilder<TContext>)CheckExcessiveStatements(
             (DbContextOptionsBuilder)optionsBuilder, maxStatements, window, maxRepeatedStatements,
             maxRowsPerStatement, maxStatementDuration, mode, timeProvider);
+
+    /// <summary>
+    /// Reads the SQL time functions (CURRENT_TIMESTAMP, GETDATE(), NOW() and the rest) from the given clock, so a test can fix
+    /// or advance the time. Call it after <c>UseRelationalInMemory()</c>. Calling it again replaces the earlier clock.
+    /// </summary>
+    /// <param name="optionsBuilder">The options builder.</param>
+    /// <param name="clock">The clock. Use a fake time provider (such as Microsoft.Extensions.Time.Testing.FakeTimeProvider) or your own.</param>
+    /// <exception cref="InvalidOperationException"><c>UseRelationalInMemory()</c> was not called first.</exception>
+    public static DbContextOptionsBuilder SimulateClock(this DbContextOptionsBuilder optionsBuilder, TimeProvider clock)
+    {
+        ArgumentNullException.ThrowIfNull(optionsBuilder);
+        ArgumentNullException.ThrowIfNull(clock);
+
+        var extension = optionsBuilder.Options.FindExtension<RelationalInMemoryOptionsExtension>()
+            ?? throw new InvalidOperationException("Call UseRelationalInMemory() before SimulateClock().");
+        ((IDbContextOptionsBuilderInfrastructure)optionsBuilder).AddOrUpdateExtension(extension.WithClock(clock));
+
+        return optionsBuilder;
+    }
+
+    /// <summary>
+    /// Generic overload of <see cref="SimulateClock(DbContextOptionsBuilder, TimeProvider)"/>.
+    /// </summary>
+    public static DbContextOptionsBuilder<TContext> SimulateClock<TContext>(this DbContextOptionsBuilder<TContext> optionsBuilder, TimeProvider clock)
+        where TContext : DbContext
+        => (DbContextOptionsBuilder<TContext>)SimulateClock((DbContextOptionsBuilder)optionsBuilder, clock);
+
+    /// <summary>
+    /// Makes chosen statements or commits fail. The rules are added to a <see cref="FaultInjector"/> that the configure
+    /// action receives, and that stays reachable afterwards as <c>options.FindExtension&lt;RelationalInMemoryOptionsExtension&gt;().Faults</c>.
+    /// Call it after <c>UseRelationalInMemory()</c>. Calling it again replaces the earlier injector.
+    /// </summary>
+    /// <param name="optionsBuilder">The options builder.</param>
+    /// <param name="configure">Adds the fault rules, for example <c>f => f.FailNext(RelationalInMemoryErrorCode.Deadlock)</c>.</param>
+    /// <exception cref="InvalidOperationException"><c>UseRelationalInMemory()</c> was not called first.</exception>
+    /// <seealso cref="FaultInjector"/>
+    public static DbContextOptionsBuilder InjectFaults(this DbContextOptionsBuilder optionsBuilder, Action<FaultInjector> configure)
+    {
+        ArgumentNullException.ThrowIfNull(optionsBuilder);
+        ArgumentNullException.ThrowIfNull(configure);
+
+        var extension = optionsBuilder.Options.FindExtension<RelationalInMemoryOptionsExtension>()
+            ?? throw new InvalidOperationException("Call UseRelationalInMemory() before InjectFaults().");
+        var injector = new FaultInjector();
+        configure(injector);
+        ((IDbContextOptionsBuilderInfrastructure)optionsBuilder).AddOrUpdateExtension(extension.WithFaults(injector));
+
+        return optionsBuilder;
+    }
+
+    /// <summary>
+    /// Generic overload of <see cref="InjectFaults(DbContextOptionsBuilder, Action{FaultInjector})"/>.
+    /// </summary>
+    public static DbContextOptionsBuilder<TContext> InjectFaults<TContext>(this DbContextOptionsBuilder<TContext> optionsBuilder, Action<FaultInjector> configure)
+        where TContext : DbContext
+        => (DbContextOptionsBuilder<TContext>)InjectFaults((DbContextOptionsBuilder)optionsBuilder, configure);
+
+    /// <summary>
+    /// Records every statement the context sends, with its parameters, row count and error, in a <see cref="StatementRecorder"/>.
+    /// Call it after <c>UseRelationalInMemory()</c>. The recorder is reachable afterwards as
+    /// <c>options.FindExtension&lt;RelationalInMemoryOptionsExtension&gt;().Recorder</c>.
+    /// </summary>
+    /// <param name="optionsBuilder">The options builder.</param>
+    /// <param name="recorder">The recorder to add to. A new one is created when omitted.</param>
+    /// <exception cref="InvalidOperationException"><c>UseRelationalInMemory()</c> was not called first.</exception>
+    public static DbContextOptionsBuilder RecordStatements(this DbContextOptionsBuilder optionsBuilder, StatementRecorder? recorder = null)
+    {
+        ArgumentNullException.ThrowIfNull(optionsBuilder);
+
+        var extension = optionsBuilder.Options.FindExtension<RelationalInMemoryOptionsExtension>()
+            ?? throw new InvalidOperationException("Call UseRelationalInMemory() before RecordStatements().");
+        ((IDbContextOptionsBuilderInfrastructure)optionsBuilder).AddOrUpdateExtension(extension.WithRecorder(recorder ?? new StatementRecorder()));
+
+        return optionsBuilder;
+    }
+
+    /// <summary>
+    /// Generic overload of <see cref="RecordStatements(DbContextOptionsBuilder, StatementRecorder?)"/>.
+    /// </summary>
+    public static DbContextOptionsBuilder<TContext> RecordStatements<TContext>(this DbContextOptionsBuilder<TContext> optionsBuilder, StatementRecorder? recorder = null)
+        where TContext : DbContext
+        => (DbContextOptionsBuilder<TContext>)RecordStatements((DbContextOptionsBuilder)optionsBuilder, recorder);
+
+    /// <summary>
+    /// Retries transient failures (deadlocks, lost connections and write conflicts) of <c>SaveChanges</c> and of the
+    /// context's operations, as <c>EnableRetryOnFailure</c> does for the SQL Server provider. Call it after
+    /// <c>UseRelationalInMemory()</c>. Other errors are raised at once.
+    /// </summary>
+    /// <param name="optionsBuilder">The options builder.</param>
+    /// <param name="maxRetryCount">The number of retries after the first attempt.</param>
+    /// <param name="maxRetryDelay">The longest delay before a retry. Defaults to five seconds.</param>
+    /// <exception cref="InvalidOperationException"><c>UseRelationalInMemory()</c> was not called first.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">The retry count is negative, or the delay is negative.</exception>
+    public static DbContextOptionsBuilder RetryTransientFailures(
+        this DbContextOptionsBuilder optionsBuilder,
+        int maxRetryCount = 3,
+        TimeSpan? maxRetryDelay = null)
+    {
+        ArgumentNullException.ThrowIfNull(optionsBuilder);
+        ArgumentOutOfRangeException.ThrowIfNegative(maxRetryCount);
+
+        var delay = maxRetryDelay ?? TimeSpan.FromSeconds(5);
+        if (delay < TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxRetryDelay), "The delay cannot be negative.");
+        }
+
+        var extension = optionsBuilder.Options.FindExtension<RelationalInMemoryOptionsExtension>()
+            ?? throw new InvalidOperationException("Call UseRelationalInMemory() before RetryTransientFailures().");
+        var updated = (RelationalInMemoryOptionsExtension)extension
+            .WithExecutionStrategyFactory(dependencies => new RelationalInMemoryExecutionStrategy(dependencies, maxRetryCount, delay));
+        updated = updated.WithRetryPolicy(new RetryPolicy(maxRetryCount, delay));
+        ((IDbContextOptionsBuilderInfrastructure)optionsBuilder).AddOrUpdateExtension(updated);
+
+        return optionsBuilder;
+    }
+
+    /// <summary>
+    /// Generic overload of <see cref="RetryTransientFailures(DbContextOptionsBuilder, int, TimeSpan?)"/>.
+    /// </summary>
+    public static DbContextOptionsBuilder<TContext> RetryTransientFailures<TContext>(
+        this DbContextOptionsBuilder<TContext> optionsBuilder,
+        int maxRetryCount = 3,
+        TimeSpan? maxRetryDelay = null)
+        where TContext : DbContext
+        => (DbContextOptionsBuilder<TContext>)RetryTransientFailures((DbContextOptionsBuilder)optionsBuilder, maxRetryCount, maxRetryDelay);
 
     /// <summary>
     /// Generic overload of <see cref="SimulateBusyDatabase(DbContextOptionsBuilder, TimeSpan, TimeSpan, TimeSpan, double, int?)"/>.

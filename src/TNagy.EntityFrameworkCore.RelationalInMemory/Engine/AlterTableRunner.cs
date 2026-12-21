@@ -1,0 +1,486 @@
+using System.Text.RegularExpressions;
+using TNagy.EntityFrameworkCore.RelationalInMemory.Engine.Sql;
+
+namespace TNagy.EntityFrameworkCore.RelationalInMemory.Engine;
+
+/// <summary>
+/// Runs ALTER TABLE on a working catalog. A table's rows are stored by column position, so a change of columns rebuilds the
+/// table: its rows are mapped to the new layout and its unique maps are rebuilt, which also checks the rows against any new
+/// constraint. Changes that only alter the definition keep the rows as they are.
+/// </summary>
+/// <remarks>
+/// Not supported: a column that is part of a key, index or check constraint cannot be renamed or dropped while it is in use;
+/// renaming a table that a view mentions; generated columns added later; primary keys dropped; identity columns added later.
+/// </remarks>
+internal sealed class AlterTableRunner
+{
+    private static readonly IReadOnlyDictionary<string, object?> NoParameters = new Dictionary<string, object?>();
+
+    private readonly Catalog _catalog;
+    private readonly bool _foreignKeys;
+
+    public AlterTableRunner(Catalog catalog, bool foreignKeys)
+    {
+        _catalog = catalog;
+        _foreignKeys = foreignKeys;
+    }
+
+    /// <summary>Applies the actions in order. The first failure stops the statement, and the caller discards the working catalog.</summary>
+    public void Run(AlterTableStmt statement)
+    {
+        var table = statement.Table;
+        _ = _catalog.Get(table);
+        foreach (var action in statement.Actions)
+        {
+            switch (action)
+            {
+                case AddColumnAction add: AddColumn(table, add); break;
+                case DropColumnAction drop: DropColumn(table, drop); break;
+                case RenameColumnAction rename: RenameColumn(table, rename); break;
+                case RenameTableAction rename: table = RenameTable(table, rename.To); break;
+                case SetNotNullAction notNull: SetNotNull(table, notNull); break;
+                case SetDefaultAction setDefault: SetDefault(table, setDefault); break;
+                case SetTypeAction setType: SetType(table, setType); break;
+                case AddForeignKeyAction foreignKey: AddForeignKey(table, foreignKey.Key); break;
+                case AddUniqueAction unique: AddUnique(table, unique.Index); break;
+                case AddCheckAction check: AddCheck(table, check.Check); break;
+                case AddPrimaryKeyAction primaryKey: AddPrimaryKey(table, primaryKey.Columns); break;
+                case DropConstraintAction drop: DropConstraint(table, drop); break;
+                default:
+                    throw NotSupported("This ALTER TABLE action is not supported.");
+            }
+        }
+    }
+
+    // ---- columns ----
+
+    private void AddColumn(string table, AddColumnAction action)
+    {
+        var current = _catalog.Get(table);
+        var def = current.Def;
+        var column = action.Column;
+        if (def.ColumnIndex(column.Name) >= 0)
+        {
+            if (action.IfNotExists)
+            {
+                return;
+            }
+
+            throw NotSupported($"Column {column.Name} already exists in {table}.");
+        }
+
+        if (column.Generated is not null || column.Autoincrement)
+        {
+            throw NotSupported($"Column {column.Name} cannot be added by ALTER TABLE: generated and identity columns are not supported.");
+        }
+
+        var fill = DefaultValue(column, def);
+        if (column.NotNull && fill is null && current.Rows.Count > 0)
+        {
+            throw NotNullViolation($"Column {column.Name} contains null values: it is NOT NULL and has no default.");
+        }
+
+        var newDef = Define(def, columns: def.Columns.Append(column).ToList());
+        Install(Rebuild(current, newDef, row => [.. row, fill]));
+    }
+
+    private void DropColumn(string table, DropColumnAction action)
+    {
+        var current = _catalog.Get(table);
+        var def = current.Def;
+        var index = def.ColumnIndex(action.Column);
+        if (index < 0)
+        {
+            if (action.IfExists)
+            {
+                return;
+            }
+
+            throw NotFound($"No such column: {table}.{action.Column}.");
+        }
+
+        var name = def.Columns[index].Name;
+        EnsureUnused(table, name);
+        var columns = def.Columns.Where((_, i) => i != index).ToList();
+        Install(Rebuild(current, Define(def, columns: columns), row => row.Where((_, i) => i != index).ToArray()));
+    }
+
+    private void RenameColumn(string table, RenameColumnAction action)
+    {
+        var current = _catalog.Get(table);
+        var def = current.Def;
+        var index = def.ColumnIndex(action.From);
+        if (index < 0)
+        {
+            throw NotFound($"No such column: {table}.{action.From}.");
+        }
+
+        if (def.ColumnIndex(action.To) >= 0)
+        {
+            throw NotSupported($"Column {action.To} already exists in {table}.");
+        }
+
+        var from = def.Columns[index].Name;
+        if (def.Checks.Any(c => Mentions(c.Sql, from)) || def.Indexes.Any(i => i.FilterSql is not null && Mentions(i.FilterSql, from))
+            || def.Columns.Any(c => c.GeneratedSql is not null && Mentions(c.GeneratedSql, from)))
+        {
+            throw NotSupported($"Column {from} cannot be renamed: a check, filter or generated expression uses it.");
+        }
+
+        var columns = def.Columns.Select((c, i) => i == index ? c with { Name = action.To } : c).ToList();
+        var primaryKey = def.PrimaryKey is null ? null : Replace(def.PrimaryKey, from, action.To);
+        var indexes = def.Indexes.Select(i => i with { Columns = Replace(i.Columns, from, action.To) }).ToList();
+        var foreignKeys = def.ForeignKeys.Select(fk => fk with
+        {
+            Columns = Replace(fk.Columns, from, action.To),
+            PrincipalColumns = string.Equals(fk.PrincipalTable, table, StringComparison.OrdinalIgnoreCase)
+                ? Replace(fk.PrincipalColumns, from, action.To)
+                : fk.PrincipalColumns,
+        }).ToList();
+        Install(current.WithDefinition(Define(def, columns: columns, primaryKey: primaryKey, foreignKeys: foreignKeys, indexes: indexes)));
+
+        // Foreign keys in other tables that refer to the renamed column.
+        foreach (var other in OtherTablesReferencing(table))
+        {
+            var keys = other.Def.ForeignKeys.Select(fk => string.Equals(fk.PrincipalTable, table, StringComparison.OrdinalIgnoreCase)
+                ? fk with { PrincipalColumns = Replace(fk.PrincipalColumns, from, action.To) }
+                : fk).ToList();
+            Install(other.WithDefinition(Define(other.Def, foreignKeys: keys)));
+        }
+    }
+
+    private void SetNotNull(string table, SetNotNullAction action)
+    {
+        var current = _catalog.Get(table);
+        var index = ColumnIndexOrThrow(current.Def, action.Column);
+        if (action.NotNull && current.Rows.Values.Any(r => r[index] is null))
+        {
+            throw NotNullViolation($"Column {action.Column} contains null values.");
+        }
+
+        var columns = Replaced(current.Def, index, c => c with { NotNull = action.NotNull });
+        Install(current.WithDefinition(Define(current.Def, columns: columns)));
+    }
+
+    private void SetDefault(string table, SetDefaultAction action)
+    {
+        var current = _catalog.Get(table);
+        var index = ColumnIndexOrThrow(current.Def, action.Column);
+        var columns = Replaced(current.Def, index, c => c with { Default = action.Default, DefaultSql = action.DefaultSql });
+        Install(current.WithDefinition(Define(current.Def, columns: columns)));
+    }
+
+    private void SetType(string table, SetTypeAction action)
+    {
+        var current = _catalog.Get(table);
+        var def = current.Def;
+        var index = ColumnIndexOrThrow(def, action.Column);
+        var affinity = StoreTypes.AffinityOf(action.TypeText);
+        var maxLength = StoreTypes.MaxLengthOf(action.TypeText);
+        var column = def.Columns[index] with
+        {
+            StoreType = action.TypeText,
+            Affinity = affinity,
+            MaxLength = maxLength,
+            NotNull = action.NotNull ?? def.Columns[index].NotNull,
+        };
+
+        if (column.NotNull && current.Rows.Values.Any(r => r[index] is null))
+        {
+            throw NotNullViolation($"Column {action.Column} contains null values.");
+        }
+
+        var columns = Replaced(def, index, _ => column);
+        Install(Rebuild(current, Define(def, columns: columns), row =>
+        {
+            var copy = (object?[])row.Clone();
+            copy[index] = SqlValue.Coerce(copy[index], affinity, column.Name, maxLength);
+            return copy;
+        }));
+    }
+
+    // ---- table ----
+
+    private string RenameTable(string table, string to)
+    {
+        var current = _catalog.Get(table);
+        if (current.Def.Versioning is not null)
+        {
+            throw NotSupported($"System-versioned table {table} cannot be renamed.");
+        }
+
+        if (_catalog.Contains(to))
+        {
+            throw NotSupported($"Table {to} already exists.");
+        }
+
+        if (_catalog.Objects.OfType<ViewDef>().Any(v => Mentions(v.Sql, table)))
+        {
+            throw NotSupported($"Table {table} cannot be renamed: a view refers to it.");
+        }
+
+        var others = OtherTablesReferencing(table);
+        _catalog.Remove(table);
+        _catalog.Add(current.WithDefinition(Define(current.Def, name: to)));
+
+        foreach (var other in others)
+        {
+            var keys = other.Def.ForeignKeys.Select(fk => string.Equals(fk.PrincipalTable, table, StringComparison.OrdinalIgnoreCase)
+                ? fk with { PrincipalTable = to }
+                : fk).ToList();
+            Install(other.WithDefinition(Define(other.Def, foreignKeys: keys)));
+        }
+
+        foreach (var trigger in _catalog.Objects.OfType<TriggerDef>().Where(t => string.Equals(t.Table, table, StringComparison.OrdinalIgnoreCase)).ToList())
+        {
+            _catalog.SetObject("trigger:" + trigger.Name, trigger with { Table = to });
+        }
+
+        return to;
+    }
+
+    // ---- constraints ----
+
+    private void AddForeignKey(string table, ForeignKeyDef key)
+    {
+        var current = _catalog.Get(table);
+        var def = current.Def;
+        RequireColumns(def, key.Columns);
+
+        var principal = string.Equals(key.PrincipalTable, table, StringComparison.OrdinalIgnoreCase)
+            ? current
+            : _catalog.Find(key.PrincipalTable) ?? throw NotFound($"No such table: {key.PrincipalTable}.");
+        var principalColumns = key.PrincipalColumns.Length == 0
+            ? principal.Def.PrimaryKey ?? throw new RelationalInMemoryException(RelationalInMemoryErrorCode.InvalidValue, $"Table {key.PrincipalTable} has no primary key to reference.")
+            : key.PrincipalColumns;
+        if (principalColumns.Length != key.Columns.Length)
+        {
+            throw new RelationalInMemoryException(
+                RelationalInMemoryErrorCode.InvalidValue,
+                $"Foreign key on {table} has {key.Columns.Length} column(s) but references {principalColumns.Length}.");
+        }
+
+        RequireColumns(principal.Def, principalColumns);
+        var resolved = key with { PrincipalColumns = principalColumns };
+
+        // The existing rows must already satisfy the new key.
+        var childIndex = key.Columns.Select(def.ColumnIndex).ToArray();
+        var parentIndex = principalColumns.Select(principal.Def.ColumnIndex).ToArray();
+        var parentKeys = principal.Rows.Values.Select(r => parentIndex.Select(i => r[i]).ToArray()).ToList();
+        foreach (var row in current.Rows.Values)
+        {
+            var value = childIndex.Select(i => row[i]).ToArray();
+            if (value.Any(v => v is null))
+            {
+                continue;
+            }
+
+            if (!parentKeys.Any(p => KeyComparer.Instance.Equals(p, value)))
+            {
+                throw new RelationalInMemoryException(
+                    RelationalInMemoryErrorCode.ForeignKeyViolation,
+                    $"Cannot add the foreign key: rows in {table} refer to a missing {key.PrincipalTable} row.");
+            }
+        }
+
+        Install(current.WithDefinition(Define(def, foreignKeys: def.ForeignKeys.Append(resolved).ToList())));
+    }
+
+    private void AddUnique(string table, IndexDef index)
+    {
+        var current = _catalog.Get(table);
+        RequireColumns(current.Def, index.Columns);
+        if (IndexNameTaken(index.Name))
+        {
+            throw NotSupported($"Index {index.Name} already exists.");
+        }
+
+        Install(current.WithDefinition(Define(current.Def, indexes: current.Def.Indexes.Append(index).ToList())));
+    }
+
+    private void AddCheck(string table, CheckDef check)
+    {
+        var current = _catalog.Get(table);
+        var expression = check.Expression ?? throw NotSupported("The check constraint has no expression.");
+        foreach (var row in current.Rows.Values)
+        {
+            if (RowEvaluator.Predicate(expression, current.Def, row) == false)
+            {
+                throw new RelationalInMemoryException(
+                    RelationalInMemoryErrorCode.CheckViolation,
+                    $"Check constraint {check.Name} is violated by a row of {table}.");
+            }
+        }
+
+        Install(current.WithDefinition(Define(current.Def, checks: current.Def.Checks.Append(check).ToList())));
+    }
+
+    private void AddPrimaryKey(string table, string[] columns)
+    {
+        var current = _catalog.Get(table);
+        var def = current.Def;
+        if (def.PrimaryKey is not null)
+        {
+            throw NotSupported($"Table {table} already has a primary key.");
+        }
+
+        RequireColumns(def, columns);
+        var positions = columns.Select(def.ColumnIndex).ToArray();
+        if (current.Rows.Values.Any(r => positions.Any(i => r[i] is null)))
+        {
+            throw NotNullViolation($"A primary key column of {table} contains null values.");
+        }
+
+        var newColumns = def.Columns.Select((c, i) => positions.Contains(i) ? c with { NotNull = true } : c).ToList();
+        Install(current.WithDefinition(Define(def, columns: newColumns, primaryKey: columns)));
+    }
+
+    private void DropConstraint(string table, DropConstraintAction action)
+    {
+        var current = _catalog.Get(table);
+        var def = current.Def;
+        TableDef? updated = null;
+        if (def.ForeignKeys.Any(fk => Named(fk.Name, action.Name)))
+        {
+            updated = Define(def, foreignKeys: def.ForeignKeys.Where(fk => !Named(fk.Name, action.Name)).ToList());
+        }
+        else if (def.Indexes.Any(i => i.Unique && Named(i.Name, action.Name)))
+        {
+            updated = Define(def, indexes: def.Indexes.Where(i => !Named(i.Name, action.Name)).ToList());
+        }
+        else if (def.Checks.Any(c => Named(c.Name, action.Name)))
+        {
+            updated = Define(def, checks: def.Checks.Where(c => !Named(c.Name, action.Name)).ToList());
+        }
+
+        if (updated is null)
+        {
+            if (action.IfExists)
+            {
+                return;
+            }
+
+            throw NotFound($"No such constraint: {action.Name}.");
+        }
+
+        Install(current.WithDefinition(updated));
+    }
+
+    // ---- helpers ----
+
+    /// <summary>Refuses a change to a column that a key, index, check or another table's key still uses.</summary>
+    private void EnsureUnused(string table, string column)
+    {
+        var def = _catalog.Get(table).Def;
+        var reason = (def.PrimaryKey?.Any(c => Same(c, column)) ?? false) ? "the primary key"
+            : def.ForeignKeys.Any(fk => fk.Columns.Any(c => Same(c, column))) ? "a foreign key"
+            : def.Indexes.Any(i => i.Columns.Any(c => Same(c, column)) || (i.FilterSql is not null && Mentions(i.FilterSql, column))) ? "an index"
+            : def.Checks.Any(c => Mentions(c.Sql, column)) ? "a check constraint"
+            : def.Columns.Any(c => c.GeneratedSql is not null && Mentions(c.GeneratedSql, column)) ? "a generated column"
+            : OtherTablesReferencing(table).Any(t => t.Def.ForeignKeys.Any(fk =>
+                string.Equals(fk.PrincipalTable, table, StringComparison.OrdinalIgnoreCase) && fk.PrincipalColumns.Any(c => Same(c, column))))
+                ? "a foreign key of another table"
+            : null;
+        if (reason is not null)
+        {
+            throw NotSupported($"Column {column} cannot be dropped: it is used by {reason}.");
+        }
+    }
+
+    /// <summary>The fill value of a new column: its default, coerced to the column type, or NULL.</summary>
+    private static object? DefaultValue(ColumnDef column, TableDef def)
+    {
+        if (column.Default is not { } expression)
+        {
+            return null;
+        }
+
+        var scope = RowEvaluator.ScopeOf(def);
+        var value = Evaluator.Eval(expression, new EvalContext(scope, EvalContext.NoRow, NoParameters, runner: null));
+        return SqlValue.Coerce(value, column.Affinity, column.Name, column.MaxLength);
+    }
+
+    /// <summary>Rebuilds a table with a new definition, mapping every row. The unique maps are rebuilt, so the new rows are checked.</summary>
+    private static TableData Rebuild(TableData table, TableDef definition, Func<object?[], object?[]> map)
+    {
+        var rebuilt = new TableData(definition);
+        rebuilt.ReplaceSequence(table.Sequence);
+        foreach (var (_, row) in table.Rows.OrderBy(r => r.Key))
+        {
+            rebuilt.Insert(map(row));
+        }
+
+        return rebuilt;
+    }
+
+    private void Install(TableData table) => _catalog.Replace(table);
+
+    private List<TableData> OtherTablesReferencing(string table) =>
+        _catalog.Tables
+            .Where(t => !string.Equals(t.Def.Name, table, StringComparison.OrdinalIgnoreCase)
+                && t.Def.ForeignKeys.Any(fk => string.Equals(fk.PrincipalTable, table, StringComparison.OrdinalIgnoreCase)))
+            .ToList();
+
+    private bool IndexNameTaken(string name) =>
+        _catalog.Contains(name) || _catalog.Tables.Any(t => t.Def.Indexes.Any(i => Named(i.Name, name)));
+
+    /// <summary>A copy of the definition with the given parts replaced; the rest is kept.</summary>
+    private static TableDef Define(
+        TableDef def,
+        string? name = null,
+        IReadOnlyList<ColumnDef>? columns = null,
+        string[]? primaryKey = null,
+        IReadOnlyList<ForeignKeyDef>? foreignKeys = null,
+        IReadOnlyList<CheckDef>? checks = null,
+        IReadOnlyList<IndexDef>? indexes = null) =>
+        new TableDef(
+            name ?? def.Name,
+            columns ?? def.Columns,
+            primaryKey ?? def.PrimaryKey,
+            foreignKeys ?? def.ForeignKeys,
+            checks ?? def.Checks,
+            indexes ?? def.Indexes)
+        {
+            Versioning = def.Versioning,
+        };
+
+    private static List<ColumnDef> Replaced(TableDef def, int index, Func<ColumnDef, ColumnDef> change) =>
+        def.Columns.Select((c, i) => i == index ? change(c) : c).ToList();
+
+    private static int ColumnIndexOrThrow(TableDef def, string column)
+    {
+        var index = def.ColumnIndex(column);
+        return index >= 0 ? index : throw NotFound($"No such column: {def.Name}.{column}.");
+    }
+
+    private static void RequireColumns(TableDef def, IEnumerable<string> names)
+    {
+        foreach (var name in names)
+        {
+            if (def.ColumnIndex(name) < 0)
+            {
+                throw NotFound($"No such column: {def.Name}.{name}.");
+            }
+        }
+    }
+
+    private static bool Same(string a, string b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+
+    private static bool Named(string? name, string other) => name is not null && Same(name, other);
+
+    private static string[] Replace(IEnumerable<string> names, string from, string to) =>
+        names.Select(n => Same(n, from) ? to : n).ToArray();
+
+    /// <summary>Whether SQL text uses the name as a whole word, quoted or bare.</summary>
+    private static bool Mentions(string sql, string name) =>
+        Regex.IsMatch(sql, @"(?<![\w])" + Regex.Escape(name) + @"(?![\w])", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+    private static RelationalInMemoryException NotFound(string message) =>
+        new(RelationalInMemoryErrorCode.NotFound, message);
+
+    private static RelationalInMemoryException NotSupported(string message) =>
+        new(RelationalInMemoryErrorCode.NotSupported, message);
+
+    private static RelationalInMemoryException NotNullViolation(string message) =>
+        new(RelationalInMemoryErrorCode.NotNullViolation, message);
+}

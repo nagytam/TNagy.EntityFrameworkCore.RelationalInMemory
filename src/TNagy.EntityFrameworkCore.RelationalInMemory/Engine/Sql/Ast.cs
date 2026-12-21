@@ -239,6 +239,51 @@ internal sealed record DropTableStmt(string Table, bool IfExists) : Statement;
 /// <summary>DROP INDEX [IF EXISTS] name.</summary>
 internal sealed record DropIndexStmt(string Name, bool IfExists) : Statement;
 
+/// <summary>ALTER TABLE name action [, action ...]. The actions run in order, and the statement fails as a whole if one fails.</summary>
+internal sealed record AlterTableStmt(string Table, IReadOnlyList<AlterAction> Actions) : Statement;
+
+/// <summary>One change of an ALTER TABLE statement.</summary>
+internal abstract record AlterAction;
+
+/// <summary>ADD [COLUMN] [IF NOT EXISTS] column. Existing rows take the column's default, or NULL.</summary>
+internal sealed record AddColumnAction(ColumnDef Column, bool IfNotExists) : AlterAction;
+
+/// <summary>DROP [COLUMN] [IF EXISTS] column.</summary>
+internal sealed record DropColumnAction(string Column, bool IfExists) : AlterAction;
+
+/// <summary>RENAME [COLUMN] from TO to.</summary>
+internal sealed record RenameColumnAction(string From, string To) : AlterAction;
+
+/// <summary>RENAME TO name.</summary>
+internal sealed record RenameTableAction(string To) : AlterAction;
+
+/// <summary>ALTER COLUMN column SET NOT NULL, or DROP NOT NULL when <see cref="NotNull"/> is false.</summary>
+internal sealed record SetNotNullAction(string Column, bool NotNull) : AlterAction;
+
+/// <summary>ALTER COLUMN column SET DEFAULT expr, or DROP DEFAULT when <see cref="Default"/> is null.</summary>
+internal sealed record SetDefaultAction(string Column, Expr? Default, string? DefaultSql) : AlterAction;
+
+/// <summary>
+/// ALTER COLUMN column [SET DATA] TYPE type. Existing values are converted to the new type. The SQL Server form also sets
+/// <see cref="NotNull"/>; it is null when the statement leaves nullability alone.
+/// </summary>
+internal sealed record SetTypeAction(string Column, string TypeText, bool? NotNull) : AlterAction;
+
+/// <summary>ADD [CONSTRAINT name] FOREIGN KEY ... REFERENCES ...</summary>
+internal sealed record AddForeignKeyAction(ForeignKeyDef Key) : AlterAction;
+
+/// <summary>ADD [CONSTRAINT name] UNIQUE (columns). The unique index is named after the constraint.</summary>
+internal sealed record AddUniqueAction(IndexDef Index) : AlterAction;
+
+/// <summary>ADD [CONSTRAINT name] CHECK (expr).</summary>
+internal sealed record AddCheckAction(CheckDef Check) : AlterAction;
+
+/// <summary>ADD PRIMARY KEY (columns). A table has at most one.</summary>
+internal sealed record AddPrimaryKeyAction(string[] Columns) : AlterAction;
+
+/// <summary>DROP CONSTRAINT [IF EXISTS] name: a foreign key, unique constraint or check constraint.</summary>
+internal sealed record DropConstraintAction(string Name, bool IfExists) : AlterAction;
+
 /// <summary>CREATE SEQUENCE. The start and increment default to 1, as in the standard.</summary>
 internal sealed record CreateSequenceStmt(string Name, long Start, long Increment, bool IfNotExists) : Statement;
 

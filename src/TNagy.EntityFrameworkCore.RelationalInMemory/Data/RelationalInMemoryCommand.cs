@@ -11,6 +11,7 @@ public sealed class RelationalInMemoryCommand : DbCommand
     private readonly RelationalInMemoryParameterCollection _parameters = new();
     private RelationalInMemoryConnection? _connection;
     private DbTransaction? _transaction;
+    private int _commandTimeout = 30;
 
     internal RelationalInMemoryCommand(RelationalInMemoryConnection connection)
     {
@@ -22,7 +23,16 @@ public sealed class RelationalInMemoryCommand : DbCommand
     public override string CommandText { get; set; } = string.Empty;
 
     /// <inheritdoc />
-    public override int CommandTimeout { get; set; } = 30;
+    /// <remarks>The timeout in seconds; zero waits indefinitely. It applies to the simulated latency of a busy database.</remarks>
+    public override int CommandTimeout
+    {
+        get => _commandTimeout;
+        set
+        {
+            ArgumentOutOfRangeException.ThrowIfNegative(value);
+            _commandTimeout = value;
+        }
+    }
 
     /// <inheritdoc />
     public override CommandType CommandType
@@ -74,48 +84,57 @@ public sealed class RelationalInMemoryCommand : DbCommand
     public override int ExecuteNonQuery()
     {
         var start = Begin();
-        Pause();
-        return RowsAffected(Complete(Execute(), start));
+        return RowsAffected(Complete(Run(() => { Pause(); return Execute(); }), start));
     }
 
     /// <inheritdoc />
     public override object? ExecuteScalar()
     {
         var start = Begin();
-        Pause();
-        return Scalar(Complete(Execute(), start));
+        return Scalar(Complete(Run(() => { Pause(); return Execute(); }), start));
     }
 
     /// <inheritdoc />
     protected override DbDataReader ExecuteDbDataReader(CommandBehavior behavior)
     {
         var start = Begin();
-        Pause();
-        return new RelationalInMemoryDataReader(Complete(Execute(), start));
+        return new RelationalInMemoryDataReader(Complete(Run(() => { Pause(); return Execute(); }), start));
     }
 
     /// <inheritdoc />
     public override async Task<int> ExecuteNonQueryAsync(CancellationToken cancellationToken)
     {
         var start = Begin();
-        await PauseAsync(cancellationToken).ConfigureAwait(false);
-        return RowsAffected(Complete(Execute(), start));
+        var result = await RunAsync(async () =>
+        {
+            await PauseAsync(cancellationToken).ConfigureAwait(false);
+            return Execute();
+        }).ConfigureAwait(false);
+        return RowsAffected(Complete(result, start));
     }
 
     /// <inheritdoc />
     public override async Task<object?> ExecuteScalarAsync(CancellationToken cancellationToken)
     {
         var start = Begin();
-        await PauseAsync(cancellationToken).ConfigureAwait(false);
-        return Scalar(Complete(Execute(), start));
+        var result = await RunAsync(async () =>
+        {
+            await PauseAsync(cancellationToken).ConfigureAwait(false);
+            return Execute();
+        }).ConfigureAwait(false);
+        return Scalar(Complete(result, start));
     }
 
     /// <inheritdoc />
     protected override async Task<DbDataReader> ExecuteDbDataReaderAsync(CommandBehavior behavior, CancellationToken cancellationToken)
     {
         var start = Begin();
-        await PauseAsync(cancellationToken).ConfigureAwait(false);
-        return new RelationalInMemoryDataReader(Complete(Execute(), start));
+        var result = await RunAsync(async () =>
+        {
+            await PauseAsync(cancellationToken).ConfigureAwait(false);
+            return Execute();
+        }).ConfigureAwait(false);
+        return new RelationalInMemoryDataReader(Complete(result, start));
     }
 
     /// <inheritdoc />
@@ -150,22 +169,100 @@ public sealed class RelationalInMemoryCommand : DbCommand
         return result;
     }
 
-    /// <summary>Applies the busy-database delay of this statement, if the connection simulates one.</summary>
+    /// <summary>Runs one statement and records it: its result on success, or its error on failure.</summary>
+    private QueryResult Run(Func<QueryResult> statement)
+    {
+        try
+        {
+            var result = statement();
+            Record(result, null);
+            return result;
+        }
+        catch (RelationalInMemoryException exception)
+        {
+            Record(null, exception.Code);
+            throw;
+        }
+    }
+
+    /// <summary>The asynchronous form of <see cref="Run"/>.</summary>
+    private async Task<QueryResult> RunAsync(Func<Task<QueryResult>> statement)
+    {
+        try
+        {
+            var result = await statement().ConfigureAwait(false);
+            Record(result, null);
+            return result;
+        }
+        catch (RelationalInMemoryException exception)
+        {
+            Record(null, exception.Code);
+            throw;
+        }
+    }
+
+    private void Record(QueryResult? result, RelationalInMemoryErrorCode? error)
+    {
+        if (_connection?.Recorder is not { } recorder)
+        {
+            return;
+        }
+
+        var parameters = _parameters.Cast<DbParameter>().Select(p => new RecordedParameter(p.ParameterName, p.Value)).ToArray();
+        var rows = result is null ? 0 : Math.Max((long)result.Rows.Count, result.RowsAffected);
+        recorder.Add(new RecordedStatement(CommandText, parameters, _connection.Clock.GetUtcNow(), rows, error));
+    }
+
+    /// <summary>
+    /// Applies the busy-database delay of this statement, if the connection simulates one. A delay longer than the
+    /// command timeout ends the statement at the timeout, which then fails with <see cref="RelationalInMemoryErrorCode.CommandTimeout"/>
+    /// and has no effect. The timeout applies to the simulated latency only; the engine's own time is not counted.
+    /// </summary>
     private void Pause()
     {
-        if (_connection?.BusyDatabase is { } simulation)
+        if (_connection?.BusyDatabase is not { } simulation)
         {
-            BusyDatabaseSimulation.Pause(simulation.DelayFor(CommandText));
+            return;
         }
+
+        var delay = simulation.DelayFor(CommandText);
+        if (CommandTimeout > 0 && delay > TimeSpan.FromSeconds(CommandTimeout))
+        {
+            BusyDatabaseSimulation.Pause(TimeSpan.FromSeconds(CommandTimeout));
+            throw TimedOut();
+        }
+
+        BusyDatabaseSimulation.Pause(delay);
     }
 
     private Task PauseAsync(CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        return _connection?.BusyDatabase is { } simulation
-            ? BusyDatabaseSimulation.PauseAsync(simulation.DelayFor(CommandText), cancellationToken)
-            : Task.CompletedTask;
+        if (_connection?.BusyDatabase is not { } simulation)
+        {
+            return Task.CompletedTask;
+        }
+
+        var delay = simulation.DelayFor(CommandText);
+        if (CommandTimeout > 0 && delay > TimeSpan.FromSeconds(CommandTimeout))
+        {
+            return TimeOutAsync(TimeSpan.FromSeconds(CommandTimeout), cancellationToken);
+        }
+
+        return BusyDatabaseSimulation.PauseAsync(delay, cancellationToken);
     }
+
+    private async Task TimeOutAsync(TimeSpan timeout, CancellationToken cancellationToken)
+    {
+        await BusyDatabaseSimulation.PauseAsync(timeout, cancellationToken).ConfigureAwait(false);
+        throw TimedOut();
+    }
+
+    private RelationalInMemoryException TimedOut() =>
+        new RelationalInMemoryException(
+            RelationalInMemoryErrorCode.CommandTimeout,
+            $"Timeout expired. The timeout period elapsed before the statement completed: {CommandTimeout} seconds.")
+            .InDialect(_connection!.Compatibility);
 
     private QueryResult Execute()
     {
@@ -173,6 +270,19 @@ public sealed class RelationalInMemoryCommand : DbCommand
         if (connection.State != ConnectionState.Open)
         {
             throw new InvalidOperationException("The connection is not open.");
+        }
+
+        if (connection.Fault(CommandText) is { } fault)
+        {
+            throw fault;
+        }
+
+        // A write outside a transaction commits by itself. A commit that fails leaves the statement without effect, so the
+        // commit fault is raised before the statement runs.
+        if (!connection.Session.InTransaction && !BusyDatabaseSimulation.IsReadStatement(CommandText)
+            && connection.Fault(null) is { } commitFault)
+        {
+            throw commitFault;
         }
 
         if (connection.DiskFull?.CheckWrite(CommandText, connection.Compatibility) is { } diskError)

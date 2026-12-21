@@ -245,6 +245,7 @@ you deploy to. `PRAGMA foreign_keys` cannot change inside a transaction, as in S
 | Foreign keys | Single and composite keys, self-referencing keys, foreign keys to alternate keys, cascade, restrict and set-null actions, `PRAGMA foreign_key_check` |
 | Indexes | Unique, non-unique, composite and filtered (partial) indexes. Unique and filtered unique indexes are enforced; all of them are stored and reported by `PRAGMA index_list` |
 | Other constraints | Unique alternate keys, check constraints, NOT NULL |
+| Schema changes | `ALTER TABLE` (add, drop and rename columns and tables; alter a column's type, nullability and default; add and drop foreign keys, unique and check constraints), and EF Core migrations through `Database.Migrate()` |
 | Transactions | Commit and rollback, atomic `SaveChanges`, savepoints, and the isolation levels `ReadUncommitted`, `ReadCommitted`, `Serializable` and `Snapshot` (see Limitations). `FOR UPDATE` and `FOR SHARE` (with `NOWAIT`) in a transaction take the writer lock |
 | Scalar functions | Math (`CEIL`, `FLOOR`, `POWER`, `SQRT`, `MOD`, `GREATEST`, `LEAST`, …), string (`CONCAT`, `CONCAT_WS`, `LPAD`, `RPAD`, `LEFT`, `RIGHT`, `CHARINDEX`, `SPLIT_PART`, …), date and time (`CURRENT_TIMESTAMP`, `DATEADD`, `DATEDIFF`, `DATEPART`, `EXTRACT`, `DATE_TRUNC`, `EOMONTH`, …), regular expressions (`REGEXP_LIKE`, `REGEXP_REPLACE`, `REGEXP_SUBSTR`, `REGEXP_INSTR`, `REGEXP_COUNT`) and SQL/JSON (`JSON_VALUE`, `JSON_QUERY`, `JSON_EXISTS`, `JSON_OBJECT`, `JSON_ARRAY`) |
 | Aggregates | `FILTER (WHERE …)`, ordered-set `WITHIN GROUP` (`PERCENTILE_CONT`, `PERCENTILE_DISC`, `MODE`), `STDDEV`, `VARIANCE` (sample and population), `BOOL_AND`, `BOOL_OR`, `LISTAGG`, `ARRAY_AGG`, `JSON_ARRAYAGG` |
@@ -499,6 +500,86 @@ _ = context.Customers.Count();          // allowed again
 - **The check is shared.** Every context created from the same options shares its window and its violations.
 - **The window holds the statements of the last `window`.** It is kept in memory and pruned on each statement, so it stays small for typical test sizes.
 
+## Clock, faults, statement recording and migrations
+
+Four options exercise the parts of an application that a fast, deterministic database never reaches. Each one is set on
+the options builder after `UseRelationalInMemory()`, and each object it creates is reachable afterwards through
+`options.FindExtension<RelationalInMemoryOptionsExtension>()`.
+
+### Command timeout
+
+`context.Database.SetCommandTimeout(seconds)` sets the command timeout, as on the other providers. It applies to the
+simulated latency of `SimulateBusyDatabase`: a statement whose delay is longer than the timeout waits for the timeout and
+then fails with `RelationalInMemoryErrorCode.CommandTimeout`. The statement has no effect. Zero waits indefinitely. The
+engine's own time is not counted.
+
+### Simulated clock
+
+`SimulateClock(TimeProvider)` makes the SQL time functions (`CURRENT_TIMESTAMP`, `CURRENT_DATE`, `GETDATE()`, `NOW()` and
+the others) read the given clock. A fake time provider, such as `FakeTimeProvider` from `Microsoft.Extensions.TimeProvider.Testing`,
+lets a test fix or advance the time. The clock belongs to the context's options, so every context from those options shares it.
+
+### Statement recorder
+
+`RecordStatements()` keeps every statement a context sends, in the order it ran:
+
+```csharp
+var options = new DbContextOptionsBuilder<AppDbContext>()
+    .UseRelationalInMemory("tests")
+    .RecordStatements()
+    .Options;
+
+var recorder = options.FindExtension<RelationalInMemoryOptionsExtension>()!.Recorder!;
+// ... run the code under test ...
+var inserts = recorder.Where("INSERT INTO");   // SQL containing the text, without regard to case
+```
+
+Each `RecordedStatement` has the SQL text, the parameters with their CLR values, the row count, and the error if the
+statement failed. Statements that a fault injection or a command timeout refuses are recorded with their error.
+
+### Fault injection
+
+`InjectFaults` makes chosen statements or commits fail with a chosen error:
+
+```csharp
+var options = new DbContextOptionsBuilder<AppDbContext>()
+    .UseRelationalInMemory("tests")
+    .InjectFaults(f => f
+        .FailNext(RelationalInMemoryErrorCode.Deadlock, times: 2, sqlContains: "INSERT INTO")
+        .FailCommit(RelationalInMemoryErrorCode.ConnectionLost))
+    .Options;
+```
+
+- `FailNext(code, times, sqlContains)` fails the next matching statements. `FailAfter(successes, code, ...)` lets some run first.
+- `FailCommit(code, times, successes)` fails commits. A statement that commits by itself fails before it has effect.
+- A `ConnectionLost` fault closes the connection, as a lost connection does. The open transaction is rolled back, and the next
+  command opens the connection again.
+- `Injected` counts the faults raised. A failing statement has no effect.
+
+### Retrying transient failures
+
+`RetryTransientFailures(maxRetryCount, maxRetryDelay)` sets an execution strategy, as `EnableRetryOnFailure` does for
+SQL Server. A transient failure (`Deadlock`, `ConnectionLost` or `WriteConflict`, which are the errors whose
+`RelationalInMemoryException.IsTransient` is true) retries the whole operation. Other errors are raised at once. When the
+retries run out, EF Core raises `RetryLimitExceededException`, with the engine error inside.
+
+### Migrations
+
+`Database.Migrate()`, `GetAppliedMigrations()`, `GetPendingMigrations()` and `Migrator.Migrate(target)` run EF Core
+migrations against the emulated database. The history table is `__EFMigrationsHistory`, as on the other providers. The
+operations that migrations generate are supported:
+
+- Tables: `CreateTable`, `DropTable`, `RenameTable`.
+- Columns: `AddColumn`, `DropColumn`, `RenameColumn`, and `AlterColumn` for the type, nullability and default. A type change
+  converts the existing values to the new type.
+- Constraints: foreign keys, unique and check constraints, added and dropped by name. Adding a constraint checks the
+  existing rows, and fails if any of them breaks it.
+- Indexes: `CreateIndex` and `DropIndex`.
+- Data and SQL: `InsertData`, `UpdateData`, `DeleteData` and `Sql`.
+
+Not supported: dropping a primary key, renaming an index, and generated or identity columns added by a migration. Renaming
+or dropping a column is refused while a check, a filtered index or a foreign key of another table still uses it.
+
 ## Limitations
 
 - The engine implements the SQL that EF Core generates for these dialects plus a common subset of SQL. It is not a
@@ -544,6 +625,11 @@ correction of an earlier bug.
 - **Identity columns.** An `INTEGER PRIMARY KEY` column generates values only in `Sqlite` mode. Use an identity clause
   in the other dialects.
 - **Length limits.** `varchar(n)` and similar types reject longer values in every dialect except `Sqlite`.
+- **Command timeout.** `CommandTimeout` defaults to 30 seconds, as in ADO.NET, and is now enforced against the simulated
+  latency of `SimulateBusyDatabase`. A simulated delay longer than the timeout fails with `CommandTimeout`. Use
+  `SetCommandTimeout(0)` to wait indefinitely.
+- **Foreign key names.** A foreign key written with `CONSTRAINT name FOREIGN KEY` keeps its name, so `DROP CONSTRAINT`
+  can remove it. The backup DDL writes the name back.
 - **Backup files.** The format version is still 1. A backup holds the DDL of the dialect that wrote it. Files written
   by earlier releases hold SQLite-style DDL. Restore them with `compatibility: RelationalInMemoryCompatibility.Sqlite`;
   if that fails, recreate them from the database. This version has not been tested against those older files.
@@ -634,7 +720,7 @@ These are either outside what the provider can support or are not tested yet:
 - Isolation levels other than Serializable and ReadUncommitted. SQLite does not provide the others.
 - Deferred foreign key constraints and `ON UPDATE` actions. EF Core does not configure them, and SQLite
   checks foreign keys at the end of each statement.
-- EF Core optimistic concurrency tokens, migrations, stored procedures, and value converters.
+- EF Core optimistic concurrency tokens, stored procedures, and value converters.
 - Concurrent writers across contexts. Shared-cache mode can return `SQLITE_LOCKED` (see Limitations).
 - Exact type fidelity. Decimal and date values are stored with SQLite's type affinity.
 

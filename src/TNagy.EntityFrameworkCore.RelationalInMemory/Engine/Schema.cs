@@ -112,7 +112,11 @@ internal sealed record ForeignKeyDef(
     string[] Columns,
     string PrincipalTable,
     string[] PrincipalColumns,
-    ReferentialAction OnDelete);
+    ReferentialAction OnDelete)
+{
+    /// <summary>The constraint name, when one was written (CONSTRAINT name FOREIGN KEY ...). Needed to drop the key.</summary>
+    internal string? Name { get; init; }
+}
 
 /// <summary>A check constraint. <see cref="Sql"/> is the boolean expression text, parsed when the table is used.</summary>
 internal sealed record CheckDef(string Name, string Sql)

@@ -210,20 +210,20 @@ internal static class ScalarFunctions
             case "LOCALTIMESTAMP":
             case "UTC_TIMESTAMP":
                 Arity(name, args, 0, 1);
-                result = DateTime.UtcNow.ToString(TimestampFormat, CultureInfo.InvariantCulture);
+                result = DialectScope.Clock.GetUtcNow().UtcDateTime.ToString(TimestampFormat, CultureInfo.InvariantCulture);
                 return true;
 
             case "CURRENT_DATE":
             case "CURDATE":
                 Arity(name, args, 0, 0);
-                result = DateTime.UtcNow.ToString(DateFormat, CultureInfo.InvariantCulture);
+                result = DialectScope.Clock.GetUtcNow().UtcDateTime.ToString(DateFormat, CultureInfo.InvariantCulture);
                 return true;
 
             case "CURRENT_TIME":
             case "CURTIME":
             case "LOCALTIME":
                 Arity(name, args, 0, 1);
-                result = DateTime.UtcNow.ToString(TimeFormat, CultureInfo.InvariantCulture);
+                result = DialectScope.Clock.GetUtcNow().UtcDateTime.ToString(TimeFormat, CultureInfo.InvariantCulture);
                 return true;
 
             case "DATEFROMPARTS":
@@ -564,7 +564,7 @@ internal static class ScalarFunctions
     private static string UuidV7()
     {
         var bytes = new byte[16];
-        var millis = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var millis = DialectScope.Clock.GetUtcNow().ToUnixTimeMilliseconds();
         for (var i = 0; i < 6; i++)
         {
             bytes[i] = (byte)(millis >> (40 - 8 * i));

@@ -67,8 +67,9 @@ internal static class Ddl
         foreach (var fk in def.ForeignKeys)
         {
             var action = ActionText(compatibility, fk.OnDelete);
+            var constraint = fk.Name is null ? string.Empty : $"CONSTRAINT {Quote(compatibility, fk.Name)} ";
             parts.Add(
-                $"FOREIGN KEY ({Columns(compatibility, fk.Columns)}) REFERENCES {Quote(compatibility, fk.PrincipalTable)} ({Columns(compatibility, fk.PrincipalColumns)}){action}");
+                $"{constraint}FOREIGN KEY ({Columns(compatibility, fk.Columns)}) REFERENCES {Quote(compatibility, fk.PrincipalTable)} ({Columns(compatibility, fk.PrincipalColumns)}){action}");
         }
 
         foreach (var check in def.Checks)
