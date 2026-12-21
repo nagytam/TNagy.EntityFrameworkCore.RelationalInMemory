@@ -144,7 +144,7 @@ through arithmetic, bitwise and concatenation operators.
 | `BETWEEN [NOT]` | `low <= value AND value <= high`, three-valued | all |
 | `IN [NOT]` | List or subquery membership | all |
 | `[NOT] LIKE ... [ESCAPE]` | `%` and `_` wildcards; case rule above | all |
-| `[NOT] ILIKE` | `LIKE` that ignores case | all spellings are accepted; PostgreSQL's operator |
+| `[NOT] ILIKE` | `LIKE` that ignores case | accepted in every dialect; PostgreSQL's operator |
 | `[NOT] GLOB` | `*`, `?`, `[...]`; case-sensitive | SQLite |
 | `[NOT] REGEXP`, `[NOT] RLIKE` | Regular-expression search; ignores case under the default collation | MySQL, MariaDB |
 | `~` `~*` `!~` `!~*` | Regular-expression search; `*` variants ignore case | PostgreSQL |
@@ -163,9 +163,19 @@ through arithmetic, bitwise and concatenation operators.
 | `::type`, `CAST(x AS JSON)` | Cast; a JSON cast normalises the text and rejects malformed JSON | all |
 
 Operators are accepted in every dialect even where another dialect would reject them, so a query written for one
-dialect runs against the engine; the table names the dialect that defines each spelling. Operator precedence follows
-PostgreSQL: `||` and the bitwise operators bind looser than `+` and `-`, which bind looser than `*`, `/` and `%`, which
-bind looser than unary operators and `::`. Comparison operators bind looser than all of these.
+dialect runs against the engine; the table names the dialect that defines each spelling.
+
+Precedence follows PostgreSQL, from loosest to tightest:
+
+1. `OR`, `XOR`
+2. `AND`
+3. `NOT`
+4. Comparisons: `=`, `IS`, `IN`, `BETWEEN`, `LIKE` and the other pattern operators, `OVERLAPS`, `ANY`/`ALL`, `ISNULL`
+5. `||`, the bitwise operators, `&&`, and the array and JSON operators
+6. `+` and `-`
+7. `*`, `/`, `%`, `DIV` and `MOD`
+8. Unary `-`, `+`, `~` and `!`
+9. `::`, subscripts `[i]` and `COLLATE`
 
 Not emulated: the PostgreSQL power operator `^` (`^` is XOR here); arrays and JSON are recognised by their text form and by
 their `ARRAY[...]`, cast or JSON syntax, so a plain text column that holds `{a,b}` is compared as text unless the
