@@ -35,7 +35,13 @@ internal sealed record Like(Expr Operand, Expr Pattern, Expr? Escape, bool Negat
 internal sealed record CaseExpr(Expr? Operand, IReadOnlyList<(Expr When, Expr Then)> Whens, Expr? Else) : Expr;
 
 /// <summary>A function call. <see cref="Star"/> is true for COUNT(*).</summary>
-internal sealed record Call(string Name, IReadOnlyList<Expr> Args, bool Distinct, bool Star) : Expr;
+internal sealed record Call(
+    string Name,
+    IReadOnlyList<Expr> Args,
+    bool Distinct,
+    bool Star,
+    Expr? Filter = null,
+    IReadOnlyList<OrderItem>? WithinGroup = null) : Expr;
 
 /// <summary>One bound of a window frame. Kind is UNBOUNDED_PRECEDING, PRECEDING, CURRENT, FOLLOWING or UNBOUNDED_FOLLOWING.</summary>
 internal sealed record WindowFrameBound(string Kind, Expr? Offset);
@@ -86,7 +92,13 @@ internal abstract record QueryStmt : Statement;
 internal sealed record SelectItem(Expr? Expr, string? Alias, bool Star, string? StarTable);
 
 /// <summary>A table, a common table expression or a subquery in FROM or JOIN.</summary>
-internal sealed record FromSource(string? Table, QueryStmt? Subquery, string Alias);
+internal sealed record FromSource(string? Table, QueryStmt? Subquery, string Alias, bool Lateral = false, JsonTableSpec? JsonTable = null);
+
+/// <summary>JSON_TABLE(document, path COLUMNS (name type [PATH 'path'], ...)): one row per element of the array the path selects.</summary>
+internal sealed record JsonTableSpec(Expr Document, Expr Path, IReadOnlyList<JsonTableColumn> Columns);
+
+/// <summary>One column of JSON_TABLE. The path defaults to the column's name, read as a member of each element.</summary>
+internal sealed record JsonTableColumn(string Name, string Type, string? Path);
 
 /// <summary>
 /// A join. <see cref="Kind"/> is INNER, LEFT, RIGHT, FULL or CROSS. <see cref="Using"/> holds the columns of a USING
@@ -108,7 +120,15 @@ internal sealed record SelectStmt(
     Expr? Having,
     IReadOnlyList<OrderItem> OrderBy,
     Expr? Limit,
-    Expr? Offset) : QueryStmt;
+    Expr? Offset,
+    // DISTINCT ON (expressions): the first row of each set of equal values, in ORDER BY order (PostgreSQL).
+    IReadOnlyList<Expr>? DistinctOn = null,
+    // GROUP BY ROLLUP, CUBE or GROUPING SETS: each inner list is one grouping set. GroupBy then holds every expression.
+    IReadOnlyList<IReadOnlyList<Expr>>? GroupingSets = null,
+    // FETCH FIRST n ROWS WITH TIES: the rows that tie the last row of the limit are kept too.
+    bool WithTies = false,
+    // FOR UPDATE, FOR SHARE, with NOWAIT or SKIP LOCKED: "UPDATE", "SHARE", and the wait mode as a suffix ("" , " NOWAIT", " SKIP LOCKED").
+    string? Locking = null) : QueryStmt;
 
 /// <summary>
 /// A set operation: UNION, INTERSECT or EXCEPT, with ALL or distinct rows. ORDER BY and LIMIT apply to the whole result.
@@ -174,10 +194,12 @@ internal sealed record MergeClause(
     string Action,
     IReadOnlyList<(string Column, Expr Value)> Sets,
     IReadOnlyList<string>? Columns,
-    IReadOnlyList<Expr> Values);
+    IReadOnlyList<Expr> Values,
+    // WHEN NOT MATCHED BY SOURCE: a target row that no source row matches.
+    bool BySource = false);
 
 /// <summary>MERGE INTO target USING source ON condition WHEN ...</summary>
-internal sealed record MergeStmt(FromSource Target, FromSource Source, Expr On, IReadOnlyList<MergeClause> Clauses) : Statement;
+internal sealed record MergeStmt(FromSource Target, FromSource Source, Expr On, IReadOnlyList<MergeClause> Clauses, IReadOnlyList<SelectItem>? Returning = null) : Statement;
 
 /// <summary>WITH [RECURSIVE] ... followed by a write statement, which may read the common table expressions.</summary>
 internal sealed record WithWriteStmt(IReadOnlyList<CteDef> Ctes, bool Recursive, Statement Body) : Statement;

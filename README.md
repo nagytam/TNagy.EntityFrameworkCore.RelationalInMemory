@@ -244,7 +244,11 @@ you deploy to. `PRAGMA foreign_keys` cannot change inside a transaction, as in S
 | Foreign keys | Single and composite keys, self-referencing keys, foreign keys to alternate keys, cascade, restrict and set-null actions, `PRAGMA foreign_key_check` |
 | Indexes | Unique, non-unique, composite and filtered (partial) indexes. Unique and filtered unique indexes are enforced; all of them are stored and reported by `PRAGMA index_list` |
 | Other constraints | Unique alternate keys, check constraints, NOT NULL |
-| Transactions | Commit and rollback, atomic `SaveChanges`, savepoints, and the isolation levels `ReadUncommitted`, `ReadCommitted`, `Serializable` and `Snapshot` (see Limitations) |
+| Transactions | Commit and rollback, atomic `SaveChanges`, savepoints, and the isolation levels `ReadUncommitted`, `ReadCommitted`, `Serializable` and `Snapshot` (see Limitations). `FOR UPDATE` and `FOR SHARE` (with `NOWAIT`) in a transaction take the writer lock |
+| Scalar functions | Math (`CEIL`, `FLOOR`, `POWER`, `SQRT`, `MOD`, `GREATEST`, `LEAST`, …), string (`CONCAT`, `CONCAT_WS`, `LPAD`, `RPAD`, `LEFT`, `RIGHT`, `CHARINDEX`, `SPLIT_PART`, …), date and time (`CURRENT_TIMESTAMP`, `DATEADD`, `DATEDIFF`, `DATEPART`, `EXTRACT`, `DATE_TRUNC`, `EOMONTH`, …), regular expressions (`REGEXP_LIKE`, `REGEXP_REPLACE`, `REGEXP_SUBSTR`, `REGEXP_INSTR`, `REGEXP_COUNT`) and SQL/JSON (`JSON_VALUE`, `JSON_QUERY`, `JSON_EXISTS`, `JSON_OBJECT`, `JSON_ARRAY`) |
+| Aggregates | `FILTER (WHERE …)`, ordered-set `WITHIN GROUP` (`PERCENTILE_CONT`, `PERCENTILE_DISC`, `MODE`), `STDDEV`, `VARIANCE` (sample and population), `BOOL_AND`, `BOOL_OR`, `LISTAGG`, `ARRAY_AGG`, `JSON_ARRAYAGG` |
+| Query clauses | `FETCH FIRST n ROWS WITH TIES`, `DISTINCT ON (…)`, `GROUP BY ROLLUP`, `CUBE` and `GROUPING SETS` with `GROUPING()`, `CROSS APPLY`, `OUTER APPLY`, `LATERAL` subqueries, `JSON_TABLE` |
+| Write statements | `MERGE` with `WHEN NOT MATCHED BY SOURCE` and `RETURNING`, `UPDATE … FROM`, `DELETE … USING`, `INSERT … ON CONFLICT` and `ON DUPLICATE KEY UPDATE` |
 | Backup | XML backup and restore that keeps the schema, indexes, keys and id counters |
 | Dialects | Seven values of `RelationalInMemoryCompatibility`: SQL, types, identity, paging, NULL, text, error and length rules as above |
 
@@ -261,8 +265,10 @@ The schema can be inspected with `PRAGMA table_info('Table')`, `PRAGMA index_lis
 - The engine implements the SQL that EF Core generates for these dialects plus a common subset of SQL. It is not a
   complete SQL database. Statements outside that subset fail with a `NotSupported` or `SyntaxError` error code.
 - **Not emulated.** Collations beyond their case rule (accent and locale rules are ignored); trailing-space comparison
-  rules (`CHAR` padding); `TOP` and `ROWNUM`; `MERGE … WHEN NOT MATCHED BY SOURCE`; `OUTPUT INSERTED.` (SQL Server) and the `INSERT … SELECT FROM NEW TABLE`
-  form (Db2) for generated keys; named windows (`OVER w`) and `RANGE` window frames with an offset;
+  rules (`CHAR` padding); `TOP` and `ROWNUM`; `MERGE_ACTION()`; `TABLESAMPLE`; `FOR UPDATE SKIP LOCKED` and `OF` row locks (the lock is database-wide); `OUTPUT INSERTED.` (SQL Server) and the `INSERT … SELECT FROM NEW TABLE`
+  form (Db2) for generated keys; named windows (`OVER w`) and `RANGE` window frames with an offset; `FILTER` and `WITHIN GROUP` with `OVER`;
+  date functions read and write UTC, and `DATEPART(weekday)` assumes Sunday is day 1 (`DATEFIRST` 7);
+  regular expressions use .NET syntax with POSIX bracket classes translated;
   PL/SQL and procedural blocks; stored routines, triggers, views and sequences; full-text
   and spatial types; XML types; time zones and `DATETIMEOFFSET`; the dialects' number formatting and
   integer overflow errors; locking hints; `EXPLAIN`.

@@ -1,3 +1,4 @@
+using System.Text.Json.Nodes;
 using TNagy.EntityFrameworkCore.RelationalInMemory.Engine.Sql;
 
 namespace TNagy.EntityFrameworkCore.RelationalInMemory.Engine;
@@ -297,10 +298,10 @@ internal sealed class Executor : ISubqueryRunner
         var units = new List<EvalContext>();
         if (aggregate)
         {
-            foreach (var group in Groups(s, rows, baseContext))
+            foreach (var (group, ungrouped) in Groups(s, rows, baseContext))
             {
                 var representative = group.Count > 0 ? group[0] : new object?[scope.Columns.Count];
-                var groupContext = new EvalContext(scope, representative, _parameters, this, outer, group, windows, units.Count);
+                var groupContext = new EvalContext(scope, representative, _parameters, this, outer, group, windows, units.Count, ungrouped);
                 if (s.Having is not null && Evaluator.Predicate(s.Having, groupContext) != true)
                 {
                     continue;
@@ -318,11 +319,13 @@ internal sealed class Executor : ISubqueryRunner
         }
 
         windows.Units = units;
-        var outputs = new List<(object?[] Values, object?[] Keys)>();
+        // On holds the DISTINCT ON values of a unit; it is empty when the query has no DISTINCT ON.
+        var outputs = new List<(object?[] Values, object?[] Keys, object?[] On)>();
         foreach (var context in units)
         {
             var values = Project(items, context);
-            outputs.Add((values, OrderKeys(s.OrderBy, items, values, context)));
+            var on = s.DistinctOn is null ? [] : s.DistinctOn.Select(e => Evaluator.Eval(e, context)).ToArray();
+            outputs.Add((values, OrderKeys(s.OrderBy, items, values, context), on));
         }
 
         if (s.Distinct)
@@ -337,9 +340,38 @@ internal sealed class Executor : ISubqueryRunner
             outputs = SqlOrdering.SortRows(outputs, o => o.Keys, s.OrderBy, ignoreCase);
         }
 
-        var result = Page(outputs.Select(o => o.Values).ToList(), s.Limit, s.Offset, outer);
+        // DISTINCT ON keeps the first row of each set of equal values, after the ORDER BY has put the preferred row first.
+        if (s.DistinctOn is not null)
+        {
+            var firsts = new HashSet<object?[]>(KeyComparer.Instance);
+            outputs = outputs.Where(o => firsts.Add(o.On)).ToList();
+        }
+
+        var result = s.WithTies && s.OrderBy.Count > 0 && s.Limit is not null
+            ? PageWithTies(outputs, s, outer)
+            : Page(outputs.Select(o => o.Values).ToList(), s.Limit, s.Offset, outer);
         return new QueryResult(items.Select(i => i.Name).ToArray(), result, 0);
     }
+
+    /// <summary>
+    /// FETCH FIRST n ROWS WITH TIES: the rows up to the offset and the limit, plus every following row whose ORDER BY keys equal
+    /// the last row taken.
+    /// </summary>
+    private List<object?[]> PageWithTies(List<(object?[] Values, object?[] Keys, object?[] On)> outputs, SelectStmt s, EvalContext? outer)
+    {
+        var skip = (int)Math.Min(int.MaxValue, Math.Max(0L, s.Offset is null ? 0L : ToLimit(s.Offset, outer) ?? 0L));
+        var take = Math.Min(outputs.Count, ToLimit(s.Limit!, outer) is { } limit && limit >= 0 ? limit : outputs.Count);
+        var end = Math.Min(outputs.Count, skip + (int)take);
+        while (end > skip && end < outputs.Count && KeysEqual(outputs[end - 1].Keys, outputs[end].Keys))
+        {
+            end++;
+        }
+
+        return outputs.Skip(skip).Take(Math.Max(0, end - skip)).Select(o => o.Values).ToList();
+    }
+
+    private static bool KeysEqual(object?[] a, object?[] b) =>
+        a.Length == b.Length && a.Zip(b).All(pair => SqlValue.KeyEquals(pair.First, pair.Second));
 
     /// <summary>
     /// Applies OFFSET then LIMIT. A NULL limit means no limit, and a negative one does too, as in SQLite; a negative offset
@@ -359,20 +391,42 @@ internal sealed class Executor : ISubqueryRunner
         return value is null ? null : (long)SqlValue.ToDouble(Evaluator.ToNumber(value));
     }
 
-    private IEnumerable<List<object?[]>> Groups(SelectStmt s, List<object?[]> rows, EvalContext baseContext)
+    /// <summary>
+    /// The groups of an aggregate query, each with the grouped columns its grouping set leaves out. Without GROUP BY there is
+    /// one group, even when there are no rows. A grouping set that is empty (the grand total) is one group too.
+    /// </summary>
+    private IEnumerable<(List<object?[]> Rows, IReadOnlySet<Expr>? Ungrouped)> Groups(SelectStmt s, List<object?[]> rows, EvalContext baseContext)
     {
-        if (s.GroupBy.Count == 0)
+        if (s.GroupingSets is null)
         {
-            // Without GROUP BY, an aggregate query yields one group, even when there are no rows.
-            return [rows];
+            if (s.GroupBy.Count == 0)
+            {
+                return new List<(List<object?[]>, IReadOnlySet<Expr>?)> { (rows, null) };
+            }
+
+            return GroupRows(s.GroupBy, rows, baseContext).Select(group => (group, (IReadOnlySet<Expr>?)null));
         }
 
+        var result = new List<(List<object?[]>, IReadOnlySet<Expr>?)>();
+        foreach (var set in s.GroupingSets)
+        {
+            var left = new HashSet<Expr>(s.GroupBy.Where(e => !set.Contains(e)));
+            var ungrouped = left.Count == 0 ? null : left;
+            List<List<object?[]>> groups = set.Count == 0 ? [rows] : GroupRows(set, rows, baseContext);
+            result.AddRange(groups.Select(group => (group, (IReadOnlySet<Expr>?)ungrouped)));
+        }
+
+        return result;
+    }
+
+    private static List<List<object?[]>> GroupRows(IReadOnlyList<Expr> keys, List<object?[]> rows, EvalContext baseContext)
+    {
         var groups = new Dictionary<object?[], List<object?[]>>(KeyComparer.Instance);
         var order = new List<List<object?[]>>();
         foreach (var row in rows)
         {
             var context = baseContext.WithRow(row);
-            var key = s.GroupBy.Select(g => Evaluator.Eval(g, context)).ToArray();
+            var key = keys.Select(g => Evaluator.Eval(g, context)).ToArray();
             if (!groups.TryGetValue(key, out var group))
             {
                 group = [];
@@ -472,6 +526,12 @@ internal sealed class Executor : ISubqueryRunner
         var (scope, rows) = Load(from);
         foreach (var join in joins)
         {
+            if (join.Source.Lateral)
+            {
+                (scope, rows) = LateralJoin(scope, rows, join);
+                continue;
+            }
+
             var (rightScope, rightRows) = Load(join.Source);
             var (on, shared) = JoinCondition(join, scope, rightScope);
             // The right side's USING columns are hidden: the left side's copy is the one that is shown.
@@ -533,6 +593,86 @@ internal sealed class Executor : ISubqueryRunner
     }
 
     /// <summary>
+    /// A lateral join: the subquery runs once for each row of the left side and may read that row's columns. CROSS APPLY and
+    /// JOIN LATERAL keep the rows that produce results; OUTER APPLY and LEFT JOIN LATERAL also keep a left row with NULLs.
+    /// </summary>
+    /// <summary>
+    /// The rows of JSON_TABLE: the document and root path are evaluated in the context (so they may read the left side's
+    /// columns), the root must select an array or an object, and each element gives one row.
+    /// </summary>
+    private (string[] Columns, List<object?[]> Rows) JsonTableRows(JsonTableSpec spec, EvalContext context)
+    {
+        var columns = spec.Columns.Select(c => c.Name).ToArray();
+        var document = Evaluator.Eval(spec.Document, context);
+        var root = Evaluator.Eval(spec.Path, context);
+        if (document is null || root is null)
+        {
+            return (columns, []);
+        }
+
+        var elements = ScalarFunctions.TryInvoke("JSON_QUERY", [document, root], DialectScope.Current, out var selected) && selected is string text
+            ? JsonNode.Parse(text)
+            : throw new RelationalInMemoryException(RelationalInMemoryErrorCode.InvalidValue, "JSON_TABLE: the path must select an array or an object.");
+        var items = elements is JsonArray array ? array.ToList() : [elements];
+
+        var rows = new List<object?[]>();
+        foreach (var item in items)
+        {
+            var itemText = item!.ToJsonString();
+            var row = new object?[spec.Columns.Count];
+            for (var i = 0; i < spec.Columns.Count; i++)
+            {
+                var column = spec.Columns[i];
+                var path = column.Path ?? "$." + column.Name;
+                ScalarFunctions.TryInvoke("JSON_VALUE", [itemText, path], DialectScope.Current, out var value);
+                row[i] = Evaluator.Eval(new CastExpr(new Literal(value), column.Type), context);
+            }
+
+            rows.Add(row);
+        }
+
+        return (columns, rows);
+    }
+
+    private (Scope Scope, List<object?[]> Rows) LateralJoin(Scope left, List<object?[]> rows, JoinClause join)
+    {
+        var subquery = join.Source.Subquery;
+        // A subquery's columns are read from a run on a NULL row, so they are known even when the left side is empty.
+        // JSON_TABLE's columns are known from its definition.
+        var rightColumns = join.Source.JsonTable is { } spec
+            ? spec.Columns.Select(c => new ScopeColumn(join.Source.Alias, c.Name)).ToList()
+            : RunQuery(subquery!, new EvalContext(left, new object?[left.Columns.Count], _parameters, this))
+                .Columns.Select(c => new ScopeColumn(join.Source.Alias, c)).ToList();
+        var combined = new Scope(left.Columns.Concat(rightColumns).ToList());
+        var keepLeft = join.Kind is "LEFT" or "FULL";
+        var result = new List<object?[]>();
+        foreach (var leftRow in rows)
+        {
+            var context = new EvalContext(left, leftRow, _parameters, this);
+            var derived = join.Source.JsonTable is { } jsonSpec
+                ? JsonTableRows(jsonSpec, context).Rows
+                : RunQuery(subquery!, context).Rows;
+            var matched = false;
+            foreach (var rightRow in derived)
+            {
+                var row = Concat(leftRow, rightRow);
+                if (join.On is null || Evaluator.Predicate(join.On, new EvalContext(combined, row, _parameters, this)) == true)
+                {
+                    result.Add(row);
+                    matched = true;
+                }
+            }
+
+            if (!matched && keepLeft)
+            {
+                result.Add(Concat(leftRow, new object?[rightColumns.Count]));
+            }
+        }
+
+        return (combined, result);
+    }
+
+    /// <summary>
     /// The condition of a join. USING and NATURAL compare the columns the two sides share, and return the pairs of positions
     /// they compare, so the right side's copies can be hidden.
     /// </summary>
@@ -576,6 +716,12 @@ internal sealed class Executor : ISubqueryRunner
 
     private (Scope Scope, List<object?[]> Rows) Load(FromSource source)
     {
+        if (source.JsonTable is { } jsonTable)
+        {
+            var (columns, jsonRows) = JsonTableRows(jsonTable, new EvalContext(new Scope([]), EvalContext.NoRow, _parameters, this));
+            return (new Scope(columns.Select(c => new ScopeColumn(source.Alias, c)).ToList()), jsonRows);
+        }
+
         if (source.Subquery is not null)
         {
             var derived = RunQuery(source.Subquery, outer: null);
@@ -905,8 +1051,40 @@ internal sealed class Executor : ISubqueryRunner
         var (sourceScope, sourceRows) = Load(s.Source);
         var scope = new Scope(targetScope.Columns.Concat(sourceScope.Columns).ToList());
         var nullTarget = new object?[def.Columns.Count];
+        var nullSource = new object?[sourceScope.Columns.Count];
         var touched = new HashSet<long>();
+        var returned = new List<object?[]>();
+        // The target rows that existed before the merge began. Rows the merge inserts are not candidates for NOT MATCHED BY SOURCE.
+        var existing = table.Rows.Keys.OrderBy(k => k).ToList();
         long affected = 0;
+
+        // Applies an UPDATE or DELETE clause to a target row, and records the row for RETURNING.
+        void Act(long rowId, object?[] old, MergeClause clause, EvalContext context)
+        {
+            if (clause.Action == "DELETE")
+            {
+                DeleteRow(def.Name, rowId);
+                returned.Add(old);
+                affected++;
+                return;
+            }
+
+            var row = (object?[])old.Clone();
+            foreach (var (column, value) in clause.Sets)
+            {
+                var index = ColumnIndex(def, column);
+                var definition = def.Columns[index];
+                row[index] = SqlValue.Coerce(Evaluator.Eval(value, context), definition.Affinity, definition.Name, definition.MaxLength);
+            }
+
+            CheckRow(def, row);
+            CheckReferencedKeyChange(def, old, row);
+            table.AssignSequence(row);
+            table.Update(rowId, row);
+            _writtenRows.Add((def, row));
+            returned.Add(row);
+            affected++;
+        }
 
         foreach (var sourceRow in sourceRows)
         {
@@ -938,27 +1116,7 @@ internal sealed class Executor : ISubqueryRunner
                     continue;
                 }
 
-                if (clause.Action == "DELETE")
-                {
-                    DeleteRow(def.Name, rowId);
-                    affected++;
-                    continue;
-                }
-
-                var row = (object?[])old.Clone();
-                foreach (var (column, value) in clause.Sets)
-                {
-                    var index = ColumnIndex(def, column);
-                    var definition = def.Columns[index];
-                    row[index] = SqlValue.Coerce(Evaluator.Eval(value, context), definition.Affinity, definition.Name, definition.MaxLength);
-                }
-
-                CheckRow(def, row);
-                CheckReferencedKeyChange(def, old, row);
-                table.AssignSequence(row);
-                table.Update(rowId, row);
-                _writtenRows.Add((def, row));
-                affected++;
+                Act(rowId, old, clause, context);
             }
 
             if (matched)
@@ -967,7 +1125,7 @@ internal sealed class Executor : ISubqueryRunner
             }
 
             var unmatched = new EvalContext(scope, Concat(nullTarget, sourceRow), _parameters, this);
-            var insert = s.Clauses.FirstOrDefault(c => !c.Matched && (c.Condition is null || Evaluator.Predicate(c.Condition, unmatched) == true));
+            var insert = s.Clauses.FirstOrDefault(c => !c.Matched && !c.BySource && (c.Condition is null || Evaluator.Predicate(c.Condition, unmatched) == true));
             if (insert is null)
             {
                 continue;
@@ -988,10 +1146,29 @@ internal sealed class Executor : ISubqueryRunner
             CheckRow(def, newRow);
             table.Insert(newRow);
             _writtenRows.Add((def, newRow));
+            returned.Add(newRow);
             affected++;
         }
 
-        return new QueryResult(QueryResult.NoColumns, [], affected);
+        // WHEN NOT MATCHED BY SOURCE: the target rows that no source row matched.
+        foreach (var rowId in existing)
+        {
+            if (touched.Contains(rowId) || !table.Rows.TryGetValue(rowId, out var old))
+            {
+                continue;
+            }
+
+            var context = new EvalContext(scope, Concat(old, nullSource), _parameters, this);
+            var clause = s.Clauses.FirstOrDefault(c => c.BySource && (c.Condition is null || Evaluator.Predicate(c.Condition, context) == true));
+            if (clause is not null)
+            {
+                Act(rowId, old, clause, context);
+            }
+        }
+
+        return s.Returning is null
+            ? new QueryResult(QueryResult.NoColumns, [], affected)
+            : Returning(s.Returning, def, returned, affected, s.Target.Alias);
     }
 
     private List<long> MatchingRowIds(TableData table, Expr? where, string? alias)

@@ -76,7 +76,8 @@ internal sealed class EvalContext
         EvalContext? outer = null,
         IReadOnlyList<object?[]>? group = null,
         WindowSet? windows = null,
-        int unit = -1)
+        int unit = -1,
+        IReadOnlySet<Expr>? ungrouped = null)
     {
         Scope = scope;
         Row = row;
@@ -86,7 +87,14 @@ internal sealed class EvalContext
         Group = group;
         Windows = windows;
         Unit = unit;
+        Ungrouped = ungrouped;
     }
+
+    /// <summary>
+    /// The grouped columns that a grouping set leaves out (GROUP BY ROLLUP, CUBE or GROUPING SETS). They read as NULL in
+    /// that group, and GROUPING() reports them. Null when the query has no grouping sets.
+    /// </summary>
+    public IReadOnlySet<Expr>? Ungrouped { get; }
 
     public Scope Scope { get; }
 
@@ -118,7 +126,10 @@ internal static class Evaluator
 {
     private static readonly HashSet<string> AggregateNames = new(StringComparer.OrdinalIgnoreCase)
     {
-        "COUNT", "SUM", "AVG", "MIN", "MAX", "TOTAL", "GROUP_CONCAT", "STRING_AGG",
+        "COUNT", "SUM", "AVG", "MIN", "MAX", "TOTAL", "GROUP_CONCAT", "STRING_AGG", "LISTAGG",
+        "STDDEV", "STDDEV_POP", "STDDEV_SAMP", "VARIANCE", "VAR_POP", "VAR_SAMP",
+        "BOOL_AND", "BOOL_OR", "EVERY", "ARRAY_AGG", "JSON_ARRAYAGG",
+        "PERCENTILE_CONT", "PERCENTILE_DISC", "MODE",
     };
 
     /// <summary>True for the names of the aggregate functions that the engine folds.</summary>
@@ -262,7 +273,8 @@ internal static class Evaluator
             var index = current.Scope.Resolve(column.Table, column.Column);
             if (index >= 0)
             {
-                return current.Row[index];
+                // A column left out of the grouping set is NULL in this group.
+                return current.Ungrouped?.Contains(column) == true ? null : current.Row[index];
             }
         }
 
@@ -890,6 +902,23 @@ internal static class Evaluator
 
     private static object? EvalCall(Call call, EvalContext ctx)
     {
+        // GROUPING(a, b) is a bit mask: bit n is 1 when the n-th argument is left out of the current grouping set.
+        if (string.Equals(call.Name, "GROUPING", StringComparison.OrdinalIgnoreCase))
+        {
+            if (ctx.Group is null)
+            {
+                throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotSupported, "GROUPING is allowed only in an aggregate query.");
+            }
+
+            long mask = 0;
+            foreach (var argument in call.Args)
+            {
+                mask = mask * 2 + (ctx.Ungrouped?.Contains(argument) == true ? 1 : 0);
+            }
+
+            return mask;
+        }
+
         if (IsAggregate(call))
         {
             if (ctx.Group is null)
@@ -969,6 +998,11 @@ internal static class Evaluator
                 return args.Any(a => a is null) ? null : args.OrderByDescending(a => a, Comparer<object?>.Create((x, y) => SqlValue.Compare(x!, y!))).First();
 
             default:
+                if (ScalarFunctions.TryInvoke(call.Name, args, DialectScope.Current, out var scalar))
+                {
+                    return scalar;
+                }
+
                 throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotSupported, $"Unknown function {call.Name}.");
         }
     }
@@ -1020,31 +1054,142 @@ internal static class Evaluator
     private static object? Aggregate(Call call, EvalContext ctx)
     {
         var name = call.Name.ToUpperInvariant();
-        if (name == "COUNT" && call.Star)
+
+        // FILTER (WHERE ...) keeps only the rows of the group that satisfy the condition.
+        var rows = ctx.Group!;
+        if (call.Filter is not null)
         {
-            return (long)ctx.Group!.Count;
+            rows = rows.Where(row => Predicate(call.Filter, ctx.WithRow(row, group: null)) == true).ToList();
         }
 
-        var values = new List<object>();
-        foreach (var row in ctx.Group!)
+        if (name == "COUNT" && call.Star)
         {
-            var rowCtx = ctx.WithRow(row, group: null);
-            var value = Eval(call.Args[0], rowCtx);
-            if (value is not null)
+            return (long)rows.Count;
+        }
+
+        if (call.WithinGroup is not null)
+        {
+            return OrderedSetAggregate(name, call, rows, ctx);
+        }
+
+        // ARRAY_AGG and JSON_ARRAYAGG keep NULL values, as PostgreSQL does; the other aggregates skip them.
+        var keepNulls = name is "ARRAY_AGG" or "JSON_ARRAYAGG";
+        var values = new List<object>();
+        var nullable = new List<object?>();
+        foreach (var row in rows)
+        {
+            var value = Eval(call.Args[0], ctx.WithRow(row, group: null));
+            if (keepNulls)
+            {
+                nullable.Add(value);
+            }
+            else if (value is not null)
             {
                 values.Add(value);
             }
         }
 
-        // The separator is an argument of GROUP_CONCAT and STRING_AGG; it is the same for every row, so the first row's value is used.
-        var separator = ",";
-        if (call.Args.Count > 1 && ctx.Group!.Count > 0)
+        if (keepNulls)
         {
-            var separatorValue = Eval(call.Args[1], ctx.WithRow(ctx.Group[0], group: null));
+            return CollectAggregate(name, nullable, call.Distinct);
+        }
+
+        // The separator is an argument of GROUP_CONCAT, STRING_AGG and LISTAGG; it is the same for every row, so the first row's value is used.
+        var separator = ",";
+        if (call.Args.Count > 1 && rows.Count > 0)
+        {
+            var separatorValue = Eval(call.Args[1], ctx.WithRow(rows[0], group: null));
             separator = separatorValue is null ? null! : Text(separatorValue);
         }
 
         return Fold(name, values, call.Distinct, separator);
+    }
+
+    /// <summary>ARRAY_AGG (a PostgreSQL array) and JSON_ARRAYAGG (a JSON array) of the group's values, including NULLs; NULL for an empty group.</summary>
+    private static object? CollectAggregate(string name, List<object?> values, bool distinct)
+    {
+        if (distinct)
+        {
+            values = values.Distinct(new NullableKeyComparer()).ToList();
+        }
+
+        if (values.Count == 0)
+        {
+            return null;
+        }
+
+        return name == "ARRAY_AGG"
+            ? ArrayValues.Format(values)
+            : ScalarFunctions.TryInvoke("JSON_ARRAY", values.ToArray(), DialectScope.Current, out var json) ? json : null;
+    }
+
+    /// <summary>
+    /// An ordered-set aggregate: PERCENTILE_CONT, PERCENTILE_DISC and MODE, written with WITHIN GROUP (ORDER BY expr). The
+    /// values are sorted by the ORDER BY expression; NULLs are skipped.
+    /// </summary>
+    private static object? OrderedSetAggregate(string name, Call call, IReadOnlyList<object?[]> rows, EvalContext ctx)
+    {
+        if (call.WithinGroup!.Count != 1)
+        {
+            throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotSupported, $"{name} takes one ORDER BY expression.");
+        }
+
+        var order = call.WithinGroup[0];
+        var sorted = rows
+            .Select(row => Eval(order.Expr, ctx.WithRow(row, group: null)))
+            .Where(value => value is not null)
+            .Select(value => value!)
+            .ToList();
+        sorted.Sort((a, b) => SqlValue.Compare(a, b));
+        if (order.Descending)
+        {
+            sorted.Reverse();
+        }
+
+        if (name == "MODE")
+        {
+            if (sorted.Count == 0)
+            {
+                return null;
+            }
+
+            // The most frequent value; on a tie, the one that sorts first.
+            return sorted
+                .GroupBy(value => value, KeyEqualityComparer.Instance)
+                .OrderByDescending(group => group.Count())
+                .First().Key;
+        }
+
+        if (call.Args.Count != 1)
+        {
+            throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotSupported, $"{name} takes one fraction argument.");
+        }
+
+        var fractionValue = rows.Count > 0 ? Eval(call.Args[0], ctx.WithRow(rows[0], group: null)) : null;
+        if (fractionValue is null || sorted.Count == 0)
+        {
+            return null;
+        }
+
+        var fraction = SqlValue.ToDouble(ToNumber(fractionValue));
+        if (fraction < 0 || fraction > 1)
+        {
+            throw new RelationalInMemoryException(RelationalInMemoryErrorCode.InvalidValue, "percentile value must be between 0 and 1.");
+        }
+
+        if (name == "PERCENTILE_DISC")
+        {
+            var index = (int)Math.Max(0, Math.Ceiling(fraction * sorted.Count) - 1);
+            return sorted[index];
+        }
+
+        // PERCENTILE_CONT interpolates linearly between the two values around the position.
+        var position = fraction * (sorted.Count - 1);
+        var lower = (int)Math.Floor(position);
+        var upper = (int)Math.Ceiling(position);
+        var low = SqlValue.ToDouble(ToNumber(sorted[lower]));
+        var high = SqlValue.ToDouble(ToNumber(sorted[upper]));
+        return low + (position - lower) * (high - low);
     }
 
     /// <summary>Folds the non-NULL values of an aggregate. GROUP BY aggregates and window aggregates both use it.</summary>
@@ -1078,7 +1223,37 @@ internal static class Evaluator
 
             case "GROUP_CONCAT":
             case "STRING_AGG":
+            case "LISTAGG":
                 return values.Count == 0 || separator is null ? null : string.Join(separator, values.Select(Text));
+
+            case "STDDEV":
+            case "STDDEV_SAMP":
+            case "VARIANCE":
+            case "VAR_SAMP":
+            case "STDDEV_POP":
+            case "VAR_POP":
+            {
+                // The sample forms need two values; the population forms need one.
+                var population = name.EndsWith("_POP", StringComparison.Ordinal);
+                var count = values.Count;
+                if (count == 0 || (!population && count < 2))
+                {
+                    return null;
+                }
+
+                var numbers = values.Select(v => SqlValue.ToDouble(ToNumber(v))).ToList();
+                var mean = numbers.Average();
+                var squares = numbers.Sum(x => (x - mean) * (x - mean));
+                var variance = squares / (population ? count : count - 1);
+                return name.StartsWith("STDDEV", StringComparison.Ordinal) ? Math.Sqrt(variance) : variance;
+            }
+
+            case "BOOL_AND":
+            case "EVERY":
+                return values.Count == 0 ? null : Bool(values.All(v => SqlValue.Truth(v) == true));
+
+            case "BOOL_OR":
+                return values.Count == 0 ? null : Bool(values.Any(v => SqlValue.Truth(v) == true));
 
             default:
                 throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotSupported, $"Unknown aggregate {name}.");
@@ -1155,6 +1330,14 @@ internal static class Evaluator
     };
 
     private static object Bool(bool value) => value ? 1L : 0L;
+}
+
+/// <summary>Equality of stored values that treats two NULLs as equal, for DISTINCT in aggregates that keep NULLs.</summary>
+internal sealed class NullableKeyComparer : IEqualityComparer<object?>
+{
+    public new bool Equals(object? x, object? y) => SqlValue.KeyEquals(x, y);
+
+    public int GetHashCode(object? obj) => obj is null ? 0 : SqlValue.KeyHash(obj);
 }
 
 /// <summary>Equality used for DISTINCT over stored values.</summary>
