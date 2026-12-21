@@ -27,9 +27,10 @@ internal sealed class Executor : ISubqueryRunner
         InsertStmt insert => Insert(insert),
         UpdateStmt update => Update(update),
         DeleteStmt delete => Delete(delete),
-        CreateTableStmt create => CreateTable(create.Definition),
+        CreateTableStmt create => CreateTable(create),
         CreateIndexStmt index => CreateIndex(index),
         DropTableStmt drop => DropTable(drop),
+        DropIndexStmt dropIndex => DropIndex(dropIndex),
         PragmaStmt pragma => Pragma(pragma),
         _ => throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotSupported, "Statement not supported here."),
     };
@@ -583,18 +584,35 @@ internal sealed class Executor : ISubqueryRunner
 
     // ---- DDL and PRAGMA ----
 
-    private QueryResult CreateTable(TableDef def)
+    private QueryResult CreateTable(CreateTableStmt s)
     {
-        _catalog.Add(new TableData(def));
+        if (_catalog.Contains(s.Definition.Name))
+        {
+            if (s.IfNotExists)
+            {
+                return QueryResult.Empty();
+            }
+
+            throw new RelationalInMemoryException(
+                RelationalInMemoryErrorCode.NotSupported,
+                $"Table {s.Definition.Name} already exists.");
+        }
+
+        var definition = Validate(s.Definition);
+        _catalog.Add(new TableData(definition));
         return QueryResult.Empty();
     }
 
     private QueryResult CreateIndex(CreateIndexStmt s)
     {
         var current = _catalog.Get(s.Table);
-        if (current.Def.Indexes.Any(i => string.Equals(i.Name, s.Definition.Name, StringComparison.OrdinalIgnoreCase))
-            || _catalog.Tables.Any(t => t.Def.Indexes.Any(i => string.Equals(i.Name, s.Definition.Name, StringComparison.OrdinalIgnoreCase))))
+        if (IndexNameTaken(s.Definition.Name))
         {
+            if (s.IfNotExists)
+            {
+                return QueryResult.Empty();
+            }
+
             throw new RelationalInMemoryException(
                 RelationalInMemoryErrorCode.NotSupported,
                 $"Index {s.Definition.Name} already exists.");
@@ -630,8 +648,134 @@ internal sealed class Executor : ISubqueryRunner
             throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotFound, $"No such table: {s.Table}.");
         }
 
+        // With enforcement on, a table whose rows are still referenced cannot go. Cascades are not run for a drop.
+        if (_foreignKeys)
+        {
+            var referencing = _catalog.Tables.FirstOrDefault(t =>
+                !string.Equals(t.Def.Name, s.Table, StringComparison.OrdinalIgnoreCase)
+                && t.Rows.Count > 0
+                && t.Def.ForeignKeys.Any(fk => string.Equals(fk.PrincipalTable, s.Table, StringComparison.OrdinalIgnoreCase)));
+            if (referencing is not null)
+            {
+                throw new RelationalInMemoryException(
+                    RelationalInMemoryErrorCode.ForeignKeyViolation,
+                    $"Cannot drop {s.Table}: rows in {referencing.Def.Name} still reference it.");
+            }
+        }
+
         _catalog.Remove(s.Table);
         return QueryResult.Empty();
+    }
+
+    private QueryResult DropIndex(DropIndexStmt s)
+    {
+        var owner = _catalog.Tables
+            .Select(t => (Table: t, Index: t.Def.Indexes.FirstOrDefault(i => string.Equals(i.Name, s.Name, StringComparison.OrdinalIgnoreCase))))
+            .FirstOrDefault(pair => pair.Index is not null);
+        if (owner.Index is null)
+        {
+            if (s.IfExists)
+            {
+                return QueryResult.Empty();
+            }
+
+            throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotFound, $"No such index: {s.Name}.");
+        }
+
+        var def = owner.Table.Def;
+        var definition = new TableDef(
+            def.Name,
+            def.Columns,
+            def.PrimaryKey,
+            def.ForeignKeys,
+            def.Checks,
+            def.Indexes.Where(i => !ReferenceEquals(i, owner.Index)).ToList());
+
+        _catalog.Replace(owner.Table.WithDefinition(definition));
+        return QueryResult.Empty();
+    }
+
+    /// <summary>True when the name is already used by an index, or by a table, in this catalog.</summary>
+    private bool IndexNameTaken(string name) =>
+        _catalog.Contains(name)
+        || _catalog.Tables.Any(t => t.Def.Indexes.Any(i => string.Equals(i.Name, name, StringComparison.OrdinalIgnoreCase)));
+
+    /// <summary>
+    /// Checks a new table's keys and indexes against its own columns, and its foreign keys against the principal tables
+    /// that exist. A foreign key without a column list takes its principal's primary key. Returns the definition to store.
+    /// </summary>
+    private TableDef Validate(TableDef def)
+    {
+        if (def.PrimaryKey is not null)
+        {
+            RequireColumns(def, def.PrimaryKey);
+        }
+
+        var seenIndexNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var index in def.Indexes)
+        {
+            RequireColumns(def, index.Columns);
+            if (!seenIndexNames.Add(index.Name) || IndexNameTaken(index.Name))
+            {
+                throw new RelationalInMemoryException(
+                    RelationalInMemoryErrorCode.NotSupported,
+                    $"Index {index.Name} already exists.");
+            }
+        }
+
+        var foreignKeys = new List<ForeignKeyDef>();
+        foreach (var fk in def.ForeignKeys)
+        {
+            RequireColumns(def, fk.Columns);
+            var principal = string.Equals(fk.PrincipalTable, def.Name, StringComparison.OrdinalIgnoreCase)
+                ? def
+                : _catalog.Find(fk.PrincipalTable)?.Def;
+
+            var principalColumns = fk.PrincipalColumns;
+            if (principalColumns.Length == 0)
+            {
+                if (principal is null)
+                {
+                    throw new RelationalInMemoryException(
+                        RelationalInMemoryErrorCode.NotFound,
+                        $"No such table: {fk.PrincipalTable}.");
+                }
+
+                principalColumns = principal.PrimaryKey
+                    ?? throw new RelationalInMemoryException(
+                        RelationalInMemoryErrorCode.InvalidValue,
+                        $"Table {fk.PrincipalTable} has no primary key to reference.");
+            }
+
+            if (principalColumns.Length != fk.Columns.Length)
+            {
+                throw new RelationalInMemoryException(
+                    RelationalInMemoryErrorCode.InvalidValue,
+                    $"Foreign key on {def.Name} has {fk.Columns.Length} column(s) but references {principalColumns.Length}.");
+            }
+
+            if (principal is not null)
+            {
+                RequireColumns(principal, principalColumns);
+            }
+
+            foreignKeys.Add(fk with { PrincipalColumns = principalColumns });
+        }
+
+        return new TableDef(def.Name, def.Columns, def.PrimaryKey, foreignKeys, def.Checks, def.Indexes);
+    }
+
+    private static void RequireColumns(TableDef table, IEnumerable<string> names)
+    {
+        foreach (var name in names)
+        {
+            if (table.ColumnIndex(name) < 0)
+            {
+                throw new RelationalInMemoryException(
+                    RelationalInMemoryErrorCode.NotFound,
+                    $"No such column: {table.Name}.{name}.");
+            }
+        }
     }
 
     /// <summary>The schema pragmas: table_info, index_list and foreign_key_list, with the column names SQLite uses.</summary>
