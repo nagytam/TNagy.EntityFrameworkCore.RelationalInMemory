@@ -151,14 +151,25 @@ through arithmetic, bitwise and concatenation operators.
 | `[NOT] SIMILAR TO` | SQL regular expression, matched against the whole value | PostgreSQL |
 | `op ANY`, `SOME`, `ALL (subquery)` | Quantified comparison; an empty subquery gives FALSE for ANY and TRUE for ALL | all |
 | `[NOT] EXISTS (subquery)`, `CASE`, `CAST` | As documented for each dialect's type names | all |
+| `expr COLLATE name`, and `COLLATE name` in a column definition | Sets the case rule of text comparisons, `BETWEEN`, `IN`, `LIKE`, `ANY`/`ALL` and `ORDER BY`. `_CI`, `_AI_CI`, `NOCASE` ignore case; `_CS`, `_BIN`, `BINARY`, `C`, `POSIX` do not. Other names use the dialect's default | all |
+| `#` | Bitwise XOR | PostgreSQL |
+| `&&` | Array overlap | PostgreSQL; in MySQL and MariaDB it is logical AND |
+| `->`, `->>`, `#>`, `#>>` | JSON element by key or index (`->`, `->>` as text), or by path (`#>`, `#>>`). JSON null and a missing element are SQL NULL | PostgreSQL. In MySQL and MariaDB a string starting `$` is a JSON path, such as `'$.a[0]'` |
+| `@>`, `<@`, `?`, `?|`, `?&` | Containment and key existence. JSON when either operand is a JSON document, otherwise arrays | PostgreSQL |
+| `ARRAY[...]`, `array[i]`, `type[]` | Array constructor; 1-based subscript, NULL out of range. An array is stored as its literal, such as `{1,2}`, in a column declared `type[]` | PostgreSQL |
+| `ANY`/`ALL` over an array | `value op ANY (array)` | PostgreSQL |
+| `||` on arrays | Joins arrays when an operand is written as `ARRAY[...]` or cast to an array type; otherwise text concatenation | PostgreSQL |
+| `(a, b) OVERLAPS (c, d)` | Overlap of half-open periods; a period whose start equals its end is an instant. Periods given end-first are swapped | PostgreSQL, SQL standard |
+| `::type`, `CAST(x AS JSON)` | Cast; a JSON cast normalises the text and rejects malformed JSON | all |
 
 Operators are accepted in every dialect even where another dialect would reject them, so a query written for one
 dialect runs against the engine; the table names the dialect that defines each spelling. Operator precedence follows
 PostgreSQL: `||` and the bitwise operators bind looser than `+` and `-`, which bind looser than `*`, `/` and `%`, which
 bind looser than unary operators and `::`. Comparison operators bind looser than all of these.
 
-Not emulated: `COLLATE`, `&&`, the JSON and array operators (`->`, `@>`, `?`), the PostgreSQL power operator `^`
-(`^` is XOR here), and `OVERLAPS`.
+Not emulated: the PostgreSQL power operator `^` (`^` is XOR here); arrays and JSON are recognised by their text form and by
+their `ARRAY[...]`, cast or JSON syntax, so a plain text column that holds `{a,b}` is compared as text unless the
+expression is an array operator; EF Core mapping of array and JSON properties; collation rules beyond the case rule.
 
 ## Backup and restore
 

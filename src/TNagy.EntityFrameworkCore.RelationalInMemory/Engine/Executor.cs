@@ -118,12 +118,13 @@ internal sealed class Executor : ISubqueryRunner
         if (s.OrderBy.Count > 0)
         {
             var descending = s.OrderBy.Select(o => o.Descending).ToArray();
+            var ignoreCase = s.OrderBy.Select(o => Evaluator.CollationOf(o.Expr, baseContext)).ToArray();
             var indexed = outputs.Select((o, i) => (o, i)).ToList();
             indexed.Sort((x, y) =>
             {
                 for (var k = 0; k < descending.Length; k++)
                 {
-                    var c = CompareNullsFirst(x.o.Keys[k], y.o.Keys[k]);
+                    var c = CompareNullsFirst(x.o.Keys[k], y.o.Keys[k], ignoreCase[k]);
                     if (c != 0)
                     {
                         return descending[k] ? -c : c;
@@ -148,7 +149,7 @@ internal sealed class Executor : ISubqueryRunner
         return value is null ? long.MaxValue : (long)SqlValue.ToDouble(Evaluator.ToNumber(value));
     }
 
-    private static int CompareNullsFirst(object? a, object? b)
+    private static int CompareNullsFirst(object? a, object? b, bool? ignoreCase = null)
     {
         if (a is null || b is null)
         {
@@ -162,7 +163,7 @@ internal sealed class Executor : ISubqueryRunner
             return (a is null) == nullIsLowest ? -1 : 1;
         }
 
-        return SqlValue.Compare(a, b);
+        return SqlValue.Compare(a, b, ignoreCase);
     }
 
     private IEnumerable<List<object?[]>> Groups(SelectStmt s, List<object?[]> rows, EvalContext baseContext)
@@ -300,7 +301,7 @@ internal sealed class Executor : ISubqueryRunner
         }
 
         var table = _catalog.Get(source.Table!);
-        var scope = new Scope(table.Def.Columns.Select(c => new ScopeColumn(source.Alias, c.Name)).ToList());
+        var scope = new Scope(table.Def.Columns.Select(c => new ScopeColumn(source.Alias, c.Name, c.Collation)).ToList());
         var rows = table.Rows.OrderBy(kv => kv.Key).Select(kv => kv.Value).ToList();
         return (scope, rows);
     }

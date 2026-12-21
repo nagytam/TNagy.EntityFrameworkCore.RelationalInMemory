@@ -24,9 +24,9 @@ internal readonly record struct Token(TokenKind Kind, string Text, object? Value
 /// </summary>
 internal sealed class Lexer
 {
-    private static readonly string[] ThreeCharSymbols = ["<=>", "!~*"];
+    private static readonly string[] ThreeCharSymbols = ["<=>", "!~*", "->>", "#>>"];
 
-    private static readonly string[] TwoCharSymbols = ["<=", ">=", "<>", "!=", "==", "||", "::", "<<", ">>", "!~", "~*"];
+    private static readonly string[] TwoCharSymbols = ["<=", ">=", "<>", "!=", "==", "||", "::", "<<", ">>", "!~", "~*", "&&", "->", "@>", "<@", "?|", "?&", "#>"];
 
     private readonly string _sql;
     private readonly RelationalInMemoryCompatibility _compatibility;
@@ -164,7 +164,7 @@ internal sealed class Lexer
             }
         }
 
-        if ("()+-*/%=<>,.;|&^~!".Contains(c))
+        if ("()+-*/%=<>,.;|&^~!#?[]".Contains(c))
         {
             _pos++;
             return new Token(TokenKind.Symbol, c.ToString(), null, start, _pos);

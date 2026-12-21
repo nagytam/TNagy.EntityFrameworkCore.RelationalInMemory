@@ -672,6 +672,7 @@ internal sealed class Parser
         var isPrimaryKey = false;
         Expr? defaultExpr = null;
         string? defaultSql = null;
+        string? collation = null;
         while (true)
         {
             string? constraintName = null;
@@ -733,6 +734,10 @@ internal sealed class Parser
             {
                 parts.ForeignKeys.Add(References([name]));
             }
+            else if (AcceptWord("COLLATE"))
+            {
+                collation = Identifier();
+            }
             else if (AcceptWord("DEFAULT"))
             {
                 // The text is kept as written, so a backup can write the default back out unchanged.
@@ -784,6 +789,7 @@ internal sealed class Parser
         {
             Default = defaultExpr,
             DefaultSql = defaultSql,
+            Collation = collation,
         });
     }
 
@@ -827,6 +833,12 @@ internal sealed class Parser
             text += "(" + string.Join(", ", args) + ")";
         }
 
+        while (AcceptSymbol("["))
+        {
+            ExpectSymbol("]");
+            text += "[]";
+        }
+
         // Qualifiers that follow the size: TIMESTAMP(6) WITH TIME ZONE, CHAR(36) FOR BIT DATA, INT(10) UNSIGNED.
         while (Peek().Kind == TokenKind.Word && TypeQualifiers.Contains(Peek().Text))
         {
@@ -845,7 +857,7 @@ internal sealed class Parser
     private bool IsColumnConstraintWord() =>
         IsWord("NOT") || IsWord("NULL") || IsWord("PRIMARY") || IsWord("CHECK") || IsWord("CONSTRAINT")
         || IsWord("UNIQUE") || IsWord("REFERENCES") || IsWord("DEFAULT") || IsWord("IDENTITY")
-        || IsWord("AUTO_INCREMENT") || IsWord("AUTOINCREMENT") || IsWord("GENERATED");
+        || IsWord("AUTO_INCREMENT") || IsWord("AUTOINCREMENT") || IsWord("GENERATED") || IsWord("COLLATE");
 
     /// <summary>Skips a parenthesised option list, if one follows.</summary>
     private void SkipParenthesized()
@@ -1155,6 +1167,12 @@ internal sealed class Parser
                 continue;
             }
 
+            if (AcceptWord("OVERLAPS"))
+            {
+                left = new BinaryOp("OVERLAPS", left, Other());
+                continue;
+            }
+
             if (negatedForm)
             {
                 throw Error("Expected IN, BETWEEN or a pattern operator after NOT");
@@ -1178,13 +1196,23 @@ internal sealed class Parser
                 }
 
                 var normalized = op switch { "==" => "=", "!=" => "<>", _ => op };
-                if ((IsWord("ANY") || IsWord("SOME") || IsWord("ALL")) && IsSymbol("(", 1) && IsWord("SELECT", 2))
+                if ((IsWord("ANY") || IsWord("SOME") || IsWord("ALL")) && IsSymbol("(", 1))
                 {
                     var all = Advance().Text.Equals("ALL", StringComparison.OrdinalIgnoreCase);
                     ExpectSymbol("(");
-                    var select = Select();
-                    ExpectSymbol(")");
-                    left = new Quantified(left, normalized, all, select);
+                    if (IsWord("SELECT"))
+                    {
+                        var select = Select();
+                        ExpectSymbol(")");
+                        left = new Quantified(left, normalized, all, select, null);
+                    }
+                    else
+                    {
+                        var array = Expression();
+                        ExpectSymbol(")");
+                        left = new Quantified(left, normalized, all, null, array);
+                    }
+
                     continue;
                 }
 
@@ -1268,11 +1296,17 @@ internal sealed class Parser
         return new InExpr(operand, items, null, negated);
     }
 
+    /// <summary>The operators that bind between comparisons and +/-: concatenation, bitwise, array and JSON operators.</summary>
+    private static readonly HashSet<string> OtherOperators =
+    [
+        "||", "|", "&", "^", "#", "<<", ">>", "&&", "->", "->>", "#>", "#>>", "@>", "<@", "?", "?|", "?&",
+    ];
+
     /// <summary>Concatenation and bitwise operators: looser than + and -, tighter than comparisons (PostgreSQL order).</summary>
     private Expr Other()
     {
         var left = Additive();
-        while (IsSymbol("||") || IsSymbol("|") || IsSymbol("&") || IsSymbol("^") || IsSymbol("<<") || IsSymbol(">>"))
+        while (Peek().Kind == TokenKind.Symbol && OtherOperators.Contains(Peek().Text))
         {
             var op = Advance().Text;
             left = new BinaryOp(op, left, Additive());
@@ -1335,12 +1369,27 @@ internal sealed class Parser
     private Expr Postfix()
     {
         var expr = Primary();
-        while (AcceptSymbol("::"))
+        while (true)
         {
-            expr = new CastExpr(expr, TypeName());
+            if (AcceptSymbol("::"))
+            {
+                expr = new CastExpr(expr, TypeName());
+            }
+            else if (AcceptSymbol("["))
+            {
+                var index = Expression();
+                ExpectSymbol("]");
+                expr = new SubscriptExpr(expr, index);
+            }
+            else if (AcceptWord("COLLATE"))
+            {
+                expr = new CollateExpr(expr, Identifier());
+            }
+            else
+            {
+                return expr;
+            }
         }
-
-        return expr;
     }
 
     private Expr Primary()
@@ -1374,6 +1423,18 @@ internal sealed class Parser
                 }
 
                 var inner = Expression();
+                if (AcceptSymbol(","))
+                {
+                    var items = new List<Expr> { inner, Expression() };
+                    while (AcceptSymbol(","))
+                    {
+                        items.Add(Expression());
+                    }
+
+                    ExpectSymbol(")");
+                    return new RowExpr(items);
+                }
+
                 ExpectSymbol(")");
                 return inner;
 
@@ -1396,6 +1457,23 @@ internal sealed class Parser
             case "NULL":
                 _index++;
                 return new Literal(null);
+
+            case "ARRAY" when IsSymbol("[", 1):
+            {
+                _index += 2;
+                var items = new List<Expr>();
+                if (!IsSymbol("]"))
+                {
+                    items.Add(Expression());
+                    while (AcceptSymbol(","))
+                    {
+                        items.Add(Expression());
+                    }
+                }
+
+                ExpectSymbol("]");
+                return new ArrayExpr(items);
+            }
 
             case "TRUE":
                 _index++;
