@@ -11,8 +11,11 @@
 
   <!-- NuGet package metadata -->
   <PropertyGroup>
+    <!-- BuildNumber is GITHUB_RUN_NUMBER on GitHub Actions; 0 for local builds. -->
+    <BuildNumber Condition="'$(BuildNumber)' == '' And '$(GITHUB_RUN_NUMBER)' != ''">$(GITHUB_RUN_NUMBER)</BuildNumber>
+    <BuildNumber Condition="'$(BuildNumber)' == ''">0</BuildNumber>
     <PackageId>TNagy.EntityFrameworkCore.RelationalInMemory</PackageId>
-    <Version>1.0.0</Version>
+    <Version>0.0.0.$(BuildNumber)</Version>
     <Authors>Tamas Nagy</Authors>
     <Description>An in-memory Entity Framework Core relational provider that keeps relational integrity: foreign keys, unique and check constraints, NOT NULL and transactions.</Description>
     <PackageTags>entityframeworkcore;efcore;in-memory;relational;sqlite;testing;foreign-key</PackageTags>
