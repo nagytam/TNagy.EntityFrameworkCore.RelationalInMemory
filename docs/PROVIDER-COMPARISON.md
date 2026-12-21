@@ -19,6 +19,8 @@ EF Core InMemory (11.0.1) were recorded by the `InMemoryOutcomes_AreRecorded` te
 | 8 | Savepoint rollback keeps earlier work | passes | fails | InMemory does not support savepoints. |
 | 9 | Bulk ExecuteDelete is rolled back in a transaction | passes | fails | InMemory does not support `ExecuteDelete` in a transaction. |
 | 10 | `PRAGMA foreign_key_check` reports orphan rows | passes | fails | InMemory cannot run raw SQL. |
+| 13 | Duplicate primary key via raw SQL is rejected | passes | fails | InMemory cannot run raw SQL, so the database never sees the duplicate key. |
+| 14 | Duplicate primary key across contexts is rejected | passes | fails | InMemory throws `ArgumentException` ("An item with the same key has already been added") instead of a `DbUpdateException`. The key is rejected in both providers, but only this provider reports it as a database error. |
 
 ## Scenarios that pass on both providers
 
@@ -32,6 +34,10 @@ These are kept as a control: they show that the comparison fails only where InMe
 ## Reading the results
 
 - A failure on InMemory means the behaviour is missing or different there, not that the test is wrong.
-- Scenarios 5, 6 and 10 need raw SQL, which only this provider supports.
+- Scenarios 5, 6, 10 and 13 need raw SQL, which only this provider supports.
+- Scenario 14 is a subtle one. Both providers refuse the duplicate key, so a test that only checks for an
+  exception passes on both. A test that asserts the database error type or code fails on InMemory.
+- The features that are not in this table (unique and filtered indexes, composite foreign keys, foreign keys to
+  alternate keys) are listed with their tests in [DATABASE-FEATURES.md](DATABASE-FEATURES.md).
 - Scenarios 2, 7 and 9 depend on transactions. An agent or CI job that relies on rollback passes here
   and gets a false green on InMemory.

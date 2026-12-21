@@ -1,8 +1,10 @@
 # TNagy.EntityFrameworkCore.RelationalInMemory
 
 An in-memory Entity Framework Core relational provider that keeps relational integrity.
-Unlike the EF Core InMemory provider, it enforces foreign keys, unique and check constraints,
-NOT NULL, and transactions.
+Unlike the EF Core InMemory provider, it enforces primary keys, foreign keys (single, composite,
+self-referencing and to alternate keys), unique, filtered and composite indexes, check constraints,
+NOT NULL, and transactions with savepoints. Every rule is checked by the database engine, so a test
+that passes here fails the same way it would against a real relational database.
 
 ## Usage
 
@@ -31,12 +33,32 @@ The provider runs on the SQLite storage engine in shared-cache, in-memory mode. 
 `PRAGMA foreign_keys` for every connection, so constraint violations raise `DbUpdateException`
 with the underlying SQLite error.
 
+## Supported features
+
+| Area | What works |
+|------|-----------|
+| Primary keys | Integer keys with `AUTOINCREMENT` (a deleted id is not reused), string keys, composite keys |
+| Foreign keys | Single and composite keys, self-referencing keys, foreign keys to alternate keys, cascade, restrict and set-null actions, `PRAGMA foreign_key_check` |
+| Indexes | Unique, non-unique, composite and filtered (partial) indexes; the query planner uses them; EF creates indexes on foreign key columns |
+| Other constraints | Unique alternate keys, check constraints, NOT NULL |
+| Transactions | Commit and rollback, atomic `SaveChanges`, savepoints, `ReadUncommitted` and `Serializable` isolation |
+| Backup | XML backup and restore that keeps the schema, indexes, keys and id counters |
+
+The complete list, with the test that covers each behaviour, is in
+[docs/DATABASE-FEATURES.md](docs/DATABASE-FEATURES.md).
+
 ## Limitations
 
 - Queries and SQL dialect follow SQLite, so results can differ from SQL Server or PostgreSQL.
   For example, `=` on strings is case-sensitive for all characters (SQLite's default BINARY collation),
   while `LIKE` is case-insensitive for ASCII only.
 - Data lives in process memory only.
+- Snapshot isolation is not supported (`BeginTransaction(IsolationLevel.Snapshot)` throws `ArgumentException`).
+- Writers that share a database are serialised by SQLite's shared-cache table locks. A second writer waits about
+  30 seconds, then fails with SQLite code 262 (`SQLITE_LOCKED_SHAREDCACHE`). Do not expect parallel writes to one
+  database to succeed. Give each parallel test its own database name.
+- `PRAGMA read_uncommitted` lets a `ReadUncommitted` transaction read rows another open transaction has not
+  committed. Use it only where a dirty read is wanted.
 
 ## Why use this provider instead of the EF Core InMemory provider?
 
@@ -77,8 +99,13 @@ weakens that signal in four ways:
 4. **Fast feedback without infrastructure.** No Docker, no database server and no network. An agent
    can run the full suite in its own sandbox after every edit, which keeps the feedback loop short.
 
-Ten of the scenarios in [`docs/PROVIDER-COMPARISON.md`](docs/PROVIDER-COMPARISON.md) pass here and
-fail on the InMemory provider, including the constraint, transaction and raw SQL cases.
+Twelve of the scenarios in [`docs/PROVIDER-COMPARISON.md`](docs/PROVIDER-COMPARISON.md) pass here and
+fail on the InMemory provider, including the constraint, transaction, primary key and raw SQL cases.
+
+The InMemory provider does not check unique indexes or foreign keys at all, so a unique index, a filtered
+unique index or a foreign key to an alternate key is simply not checked there (see scenarios 1 and 3).
+Here each of them is enforced, and the schema can be inspected with `pragma_index_list`,
+`pragma_foreign_key_list` and `EXPLAIN QUERY PLAN`.
 
 ### Use it for
 
@@ -111,8 +138,9 @@ fresh.Database.RestoreFromXml("fixture.xml");
 
 Streams work as well: `BackupToXml(Stream)` and `RestoreFromXml(Stream)`.
 
-**What is stored.** The file records the schema (the `CREATE` statements of every table and index) and
-each row, with a type for every value. Integers, reals, text, blobs and NULLs round-trip exactly.
+**What is stored.** The file records the schema (the `CREATE` statements of every table and index),
+each row with a type for every value, and the `AUTOINCREMENT` counters, so an id that was deleted before
+the backup is not handed out again after a restore. Integers, reals, text, blobs and NULLs round-trip exactly.
 Text that XML cannot carry unchanged, such as control characters, carriage returns, or unpaired
 surrogates, is base64-encoded, so those values also round-trip.
 

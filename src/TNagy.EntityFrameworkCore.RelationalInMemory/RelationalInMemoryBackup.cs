@@ -21,12 +21,14 @@ namespace TNagy.EntityFrameworkCore.RelationalInMemory;
 /// </code>
 /// Text that XML cannot carry unchanged (control characters, carriage returns, which XML parsers normalise,
 /// and unpaired surrogates) is stored base64-encoded as <c>textb64</c>. A column with a NULL value has
-/// <c>null="true"</c> and no content.
+/// <c>null="true"</c> and no content. The AUTOINCREMENT counters are stored as the <c>sqlite_sequence</c> table,
+/// written after every user table and restored after the rows.
 /// </remarks>
 internal static class RelationalInMemoryBackup
 {
     internal const string FormatVersion = "1";
     private const string RootElement = "RelationalInMemoryBackup";
+    private const string SequenceTable = "sqlite_sequence";
 
     internal static void Backup(DbConnection connection, Stream destination, Func<DbTransaction> transaction)
     {
@@ -62,32 +64,44 @@ internal static class RelationalInMemoryBackup
 
         foreach (var table in objects.Where(o => (string)o[0] == "table").Select(o => (string)o[1]))
         {
-            writer.WriteStartElement("Table");
-            writer.WriteAttributeString("name", table);
+            WriteTable(writer, connection, tx, table);
+        }
 
-            var columns = Query(connection, tx, $"PRAGMA table_info({Quote(table)})").Select(c => (string)c[1]).ToList();
-            using var command = connection.CreateCommand();
-            command.Transaction = tx;
-            command.CommandText = $"SELECT * FROM {Quote(table)}";
-            using (var reader = command.ExecuteReader())
-            {
-                while (reader.Read())
-                {
-                    writer.WriteStartElement("Row");
-                    for (var i = 0; i < columns.Count; i++)
-                    {
-                        WriteColumn(writer, columns[i], reader, i);
-                    }
-
-                    writer.WriteEndElement();
-                }
-            }
-
-            writer.WriteEndElement();
+        // AUTOINCREMENT counters live in sqlite_sequence. It is written last, so that restoring it after the rows
+        // keeps ids that were deleted before the backup from being handed out again.
+        if (TableExists(connection, tx, SequenceTable))
+        {
+            WriteTable(writer, connection, tx, SequenceTable);
         }
 
         writer.WriteEndElement();
         writer.WriteEndDocument();
+    }
+
+    private static void WriteTable(XmlWriter writer, DbConnection connection, DbTransaction tx, string table)
+    {
+        writer.WriteStartElement("Table");
+        writer.WriteAttributeString("name", table);
+
+        var columns = Query(connection, tx, $"PRAGMA table_info({Quote(table)})").Select(c => (string)c[1]).ToList();
+        using var command = connection.CreateCommand();
+        command.Transaction = tx;
+        command.CommandText = $"SELECT * FROM {Quote(table)}";
+        using (var reader = command.ExecuteReader())
+        {
+            while (reader.Read())
+            {
+                writer.WriteStartElement("Row");
+                for (var i = 0; i < columns.Count; i++)
+                {
+                    WriteColumn(writer, columns[i], reader, i);
+                }
+
+                writer.WriteEndElement();
+            }
+        }
+
+        writer.WriteEndElement();
     }
 
     internal static void Restore(DbConnection connection, Stream source, Func<IDbContextTransaction> beginTransaction)
@@ -128,8 +142,8 @@ internal static class RelationalInMemoryBackup
                 switch (reader.LocalName)
                 {
                     case "Object":
-                        var type = reader.GetAttribute("type");
-                        var name = reader.GetAttribute("name");
+                        var type = reader.GetAttribute("type") ?? throw new InvalidDataException("A schema object has no type.");
+                        var name = reader.GetAttribute("name") ?? throw new InvalidDataException("A schema object has no name.");
                         var sql = reader.ReadElementContentAsString();
                         CreateObjectIfMissing(connection, tx, type, name, sql);
                         break;
@@ -141,7 +155,21 @@ internal static class RelationalInMemoryBackup
                             cleared = true;
                         }
 
-                        ReadTable(reader, connection, tx, reader.GetAttribute("name")!);
+                        var table = reader.GetAttribute("name") ?? throw new InvalidDataException("A table has no name.");
+                        if (table == SequenceTable)
+                        {
+                            // The sequence exists only if the target has an AUTOINCREMENT table. Otherwise there is nothing to restore.
+                            if (!TableExists(connection, tx, SequenceTable))
+                            {
+                                reader.Skip();
+                                break;
+                            }
+
+                            // Inserting rows has already moved the counters up. Replace them with the backed-up values.
+                            ExecuteNonQuery(connection, tx, $"DELETE FROM {Quote(SequenceTable)}");
+                        }
+
+                        ReadTable(reader, connection, tx, table);
                         break;
                 }
             }
@@ -346,10 +374,7 @@ internal static class RelationalInMemoryBackup
             return;
         }
 
-        using var command = connection.CreateCommand();
-        command.Transaction = tx;
-        command.CommandText = sql;
-        command.ExecuteNonQuery();
+        ExecuteNonQuery(connection, tx, sql);
     }
 
     private static void ClearAllTables(DbConnection connection, DbTransaction tx)
@@ -359,11 +384,24 @@ internal static class RelationalInMemoryBackup
 
         foreach (var table in tables)
         {
-            using var command = connection.CreateCommand();
-            command.Transaction = tx;
-            command.CommandText = $"DELETE FROM {Quote(table)}";
-            command.ExecuteNonQuery();
+            ExecuteNonQuery(connection, tx, $"DELETE FROM {Quote(table)}");
         }
+
+        if (TableExists(connection, tx, SequenceTable))
+        {
+            ExecuteNonQuery(connection, tx, $"DELETE FROM {Quote(SequenceTable)}");
+        }
+    }
+
+    private static bool TableExists(DbConnection connection, DbTransaction tx, string table) =>
+        Query(connection, tx, $"SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '{table.Replace("'", "''")}'").Count > 0;
+
+    private static void ExecuteNonQuery(DbConnection connection, DbTransaction tx, string sql)
+    {
+        using var command = connection.CreateCommand();
+        command.Transaction = tx;
+        command.CommandText = sql;
+        command.ExecuteNonQuery();
     }
 
     private static List<object[]> Query(DbConnection connection, DbTransaction? tx, string sql)
