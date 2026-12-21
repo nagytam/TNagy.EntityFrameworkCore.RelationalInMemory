@@ -1,0 +1,39 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <RootNamespace>TNagy.EntityFrameworkCore.RelationalInMemory</RootNamespace>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+  </PropertyGroup>
+
+  <!-- NuGet package metadata -->
+  <PropertyGroup>
+    <PackageId>TNagy.EntityFrameworkCore.RelationalInMemory</PackageId>
+    <Version>1.0.0</Version>
+    <Authors>Tamas Nagy</Authors>
+    <Description>An in-memory Entity Framework Core relational provider that keeps relational integrity: foreign keys, unique and check constraints, NOT NULL and transactions.</Description>
+    <PackageTags>entityframeworkcore;efcore;in-memory;relational;sqlite;testing;foreign-key</PackageTags>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageProjectUrl>https://github.com/nagytam/TNagy.EntityFrameworkCore.RelationalInMemory</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/nagytam/TNagy.EntityFrameworkCore.RelationalInMemory</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+    <PublishRepositoryUrl>true</PublishRepositoryUrl>
+    <EmbedUntrackedSources>true</EmbedUntrackedSources>
+    <ContinuousIntegrationBuild Condition="'$(GITHUB_ACTIONS)' == 'true'">true</ContinuousIntegrationBuild>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="../../README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.EntityFrameworkCore.Sqlite" Version="11.0.1" />
+  </ItemGroup>
+
+</Project>
