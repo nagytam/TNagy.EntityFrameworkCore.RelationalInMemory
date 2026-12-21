@@ -59,12 +59,52 @@ internal sealed class InMemorySession : IDisposable
 
                 return QueryResult.Empty();
 
+            case QueryStmt query when LockingOf(query) is { } locking:
+                LockRows(locking);
+                return new Executor(ReadCatalog(), parameters, ForeignKeys).Run(statement);
+
             case QueryStmt or PragmaStmt:
                 return new Executor(ReadCatalog(), parameters, ForeignKeys).Run(statement);
 
             default:
                 return Write(statement, parameters);
         }
+    }
+
+    /// <summary>The locking mode of a SELECT, such as "UPDATE NOWAIT", or null when the query takes no lock.</summary>
+    private static string? LockingOf(QueryStmt query) => query switch
+    {
+        SelectStmt select => select.Locking,
+        WithStmt with => LockingOf(with.Body),
+        _ => null,
+    };
+
+    /// <summary>
+    /// FOR UPDATE and FOR SHARE. The engine has one writer lock per database rather than row locks, so a locking read takes that
+    /// lock for the rest of its transaction, which blocks other writers as a row lock would for the rows it reads. Outside a
+    /// transaction the lock would be released at once, so the read takes none. NOWAIT fails at once when another writer holds the
+    /// lock; SKIP LOCKED is not emulated.
+    /// </summary>
+    private void LockRows(string locking)
+    {
+        if (_transaction is not { } transaction)
+        {
+            return;
+        }
+
+        if (locking.EndsWith("SKIP LOCKED", StringComparison.Ordinal))
+        {
+            throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotSupported, "SKIP LOCKED is not emulated.");
+        }
+
+        if (locking.EndsWith("NOWAIT", StringComparison.Ordinal) && !transaction.HoldsLock && _database.WriterLock.CurrentCount == 0)
+        {
+            throw new RelationalInMemoryException(
+                RelationalInMemoryErrorCode.LockTimeout,
+                $"Database '{_database.Name}' is locked by another writer, and NOWAIT was given.");
+        }
+
+        EnsureWriter(transaction);
     }
 
     public void Begin(IsolationLevel level)
