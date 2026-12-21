@@ -80,8 +80,29 @@ internal sealed class InMemoryDatabase
                 }
             }
 
+            // Views, procedures and triggers are published the same way: a changed object replaces the committed one.
+            foreach (var key in ChangedObjectKeys(@base, working))
+            {
+                if (!ReferenceEquals(committed.FindObject(key), @base.FindObject(key)))
+                {
+                    throw new RelationalInMemoryException(
+                        RelationalInMemoryErrorCode.WriteConflict,
+                        $"'{key}' was changed by another transaction after this snapshot began.");
+                }
+
+                merged.SetObject(key, working.FindObject(key));
+            }
+
             Committed = merged;
         }
+    }
+
+    private static List<string> ChangedObjectKeys(Catalog @base, Catalog working)
+    {
+        var keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        keys.UnionWith(@base.ObjectKeys);
+        keys.UnionWith(working.ObjectKeys);
+        return keys.Where(k => !ReferenceEquals(@base.FindObject(k), working.FindObject(k))).ToList();
     }
 
     /// <summary>

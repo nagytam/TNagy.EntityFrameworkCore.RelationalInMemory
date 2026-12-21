@@ -92,10 +92,33 @@ internal abstract record QueryStmt : Statement;
 internal sealed record SelectItem(Expr? Expr, string? Alias, bool Star, string? StarTable);
 
 /// <summary>A table, a common table expression or a subquery in FROM or JOIN.</summary>
-internal sealed record FromSource(string? Table, QueryStmt? Subquery, string Alias, bool Lateral = false, JsonTableSpec? JsonTable = null);
+internal sealed record FromSource(
+    string? Table,
+    QueryStmt? Subquery,
+    string Alias,
+    bool Lateral = false,
+    JsonTableSpec? JsonTable = null,
+    TemporalSpec? SystemTime = null,
+    VectorSearchSpec? VectorSearch = null);
+
+/// <summary>
+/// VECTOR_SEARCH(TABLE = table AS alias, COLUMN = column, SIMILAR_TO = vector, METRIC = metric, TOP_N = n): the n rows
+/// nearest to the vector, with a distance column.
+/// </summary>
+internal sealed record VectorSearchSpec(string Table, string Column, Expr SimilarTo, Expr Metric, Expr TopN);
+
+/// <summary>
+/// FOR SYSTEM_TIME: Kind is "ALL", "AS OF", "FROM", "BETWEEN" or "CONTAINED IN". From and To are the time arguments that
+/// the kind uses (From alone for AS OF).
+/// </summary>
+internal sealed record TemporalSpec(string Kind, Expr? From, Expr? To);
 
 /// <summary>JSON_TABLE(document, path COLUMNS (name type [PATH 'path'], ...)): one row per element of the array the path selects.</summary>
-internal sealed record JsonTableSpec(Expr Document, Expr Path, IReadOnlyList<JsonTableColumn> Columns);
+/// <summary>
+/// JSON_TABLE, or OPENJSON with a WITH list (Columns). OPENJSON without a list (OpenJson) returns one row per member or
+/// element, with the columns key, value and type.
+/// </summary>
+internal sealed record JsonTableSpec(Expr Document, Expr Path, IReadOnlyList<JsonTableColumn> Columns, bool OpenJson = false);
 
 /// <summary>One column of JSON_TABLE. The path defaults to the column's name, read as a member of each element.</summary>
 internal sealed record JsonTableColumn(string Name, string Type, string? Path);
@@ -223,6 +246,24 @@ internal sealed record DropSequenceStmt(string Name, bool IfExists) : Statement;
 
 /// <summary>TRUNCATE TABLE. <see cref="RestartIdentity"/> resets the table's generated-key counter.</summary>
 internal sealed record TruncateStmt(string Table, bool RestartIdentity) : Statement;
+
+/// <summary>CREATE [OR REPLACE] VIEW name [(columns)] AS query.</summary>
+internal sealed record CreateViewStmt(string Name, string[]? Columns, QueryStmt Query, string Sql, bool OrReplace) : Statement;
+
+internal sealed record DropViewStmt(string Name, bool IfExists) : Statement;
+
+/// <summary>CREATE [OR REPLACE] PROCEDURE name (parameters) AS body.</summary>
+internal sealed record CreateProcedureStmt(string Name, IReadOnlyList<ProcedureParam> Params, IReadOnlyList<Statement> Body, string Sql, bool OrReplace) : Statement;
+
+internal sealed record DropProcedureStmt(string Name, bool IfExists) : Statement;
+
+/// <summary>EXEC or CALL. Each argument is positional (Name is null) or named (@name = value).</summary>
+internal sealed record ExecStmt(string Name, IReadOnlyList<(string? Name, Expr Value)> Args) : Statement;
+
+/// <summary>CREATE [OR REPLACE] TRIGGER, with the parsed definition.</summary>
+internal sealed record CreateTriggerStmt(TriggerDef Definition, bool OrReplace) : Statement;
+
+internal sealed record DropTriggerStmt(string Name, string? Table, bool IfExists) : Statement;
 
 /// <summary>BEGIN, COMMIT, ROLLBACK, ROLLBACK TO, SAVEPOINT or RELEASE. <see cref="Kind"/> is the normalised keyword.</summary>
 internal sealed record TransactionStmt(string Kind, string? Name, string? Isolation) : Statement;

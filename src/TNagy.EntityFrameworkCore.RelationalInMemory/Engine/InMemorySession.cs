@@ -189,6 +189,23 @@ internal sealed class InMemorySession : IDisposable
             }
         }
 
+        // Views, procedures and triggers are written as their CREATE statements, in creation order, after the tables they use.
+        foreach (var item in catalog.Objects)
+        {
+            switch (item)
+            {
+                case ViewDef view:
+                    objects.Add(new SchemaObject("view", view.Name, view.Sql));
+                    break;
+                case ProcedureDef procedure:
+                    objects.Add(new SchemaObject("procedure", procedure.Name, procedure.Sql));
+                    break;
+                case TriggerDef trigger:
+                    objects.Add(new SchemaObject("trigger", trigger.Name, trigger.Sql));
+                    break;
+            }
+        }
+
         return objects;
     }
 
@@ -204,6 +221,9 @@ internal sealed class InMemorySession : IDisposable
         new HashSet<string>(
             ReadCatalog().Find(table)?.Def.Columns.Where(c => c.Generated is not null).Select(c => c.Name) ?? [],
             StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>True when the database has a system-versioned table, whose history a backup does not yet save.</summary>
+    internal bool HasSystemVersionedTables() => ReadCatalog().Tables.Any(t => t.Def.Versioning is not null);
 
     /// <summary>Sets a table's AUTOINCREMENT counter exactly. Used by restore.</summary>
     internal void SetSequence(string table, long value) =>

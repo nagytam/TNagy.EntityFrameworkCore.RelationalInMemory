@@ -1,3 +1,5 @@
+using System.Globalization;
+using System.Text;
 using System.Text.Json.Nodes;
 using TNagy.EntityFrameworkCore.RelationalInMemory.Engine.Sql;
 
@@ -36,6 +38,13 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
         CreateSequenceStmt sequence => CreateSequence(sequence),
         DropSequenceStmt sequence => DropSequence(sequence),
         TruncateStmt truncate => Truncate(truncate),
+        CreateViewStmt view => CreateView(view),
+        DropViewStmt view => DropView(view),
+        CreateProcedureStmt procedure => CreateProcedure(procedure),
+        DropProcedureStmt procedure => DropProcedure(procedure),
+        ExecStmt exec => Exec(exec),
+        CreateTriggerStmt trigger => CreateTrigger(trigger),
+        DropTriggerStmt trigger => DropTrigger(trigger),
         WithWriteStmt write => BindCtes(write.Ctes, write.Recursive, outer: null, () => Run(write.Body)),
         MergeStmt merge => Statement(() => Merge(merge)),
         InsertStmt insert => Statement(() => Insert(insert)),
@@ -50,6 +59,294 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
     };
 
     QueryResult ISubqueryRunner.RunSubquery(QueryStmt query, EvalContext outer) => RunQuery(query, outer);
+
+    /// <summary>Procedures and triggers may call each other. Nesting past this depth is refused.</summary>
+    private const int MaxNestingDepth = 16;
+
+    /// <summary>How deep this executor sits inside procedure and trigger bodies. Zero for a statement from the client.</summary>
+    internal int NestingDepth { get; init; }
+
+    /// <summary>Views may use views. A cycle (a view that ends up using itself) is refused.</summary>
+    private const int MaxViewDepth = 32;
+
+    private int _viewDepth;
+
+    private QueryResult CreateView(CreateViewStmt s)
+    {
+        if (_catalog.Contains(s.Name))
+        {
+            throw new RelationalInMemoryException(RelationalInMemoryErrorCode.InvalidValue, $"'{s.Name}' is already the name of a table.");
+        }
+
+        var key = "view:" + s.Name;
+        var existing = _catalog.FindObject(key);
+        if (existing is not null && !s.OrReplace)
+        {
+            throw new RelationalInMemoryException(RelationalInMemoryErrorCode.InvalidValue, $"There is already a view named {s.Name}.");
+        }
+
+        // The definition must run now, so that an error surfaces at CREATE rather than at the first use.
+        var probe = RunQuery(s.Query, outer: null);
+        if (s.Columns is { } names && names.Length != probe.Columns.Length)
+        {
+            throw new RelationalInMemoryException(
+                RelationalInMemoryErrorCode.InvalidValue,
+                $"View {s.Name} names {names.Length} columns but its query returns {probe.Columns.Length}.");
+        }
+
+        var ordinal = existing is ViewDef prior ? prior.Ordinal : _catalog.NextOrdinal();
+        _catalog.SetObject(key, new ViewDef(s.Name, s.Columns, s.Query, s.Sql, ordinal));
+        return QueryResult.Empty();
+    }
+
+    private QueryResult DropView(DropViewStmt s)
+    {
+        var key = "view:" + s.Name;
+        if (_catalog.FindObject(key) is not ViewDef)
+        {
+            if (s.IfExists)
+            {
+                return QueryResult.Empty();
+            }
+
+            throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotFound, $"No view named {s.Name}.");
+        }
+
+        _catalog.SetObject(key, null);
+        return QueryResult.Empty();
+    }
+
+    private QueryResult CreateProcedure(CreateProcedureStmt s)
+    {
+        var key = "procedure:" + s.Name;
+        var existing = _catalog.FindObject(key);
+        if (existing is not null && !s.OrReplace)
+        {
+            throw new RelationalInMemoryException(RelationalInMemoryErrorCode.InvalidValue, $"There is already a procedure named {s.Name}.");
+        }
+
+        var ordinal = existing is ProcedureDef prior ? prior.Ordinal : _catalog.NextOrdinal();
+        _catalog.SetObject(key, new ProcedureDef(s.Name, s.Params, s.Body, s.Sql, ordinal));
+        return QueryResult.Empty();
+    }
+
+    private QueryResult DropProcedure(DropProcedureStmt s)
+    {
+        var key = "procedure:" + s.Name;
+        if (_catalog.FindObject(key) is not ProcedureDef)
+        {
+            if (s.IfExists)
+            {
+                return QueryResult.Empty();
+            }
+
+            throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotFound, $"No procedure named {s.Name}.");
+        }
+
+        _catalog.SetObject(key, null);
+        return QueryResult.Empty();
+    }
+
+    /// <summary>
+    /// EXEC: binds the arguments to the parameters by position or by name, fills defaults, and runs the body statements.
+    /// The result is the last statement that returned a result set. A procedure sees only its own parameters.
+    /// </summary>
+    private QueryResult Exec(ExecStmt s)
+    {
+        if (_catalog.FindObject("procedure:" + s.Name) is not ProcedureDef procedure)
+        {
+            throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotFound, $"No procedure named {s.Name}.");
+        }
+
+        var constant = new EvalContext(new Scope([]), EvalContext.NoRow, _parameters, this);
+        var supplied = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
+        var position = 0;
+        foreach (var (name, expr) in s.Args)
+        {
+            ProcedureParam? parameter;
+            if (name is null)
+            {
+                parameter = procedure.Params.ElementAtOrDefault(position++);
+            }
+            else
+            {
+                parameter = procedure.Params.FirstOrDefault(p => string.Equals(p.Name, name, StringComparison.OrdinalIgnoreCase));
+            }
+
+            if (parameter is null)
+            {
+                throw new RelationalInMemoryException(
+                    RelationalInMemoryErrorCode.InvalidValue,
+                    $"{s.Name} has no parameter {name ?? $"at position {position}"}.");
+            }
+
+            if (!supplied.TryAdd(parameter.Name, Evaluator.Eval(expr, constant)))
+            {
+                throw new RelationalInMemoryException(RelationalInMemoryErrorCode.InvalidValue, $"Parameter {parameter.Name} is supplied more than once.");
+            }
+        }
+
+        var bound = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
+        foreach (var parameter in procedure.Params)
+        {
+            if (supplied.TryGetValue(parameter.Name, out var value))
+            {
+                bound[parameter.Name] = value;
+            }
+            else if (parameter.Default is { } defaultExpr)
+            {
+                bound[parameter.Name] = Evaluator.Eval(defaultExpr, constant);
+            }
+            else
+            {
+                throw new RelationalInMemoryException(
+                    RelationalInMemoryErrorCode.InvalidValue,
+                    $"No value was supplied for parameter @{parameter.Name} of {s.Name}.");
+            }
+        }
+
+        if (NestingDepth >= MaxNestingDepth)
+        {
+            throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotSupported, "Procedures and triggers are nested too deeply.");
+        }
+
+        var inner = new Executor(_catalog, bound, _foreignKeys) { NestingDepth = NestingDepth + 1 };
+        QueryResult? resultSet = null;
+        long affected = 0;
+        foreach (var statement in procedure.Body)
+        {
+            var result = inner.Run(statement);
+            affected += result.RowsAffected;
+            if (result.Columns.Length > 0)
+            {
+                resultSet = result;
+            }
+        }
+
+        return resultSet ?? new QueryResult(QueryResult.NoColumns, [], affected);
+    }
+
+    private QueryResult CreateTrigger(CreateTriggerStmt s)
+    {
+        var definition = s.Definition;
+        _catalog.Get(definition.Table);
+        var key = "trigger:" + definition.Name;
+        var existing = _catalog.FindObject(key);
+        if (existing is not null && !s.OrReplace)
+        {
+            throw new RelationalInMemoryException(RelationalInMemoryErrorCode.InvalidValue, $"There is already a trigger named {definition.Name}.");
+        }
+
+        var ordinal = existing is TriggerDef prior ? prior.Ordinal : _catalog.NextOrdinal();
+        _catalog.SetObject(key, definition with { Ordinal = ordinal });
+        return QueryResult.Empty();
+    }
+
+    private QueryResult DropTrigger(DropTriggerStmt s)
+    {
+        var key = "trigger:" + s.Name;
+        var trigger = _catalog.FindObject(key) as TriggerDef;
+        if (trigger is null || (s.Table is not null && !string.Equals(trigger.Table, s.Table, StringComparison.OrdinalIgnoreCase)))
+        {
+            if (s.IfExists)
+            {
+                return QueryResult.Empty();
+            }
+
+            throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotFound, $"No trigger named {s.Name}.");
+        }
+
+        _catalog.SetObject(key, null);
+        return QueryResult.Empty();
+    }
+
+    /// <summary>
+    /// Runs the triggers of a table for one event and timing. Each row reference NEW.col or OLD.col in the trigger's
+    /// condition and body is replaced by a bound parameter, so row values never become SQL text.
+    /// </summary>
+    private void FireTriggers(TableData table, string @event, bool before, object?[]? oldRow, object?[]? newRow)
+    {
+        var triggers = _catalog.Objects.OfType<TriggerDef>()
+            .Where(t => t.Before == before
+                && t.Events.Contains(@event, StringComparer.OrdinalIgnoreCase)
+                && string.Equals(t.Table, table.Def.Name, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        foreach (var trigger in triggers)
+        {
+            if (NestingDepth >= MaxNestingDepth)
+            {
+                throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotSupported, "Procedures and triggers are nested too deeply.");
+            }
+
+            var bound = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
+            if (trigger.Condition is { } condition)
+            {
+                var probe = BindRowReferences("SELECT 1 WHERE " + condition, trigger, table.Def, oldRow, newRow, bound);
+                var matched = new Executor(_catalog, bound, _foreignKeys) { NestingDepth = NestingDepth + 1 }
+                    .Run(Parser.ParseStatement(probe, trigger.Compatibility));
+                if (matched.Rows.Count == 0)
+                {
+                    continue;
+                }
+            }
+
+            var inner = new Executor(_catalog, bound, _foreignKeys) { NestingDepth = NestingDepth + 1 };
+            foreach (var body in trigger.Body)
+            {
+                var text = BindRowReferences(body, trigger, table.Def, oldRow, newRow, bound);
+                inner.Run(Parser.ParseStatement(text, trigger.Compatibility));
+            }
+        }
+    }
+
+    /// <summary>
+    /// Replaces NEW.col and OLD.col tokens with parameters, and fills <paramref name="bound"/> with the row values they name.
+    /// The text is rebuilt from the token positions, so the rest of the statement is left as written.
+    /// </summary>
+    private static string BindRowReferences(string text, TriggerDef trigger, TableDef def, object?[]? oldRow, object?[]? newRow, Dictionary<string, object?> bound)
+    {
+        var tokens = new Lexer(text, trigger.Compatibility).Tokenize();
+        var builder = new StringBuilder();
+        var copied = 0;
+        for (var i = 0; i + 2 < tokens.Count; i++)
+        {
+            var token = tokens[i];
+            if (token.Kind != TokenKind.Word
+                || !(string.Equals(token.Text, "NEW", StringComparison.OrdinalIgnoreCase) || string.Equals(token.Text, "OLD", StringComparison.OrdinalIgnoreCase))
+                || tokens[i + 1].Kind != TokenKind.Symbol
+                || tokens[i + 1].Text != "."
+                || tokens[i + 2].Kind is not (TokenKind.Word or TokenKind.QuotedIdentifier))
+            {
+                continue;
+            }
+
+            var isNew = string.Equals(token.Text, "NEW", StringComparison.OrdinalIgnoreCase);
+            var row = isNew ? newRow : oldRow;
+            var column = tokens[i + 2];
+            var index = def.ColumnIndex(column.Text);
+            if (index < 0)
+            {
+                throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotFound, $"No such column: {def.Name}.{column.Text}.");
+            }
+
+            if (row is null)
+            {
+                throw new RelationalInMemoryException(
+                    RelationalInMemoryErrorCode.InvalidValue,
+                    $"{token.Text} is not available to trigger {trigger.Name} on this event.");
+            }
+
+            var name = (isNew ? "__new_" : "__old_") + index.ToString(CultureInfo.InvariantCulture);
+            bound[name] = row[index];
+            builder.Append(text, copied, token.Start - copied);
+            builder.Append(Dialect.ParameterPrefix(trigger.Compatibility)).Append(name);
+            copied = column.End;
+            i += 2;
+        }
+
+        builder.Append(text, copied, text.Length - copied);
+        return builder.ToString();
+    }
 
     private QueryResult CreateSequence(CreateSequenceStmt s)
     {
@@ -67,6 +364,11 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
     private QueryResult Truncate(TruncateStmt s)
     {
         var current = _catalog.Get(s.Table);
+        if (current.Def.Versioning is not null)
+        {
+            throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotSupported, $"TRUNCATE is not supported on the system-versioned table {s.Table}.");
+        }
+
         if (_foreignKeys)
         {
             var referencing = _catalog.Tables.FirstOrDefault(t =>
@@ -93,11 +395,11 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
     private static int WritableColumnIndex(TableDef def, string column)
     {
         var index = ColumnIndex(def, column);
-        if (def.Columns[index].Generated is not null)
+        if (def.Columns[index].Generated is not null || def.Columns[index].RowPeriod is not null)
         {
             throw new RelationalInMemoryException(
                 RelationalInMemoryErrorCode.InvalidValue,
-                $"Column {def.Name}.{column} is a generated column and cannot be written.");
+                $"Column {def.Name}.{column} is computed by the database and cannot be written.");
         }
 
         return index;
@@ -660,14 +962,23 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
     /// The rows of JSON_TABLE: the document and root path are evaluated in the context (so they may read the left side's
     /// columns), the root must select an array or an object, and each element gives one row.
     /// </summary>
+    /// <summary>The column names of JSON_TABLE or OPENJSON. Without a WITH list, OPENJSON has key, value and type.</summary>
+    private static string[] JsonColumnNames(JsonTableSpec spec) =>
+        spec.OpenJson && spec.Columns.Count == 0 ? ["key", "value", "type"] : spec.Columns.Select(c => c.Name).ToArray();
+
     private (string[] Columns, List<object?[]> Rows) JsonTableRows(JsonTableSpec spec, EvalContext context)
     {
-        var columns = spec.Columns.Select(c => c.Name).ToArray();
+        var columns = JsonColumnNames(spec);
         var document = Evaluator.Eval(spec.Document, context);
         var root = Evaluator.Eval(spec.Path, context);
         if (document is null || root is null)
         {
             return (columns, []);
+        }
+
+        if (spec.OpenJson && spec.Columns.Count == 0)
+        {
+            return (columns, OpenJsonRows(document, root));
         }
 
         var elements = ScalarFunctions.TryInvoke("JSON_QUERY", [document, root], DialectScope.Current, out var selected) && selected is string text
@@ -694,13 +1005,58 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
         return (columns, rows);
     }
 
+    /// <summary>
+    /// OPENJSON without a WITH list: one row per member of an object or element of an array, with the key (member name or
+    /// index), the value as text (JSON text for an object or array) and the SQL Server type code (0 null, 1 string, 2 number,
+    /// 3 boolean, 4 array, 5 object).
+    /// </summary>
+    private static List<object?[]> OpenJsonRows(object document, object root)
+    {
+        var node = ScalarFunctions.JsonNavigate(ScalarFunctions.JsonRoot(document), ScalarFunctions.JsonPath(ScalarFunctions.S(root)));
+        var rows = new List<object?[]>();
+        switch (node)
+        {
+            case JsonObject obj:
+                foreach (var (key, value) in obj)
+                {
+                    rows.Add(OpenJsonRow(key, value));
+                }
+
+                break;
+
+            case JsonArray array:
+                for (var i = 0; i < array.Count; i++)
+                {
+                    rows.Add(OpenJsonRow(i.ToString(CultureInfo.InvariantCulture), array[i]));
+                }
+
+                break;
+        }
+
+        return rows;
+    }
+
+    private static object?[] OpenJsonRow(string key, JsonNode? value)
+    {
+        var (text, type) = value switch
+        {
+            null => ((object?)null, 0L),
+            JsonObject => (value.ToJsonString(), 5L),
+            JsonArray => (value.ToJsonString(), 4L),
+            JsonValue scalar when scalar.TryGetValue<bool>(out var flag) => ((object?)(flag ? "true" : "false"), 3L),
+            JsonValue scalar when scalar.TryGetValue<string>(out var str) => (str, 1L),
+            _ => (value.ToJsonString(), 2L),
+        };
+        return [key, text, type];
+    }
+
     private (Scope Scope, List<object?[]> Rows) LateralJoin(Scope left, List<object?[]> rows, JoinClause join)
     {
         var subquery = join.Source.Subquery;
         // A subquery's columns are read from a run on a NULL row, so they are known even when the left side is empty.
         // JSON_TABLE's columns are known from its definition.
         var rightColumns = join.Source.JsonTable is { } spec
-            ? spec.Columns.Select(c => new ScopeColumn(join.Source.Alias, c.Name)).ToList()
+            ? JsonColumnNames(spec).Select(c => new ScopeColumn(join.Source.Alias, c)).ToList()
             : RunQuery(subquery!, new EvalContext(left, new object?[left.Columns.Count], _parameters, this))
                 .Columns.Select(c => new ScopeColumn(join.Source.Alias, c)).ToList();
         var combined = new Scope(left.Columns.Concat(rightColumns).ToList());
@@ -782,6 +1138,16 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
             return (new Scope(columns.Select(c => new ScopeColumn(source.Alias, c)).ToList()), jsonRows);
         }
 
+        if (source.SystemTime is { } temporal)
+        {
+            return TemporalRows(source, temporal);
+        }
+
+        if (source.VectorSearch is { } search)
+        {
+            return VectorSearchRows(source, search);
+        }
+
         if (source.Subquery is not null)
         {
             var derived = RunQuery(source.Subquery, outer: null);
@@ -793,6 +1159,26 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
         {
             var columns = cte.Columns.Select(c => new ScopeColumn(source.Alias, c)).ToList();
             return (new Scope(columns), cte.Rows);
+        }
+
+        if (_catalog.FindObject("view:" + source.Table!) is ViewDef view)
+        {
+            if (_viewDepth >= MaxViewDepth)
+            {
+                throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotSupported, $"View {view.Name} is nested too deeply, or refers to itself.");
+            }
+
+            _viewDepth++;
+            try
+            {
+                var expanded = RunQuery(view.Query, outer: null);
+                var names = view.Columns ?? expanded.Columns;
+                return (new Scope(names.Select(c => new ScopeColumn(source.Alias, c)).ToList()), expanded.Rows);
+            }
+            finally
+            {
+                _viewDepth--;
+            }
         }
 
         var table = _catalog.Get(source.Table!);
@@ -881,7 +1267,7 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
             }
 
             CheckRow(def, row);
-            table.Insert(row);
+            WriteInsert(table, row);
             inserted.Add(row);
             _writtenRows.Add((def, row));
         }
@@ -940,7 +1326,7 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
         CheckRow(def, row);
         CheckReferencedKeyChange(def, old, row);
         table.AssignSequence(row);
-        table.Update(rowId, row);
+        WriteUpdate(table, rowId, row);
         _writtenRows.Add((def, row));
         return row;
     }
@@ -987,7 +1373,7 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
             CheckRow(def, row);
             CheckReferencedKeyChange(def, old, row);
             table.AssignSequence(row);
-            table.Update(rowId, row);
+            WriteUpdate(table, rowId, row);
             updated.Add(row);
             _writtenRows.Add((def, row));
         }
@@ -1052,7 +1438,7 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
                 CheckRow(def, row);
                 CheckReferencedKeyChange(def, old, row);
                 table.AssignSequence(row);
-                table.Update(rowId, row);
+                WriteUpdate(table, rowId, row);
                 updated.Add(row);
                 _writtenRows.Add((def, row));
                 break;
@@ -1140,7 +1526,7 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
             CheckRow(def, row);
             CheckReferencedKeyChange(def, old, row);
             table.AssignSequence(row);
-            table.Update(rowId, row);
+            WriteUpdate(table, rowId, row);
             _writtenRows.Add((def, row));
             returned.Add(row);
             affected++;
@@ -1204,7 +1590,7 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
             var newRow = NewRow(def, targets, insert.Values, unmatched);
             table.AssignSequence(newRow);
             CheckRow(def, newRow);
-            table.Insert(newRow);
+            WriteInsert(table, newRow);
             _writtenRows.Add((def, newRow));
             returned.Add(newRow);
             affected++;
@@ -1239,6 +1625,147 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
             .Where(kv => where is null || Evaluator.Predicate(where, new EvalContext(scope, kv.Value, _parameters, this)) == true)
             .Select(kv => kv.Key)
             .ToList();
+    }
+
+    private const string TemporalFormat = "yyyy-MM-dd HH:mm:ss.fffffff";
+    private const string MaxTime = "9999-12-31 23:59:59.9999999";
+
+    /// <summary>The time of this statement, read once, which is the period boundary of every row it writes.</summary>
+    private string? _statementTime;
+
+    private string StatementTime => _statementTime ??= DateTime.UtcNow.ToString(TemporalFormat, CultureInfo.InvariantCulture);
+
+    /// <summary>Replaces a row. In a system-versioned table the replaced version moves to the history table first.</summary>
+    private void WriteUpdate(TableData table, long rowId, object?[] row)
+    {
+        var old = (object?[])table.Rows[rowId].Clone();
+        FireTriggers(table, "UPDATE", before: true, old, row);
+        ArchiveVersion(table, rowId);
+        table.Update(rowId, row);
+        FireTriggers(table, "UPDATE", before: false, old, row);
+    }
+
+    /// <summary>Inserts a row, running the table's INSERT triggers before and after the write.</summary>
+    private void WriteInsert(TableData table, object?[] row)
+    {
+        FireTriggers(table, "INSERT", before: true, oldRow: null, row);
+        table.Insert(row);
+        FireTriggers(table, "INSERT", before: false, oldRow: null, row);
+    }
+
+    /// <summary>Deletes a row. In a system-versioned table the deleted version moves to the history table.</summary>
+    private void WriteDelete(TableData table, long rowId)
+    {
+        var old = (object?[])table.Rows[rowId].Clone();
+        FireTriggers(table, "DELETE", before: true, old, newRow: null);
+        ArchiveVersion(table, rowId);
+        table.Delete(rowId);
+        FireTriggers(table, "DELETE", before: false, old, newRow: null);
+    }
+
+    private void ArchiveVersion(TableData table, long rowId)
+    {
+        if (table.Def.Versioning is not { } versioning)
+        {
+            return;
+        }
+
+        var old = (object?[])table.Rows[rowId].Clone();
+        // A version that began in this same statement was never visible, so it leaves no history.
+        if (string.Equals(old[table.Def.ColumnIndex(versioning.StartColumn)] as string, StatementTime, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        old[table.Def.ColumnIndex(versioning.EndColumn)] = StatementTime;
+        _catalog.GetForWrite(versioning.HistoryTable).Insert(old);
+    }
+
+    /// <summary>
+    /// The rows of FOR SYSTEM_TIME: the current versions and the history, filtered by each version's period. The
+    /// history table has the same column layout, so both read the same way.
+    /// </summary>
+    private (Scope Scope, List<object?[]> Rows) TemporalRows(FromSource source, TemporalSpec spec)
+    {
+        var table = _catalog.Get(source.Table!);
+        var versioning = table.Def.Versioning
+            ?? throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotSupported, $"{source.Table} is not a system-versioned table.");
+        var constant = new EvalContext(new Scope([]), EvalContext.NoRow, _parameters, this);
+        var from = spec.From is null ? (DateTime?)null : TimeArgument(spec.From, constant);
+        var to = spec.To is null ? (DateTime?)null : TimeArgument(spec.To, constant);
+        var startIndex = table.Def.ColumnIndex(versioning.StartColumn);
+        var endIndex = table.Def.ColumnIndex(versioning.EndColumn);
+
+        var versions = table.Rows.OrderBy(kv => kv.Key).Select(kv => kv.Value)
+            .Concat(_catalog.Get(versioning.HistoryTable).Rows.OrderBy(kv => kv.Key).Select(kv => kv.Value));
+        var rows = versions
+            .Where(row => Visible(spec.Kind, PeriodTime(row[startIndex]), PeriodTime(row[endIndex]), from, to))
+            .ToList();
+        return (RowEvaluator.ScopeOf(table.Def, source.Alias), rows);
+    }
+
+    private static bool Visible(string kind, DateTime start, DateTime end, DateTime? from, DateTime? to) => kind switch
+    {
+        "ALL" => true,
+        "AS OF" => start <= from!.Value && from.Value < end,
+        "FROM" => start < to!.Value && end > from!.Value,
+        "BETWEEN" => start <= to!.Value && end > from!.Value,
+        _ => start >= from!.Value && end <= to!.Value,
+    };
+
+    private static DateTime PeriodTime(object? value) =>
+        value is string text
+            ? DateTime.Parse(text, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal)
+            : throw new RelationalInMemoryException(RelationalInMemoryErrorCode.InvalidValue, "A system-versioned period holds no time.");
+
+    private static DateTime TimeArgument(Expr expr, EvalContext context) =>
+        Evaluator.Eval(expr, context) switch
+        {
+            string text => PeriodTime(text),
+            DateTime time => time,
+            _ => throw new RelationalInMemoryException(RelationalInMemoryErrorCode.InvalidValue, "FOR SYSTEM_TIME needs a time."),
+        };
+
+    /// <summary>
+    /// VECTOR_SEARCH: an exact search. Every row's vector is scored against the query, and the TOP_N nearest rows come back
+    /// in order, with a distance column. Rows whose vector is NULL are skipped.
+    /// </summary>
+    private (Scope Scope, List<object?[]> Rows) VectorSearchRows(FromSource source, VectorSearchSpec spec)
+    {
+        var table = _catalog.Get(spec.Table);
+        var column = table.Def.ColumnIndex(spec.Column);
+        if (column < 0)
+        {
+            throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotFound, $"No such column: {spec.Table}.{spec.Column}.");
+        }
+
+        var constant = new EvalContext(new Scope([]), EvalContext.NoRow, _parameters, this);
+        var query = ScalarFunctions.FormatVector(ScalarFunctions.ParseVectorText(ScalarFunctions.S(Evaluator.Eval(spec.SimilarTo, constant))));
+        var metric = ScalarFunctions.S(Evaluator.Eval(spec.Metric, constant));
+        var top = Convert.ToInt64(Evaluator.ToNumber(Evaluator.Eval(spec.TopN, constant)!), CultureInfo.InvariantCulture);
+
+        var scored = new List<(object?[] Row, double Distance)>();
+        foreach (var row in table.Rows.OrderBy(kv => kv.Key).Select(kv => kv.Value))
+        {
+            if (row[column] is not string stored)
+            {
+                continue;
+            }
+
+            ScalarFunctions.TryInvoke("VECTOR_DISTANCE", [metric, stored, query], DialectScope.Current, out var distance);
+            scored.Add((row, Convert.ToDouble(distance, CultureInfo.InvariantCulture)));
+        }
+
+        var rows = scored
+            .OrderBy(s => s.Distance)
+            .Take((int)Math.Max(0, top))
+            .Select(s => s.Row.Append(s.Distance).ToArray())
+            .ToList();
+        var scope = new Scope(
+            RowEvaluator.ScopeOf(table.Def, source.Alias).Columns
+                .Append(new ScopeColumn(source.Alias, "distance"))
+                .ToList());
+        return (scope, rows);
     }
 
     /// <summary>Deletes a row, applying the delete action of every foreign key that refers to it.</summary>
@@ -1302,7 +1829,7 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
         // A cascade through a self-referencing key can remove this row too.
         if (table.Rows.ContainsKey(rowId))
         {
-            table.Delete(rowId);
+            WriteDelete(table, rowId);
         }
     }
 
@@ -1330,7 +1857,7 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
             }
 
             CheckRow(childTable.Def, row);
-            childTable.Update(dependent, row);
+            WriteUpdate(childTable, dependent, row);
         }
     }
 
@@ -1397,6 +1924,13 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
     /// <summary>Checks NOT NULL, CHECK and the foreign keys of one row before it is written.</summary>
     private void CheckRow(TableDef def, object?[] row)
     {
+        // A system-versioned row's period starts now and is open-ended until it is replaced or deleted.
+        if (def.Versioning is { } versioning)
+        {
+            row[def.ColumnIndex(versioning.StartColumn)] = StatementTime;
+            row[def.ColumnIndex(versioning.EndColumn)] = MaxTime;
+        }
+
         // Generated columns are computed first, from the other values of the row, so the checks below see them.
         for (var i = 0; i < def.Columns.Count; i++)
         {
@@ -1499,6 +2033,20 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
         }
 
         var definition = Validate(s.Definition);
+        if (definition.Versioning is { } versioning)
+        {
+            if (_catalog.Contains(versioning.HistoryTable))
+            {
+                throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotSupported, $"Table {versioning.HistoryTable} already exists.");
+            }
+
+            // The history table has the same columns, without the constraints, so an old version always fits.
+            var historyColumns = definition.Columns
+                .Select(c => new ColumnDef(c.Name, c.Affinity, false, false, c.StoreType, c.MaxLength) { Collation = c.Collation })
+                .ToList();
+            _catalog.Add(new TableData(new TableDef(versioning.HistoryTable, historyColumns, null, [], [], [])));
+        }
+
         _catalog.Add(new TableData(definition));
         return QueryResult.Empty();
     }
@@ -1530,7 +2078,10 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
             def.PrimaryKey,
             def.ForeignKeys,
             def.Checks,
-            def.Indexes.Append(s.Definition).ToList());
+            def.Indexes.Append(s.Definition).ToList())
+        {
+            Versioning = def.Versioning,
+        };
 
         _catalog.Replace(current.WithDefinition(definition));
         return QueryResult.Empty();
@@ -1563,7 +2114,22 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
             }
         }
 
+        if (_catalog.Find(s.Table)?.Def.Versioning is { } dropping)
+        {
+            _catalog.Remove(dropping.HistoryTable);
+        }
+
         _catalog.Remove(s.Table);
+
+        // The triggers on a dropped table go with it.
+        foreach (var key in _catalog.Objects.OfType<TriggerDef>()
+            .Where(t => string.Equals(t.Table, s.Table, StringComparison.OrdinalIgnoreCase))
+            .Select(t => "trigger:" + t.Name)
+            .ToList())
+        {
+            _catalog.SetObject(key, null);
+        }
+
         return QueryResult.Empty();
     }
 
@@ -1589,7 +2155,10 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
             def.PrimaryKey,
             def.ForeignKeys,
             def.Checks,
-            def.Indexes.Where(i => !ReferenceEquals(i, owner.Index)).ToList());
+            def.Indexes.Where(i => !ReferenceEquals(i, owner.Index)).ToList())
+        {
+            Versioning = def.Versioning,
+        };
 
         _catalog.Replace(owner.Table.WithDefinition(definition));
         return QueryResult.Empty();
@@ -1662,7 +2231,7 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
             foreignKeys.Add(fk with { PrincipalColumns = principalColumns });
         }
 
-        return new TableDef(def.Name, def.Columns, def.PrimaryKey, foreignKeys, def.Checks, def.Indexes);
+        return new TableDef(def.Name, def.Columns, def.PrimaryKey, foreignKeys, def.Checks, def.Indexes) { Versioning = def.Versioning };
     }
 
     private static void RequireColumns(TableDef table, IEnumerable<string> names)

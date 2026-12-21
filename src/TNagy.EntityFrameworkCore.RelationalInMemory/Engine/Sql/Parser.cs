@@ -189,6 +189,11 @@ internal sealed class Parser
             return Truncate();
         }
 
+        if (IsWord("EXEC") || IsWord("EXECUTE") || IsWord("CALL"))
+        {
+            return Exec();
+        }
+
         if (IsWord("PRAGMA"))
         {
             return Pragma();
@@ -718,13 +723,65 @@ internal sealed class Parser
 
     private FromSource Source(bool lateral = false)
     {
-        if (IsWord("JSON_TABLE") && IsSymbol("(", 1))
+        if (IsWord("VECTOR_SEARCH") && IsSymbol("(", 1))
         {
-            var spec = JsonTable();
+            _index += 2;
+            string? searchTable = null;
+            string? column = null;
+            Expr? similar = null;
+            Expr? metric = null;
+            Expr? topN = null;
+            do
+            {
+                var argument = Identifier().ToUpperInvariant();
+                ExpectSymbol("=");
+                switch (argument)
+                {
+                    case "TABLE":
+                        searchTable = Identifier();
+                        // The alias of the table inside the call is not needed: the columns are read through the outer alias.
+                        if (AcceptWord("AS"))
+                        {
+                            Identifier();
+                        }
+
+                        break;
+                    case "COLUMN":
+                        column = Identifier();
+                        break;
+                    case "SIMILAR_TO":
+                        similar = Additive();
+                        break;
+                    case "METRIC":
+                        metric = Additive();
+                        break;
+                    case "TOP_N":
+                        topN = Additive();
+                        break;
+                    default:
+                        throw Error($"Unknown VECTOR_SEARCH argument {argument}");
+                }
+            }
+            while (AcceptSymbol(","));
+            ExpectSymbol(")");
+            if (searchTable is null || column is null || similar is null || metric is null || topN is null)
+            {
+                throw Error("VECTOR_SEARCH needs TABLE, COLUMN, SIMILAR_TO, METRIC and TOP_N");
+            }
+
+            AcceptWord("AS");
+            var searchAlias = Peek().Kind == TokenKind.Word && !ClauseWords.Contains(Peek().Text) ? Identifier() : "vector_search";
+            return new FromSource(null, null, searchAlias, VectorSearch: new VectorSearchSpec(searchTable, column, similar, metric, topN));
+        }
+
+        if ((IsWord("JSON_TABLE") || IsWord("OPENJSON")) && IsSymbol("(", 1))
+        {
+            var isOpenJson = IsWord("OPENJSON");
+            var spec = isOpenJson ? OpenJson() : JsonTable();
             AcceptWord("AS");
             var tableAlias = Peek().Kind == TokenKind.Word && !ClauseWords.Contains(Peek().Text) || Peek().Kind == TokenKind.QuotedIdentifier
                 ? Identifier()
-                : "json_table";
+                : isOpenJson ? "openjson" : "json_table";
             return new FromSource(null, null, tableAlias, true, spec);
         }
 
@@ -742,6 +799,13 @@ internal sealed class Parser
         }
 
         var table = Identifier();
+        TemporalSpec? systemTime = null;
+        if (IsWord("FOR") && IsWord("SYSTEM_TIME", 1))
+        {
+            _index += 2;
+            systemTime = SystemTimeClause();
+        }
+
         string alias = table;
         if (AcceptWord("AS"))
         {
@@ -752,7 +816,52 @@ internal sealed class Parser
             alias = Identifier();
         }
 
-        return new FromSource(table, null, alias);
+        return new FromSource(table, null, alias, SystemTime: systemTime);
+    }
+
+    /// <summary>
+    /// The clause after FOR SYSTEM_TIME: ALL, AS OF t, FROM a TO b, BETWEEN a AND b, or CONTAINED IN (a, b). The bounds are
+    /// additive expressions, so BETWEEN's AND is not read as a boolean operator.
+    /// </summary>
+    private TemporalSpec SystemTimeClause()
+    {
+        if (AcceptWord("ALL"))
+        {
+            return new TemporalSpec("ALL", null, null);
+        }
+
+        if (AcceptWord("AS"))
+        {
+            ExpectWord("OF");
+            return new TemporalSpec("AS OF", Additive(), null);
+        }
+
+        if (AcceptWord("FROM"))
+        {
+            var from = Additive();
+            ExpectWord("TO");
+            return new TemporalSpec("FROM", from, Additive());
+        }
+
+        if (AcceptWord("BETWEEN"))
+        {
+            var from = Additive();
+            ExpectWord("AND");
+            return new TemporalSpec("BETWEEN", from, Additive());
+        }
+
+        if (AcceptWord("CONTAINED"))
+        {
+            ExpectWord("IN");
+            ExpectSymbol("(");
+            var from = Additive();
+            ExpectSymbol(",");
+            var to = Additive();
+            ExpectSymbol(")");
+            return new TemporalSpec("CONTAINED IN", from, to);
+        }
+
+        throw Error("Expected ALL, AS OF, FROM, BETWEEN or CONTAINED IN after FOR SYSTEM_TIME");
     }
 
     /// <summary>JSON_TABLE(document, 'path' COLUMNS (name type [PATH 'path'], ...)).</summary>
@@ -765,28 +874,65 @@ internal sealed class Parser
         var path = Expression();
         ExpectWord("COLUMNS");
         ExpectSymbol("(");
+        var columns = JsonColumnList();
+        ExpectSymbol(")");
+        ExpectSymbol(")");
+        return new JsonTableSpec(document, path, columns);
+    }
+
+    /// <summary>OPENJSON(document [, path]) [WITH (name type ['path'] [AS JSON], ...)].</summary>
+    private JsonTableSpec OpenJson()
+    {
+        ExpectWord("OPENJSON");
+        ExpectSymbol("(");
+        var document = Expression();
+        Expr path = new Literal("$");
+        if (AcceptSymbol(","))
+        {
+            path = Expression();
+        }
+
+        ExpectSymbol(")");
+        if (!AcceptWord("WITH"))
+        {
+            return new JsonTableSpec(document, path, [], OpenJson: true);
+        }
+
+        ExpectSymbol("(");
+        var columns = JsonColumnList();
+        ExpectSymbol(")");
+        return new JsonTableSpec(document, path, columns);
+    }
+
+    /// <summary>The columns of JSON_TABLE or OPENJSON: each is a name, a type, and an optional path (PATH 'x' or a bare 'x').</summary>
+    private List<JsonTableColumn> JsonColumnList()
+    {
         var columns = new List<JsonTableColumn>();
         do
         {
             var name = Identifier();
             var type = TypeName();
             string? columnPath = null;
-            if (AcceptWord("PATH"))
+            if (Peek().Kind == TokenKind.String || IsWord("PATH"))
             {
+                AcceptWord("PATH");
                 if (Expression() is not Literal { Value: string text })
                 {
-                    throw Error("A JSON_TABLE PATH must be a string literal");
+                    throw Error("A column path must be a string literal");
                 }
 
                 columnPath = text;
             }
 
+            if (AcceptWord("AS"))
+            {
+                ExpectWord("JSON");
+            }
+
             columns.Add(new JsonTableColumn(name, type, columnPath));
         }
         while (AcceptSymbol(","));
-        ExpectSymbol(")");
-        ExpectSymbol(")");
-        return new JsonTableSpec(document, path, columns);
+        return columns;
     }
 
     private InsertStmt Insert()
@@ -1033,7 +1179,35 @@ internal sealed class Parser
 
     private Statement Create()
     {
+        var startToken = Peek().Start;
         ExpectWord("CREATE");
+        var orReplace = false;
+        if (IsWord("OR") && IsWord("REPLACE", 1))
+        {
+            _index += 2;
+            orReplace = true;
+        }
+
+        if (AcceptWord("VIEW"))
+        {
+            return CreateView(startToken, orReplace);
+        }
+
+        if (AcceptWord("PROCEDURE") || AcceptWord("PROC"))
+        {
+            return CreateProcedure(startToken, orReplace);
+        }
+
+        if (AcceptWord("TRIGGER"))
+        {
+            return CreateTrigger(startToken, orReplace);
+        }
+
+        if (orReplace)
+        {
+            throw Error("OR REPLACE applies to VIEW, PROCEDURE and TRIGGER");
+        }
+
         var unique = AcceptWord("UNIQUE");
         if (AcceptWord("INDEX"))
         {
@@ -1045,7 +1219,7 @@ internal sealed class Parser
             throw Error("Expected INDEX after UNIQUE");
         }
 
-        if (IsWord("VIEW") || IsWord("TRIGGER") || IsWord("VIRTUAL") || IsWord("TEMP") || IsWord("TEMPORARY"))
+        if (IsWord("VIRTUAL") || IsWord("TEMP") || IsWord("TEMPORARY"))
         {
             throw NotSupported($"CREATE {Peek().Text.ToUpperInvariant()} is not supported.");
         }
@@ -1057,6 +1231,205 @@ internal sealed class Parser
 
         ExpectWord("TABLE");
         return CreateTable(AcceptIfNotExists());
+    }
+
+    /// <summary>The source text from a start position to the last token read.</summary>
+    private string TextFrom(int start) => _sql[start.._tokens[_index - 1].End];
+
+    /// <summary>CREATE VIEW, after its keywords: name [(columns)] AS query.</summary>
+    private CreateViewStmt CreateView(int startToken, bool orReplace)
+    {
+        var name = Identifier();
+        string[]? columns = null;
+        if (IsSymbol("("))
+        {
+            columns = IdentifierList();
+        }
+
+        ExpectWord("AS");
+        var query = Query();
+        return new CreateViewStmt(name, columns, query, TextFrom(startToken), orReplace);
+    }
+
+    /// <summary>
+    /// CREATE PROCEDURE, after its keywords: name [(@p type [= default], ...)] AS BEGIN statements; END, or AS statement.
+    /// Parameters are read as @name in the body. OUT parameters are not supported.
+    /// </summary>
+    private CreateProcedureStmt CreateProcedure(int startToken, bool orReplace)
+    {
+        var name = Identifier();
+        var parameters = new List<ProcedureParam>();
+        if (AcceptSymbol("("))
+        {
+            while (!AcceptSymbol(")"))
+            {
+                if (Peek().Kind != TokenKind.Parameter && Peek().Kind != TokenKind.Word)
+                {
+                    throw Error("Expected a parameter name");
+                }
+
+                var parameter = Advance().Text;
+                // Look ahead through this declaration for OUT or OUTPUT, since the type reader consumes those words too.
+                for (var k = 0; Peek(k).Kind != TokenKind.End && !IsSymbol(",", k) && !IsSymbol(")", k) && !IsSymbol("=", k); k++)
+                {
+                    if (IsWord("OUT", k) || IsWord("OUTPUT", k))
+                    {
+                        throw NotSupported("OUTPUT parameters are not supported.");
+                    }
+                }
+
+                var type = TypeName();
+                Expr? defaultValue = null;
+                if (AcceptSymbol("="))
+                {
+                    defaultValue = Expression();
+                }
+
+                parameters.Add(new ProcedureParam(parameter, type, defaultValue));
+                AcceptSymbol(",");
+            }
+        }
+
+        ExpectWord("AS");
+        var body = new List<Statement>();
+        if (AcceptWord("BEGIN"))
+        {
+            while (!IsWord("END"))
+            {
+                if (Peek().Kind == TokenKind.End)
+                {
+                    throw Error("Expected END to close the procedure body");
+                }
+
+                body.Add(Statement());
+                AcceptSymbol(";");
+            }
+
+            ExpectWord("END");
+        }
+        else
+        {
+            body.Add(Statement());
+        }
+
+        return new CreateProcedureStmt(name, parameters, body, TextFrom(startToken), orReplace);
+    }
+
+    /// <summary>
+    /// CREATE TRIGGER, after its keyword: name BEFORE|AFTER INSERT|UPDATE|DELETE [OR ...] ON table [FOR EACH ROW]
+    /// [WHEN (condition)] followed by one statement or BEGIN statements; END. Triggers are row-level, so NEW and OLD name the row.
+    /// </summary>
+    private CreateTriggerStmt CreateTrigger(int startToken, bool orReplace)
+    {
+        var name = Identifier();
+        if (IsWord("INSTEAD"))
+        {
+            throw NotSupported("INSTEAD OF triggers are not supported.");
+        }
+
+        var before = AcceptWord("BEFORE");
+        if (!before)
+        {
+            ExpectWord("AFTER");
+        }
+
+        var events = new List<string>();
+        do
+        {
+            var word = Peek().Text.ToUpperInvariant();
+            if (word is not ("INSERT" or "UPDATE" or "DELETE"))
+            {
+                throw Error("Expected INSERT, UPDATE or DELETE");
+            }
+
+            _index++;
+            events.Add(word);
+        }
+        while (AcceptWord("OR"));
+
+        ExpectWord("ON");
+        var table = Identifier();
+        if (AcceptWord("FOR"))
+        {
+            ExpectWord("EACH");
+            ExpectWord("ROW");
+        }
+
+        string? condition = null;
+        if (AcceptWord("WHEN"))
+        {
+            ExpectSymbol("(");
+            var start = Peek().Start;
+            Expression();
+            condition = TextFrom(start);
+            ExpectSymbol(")");
+        }
+
+        var body = new List<string>();
+        if (AcceptWord("BEGIN"))
+        {
+            while (!IsWord("END"))
+            {
+                if (Peek().Kind == TokenKind.End)
+                {
+                    throw Error("Expected END to close the trigger body");
+                }
+
+                var start = Peek().Start;
+                Statement();
+                body.Add(TextFrom(start));
+                AcceptSymbol(";");
+            }
+
+            ExpectWord("END");
+        }
+        else
+        {
+            var start = Peek().Start;
+            Statement();
+            body.Add(TextFrom(start));
+        }
+
+        var definition = new TriggerDef(name, table, before, events, condition, body, _compatibility, TextFrom(startToken), 0);
+        return new CreateTriggerStmt(definition, orReplace);
+    }
+
+    /// <summary>EXEC name [@p = value | value, ...] or CALL name(value, ...), with the keyword already read.</summary>
+    private ExecStmt Exec()
+    {
+        Advance();
+        var name = Identifier();
+        var args = new List<(string? Name, Expr Value)>();
+        if (AcceptSymbol("("))
+        {
+            while (!AcceptSymbol(")"))
+            {
+                args.Add(Argument());
+                AcceptSymbol(",");
+            }
+        }
+        else if (Peek().Kind != TokenKind.End && !IsSymbol(";"))
+        {
+            do
+            {
+                args.Add(Argument());
+            }
+            while (AcceptSymbol(","));
+        }
+
+        return new ExecStmt(name, args);
+    }
+
+    private (string? Name, Expr Value) Argument()
+    {
+        if (Peek().Kind == TokenKind.Parameter && IsSymbol("=", 1))
+        {
+            var name = Advance().Text;
+            _index++;
+            return (name, Expression());
+        }
+
+        return (null, Expression());
     }
 
     /// <summary>CREATE SEQUENCE name [START [WITH] n] [INCREMENT [BY] n] [CACHE n | NOCACHE]. Other options are not supported.</summary>
@@ -1196,6 +1569,9 @@ internal sealed class Parser
         public List<CheckDef> Checks { get; } = [];
 
         public List<IndexDef> Indexes { get; } = [];
+
+        /// <summary>The columns of a PERIOD FOR SYSTEM_TIME clause, in the order written, or null when there is none.</summary>
+        public string[]? Period { get; set; }
     }
 
     private CreateTableStmt CreateTable(bool ifNotExists)
@@ -1227,6 +1603,12 @@ internal sealed class Parser
             {
                 parts.Indexes.Add(new IndexDef(constraintName ?? UniqueName(parts), IdentifierList(), true, null));
             }
+            else if (IsWord("PERIOD") && IsWord("FOR", 1))
+            {
+                _index += 2;
+                ExpectWord("SYSTEM_TIME");
+                parts.Period = IdentifierList();
+            }
             else if (AcceptWord("CHECK"))
             {
                 AddCheck(parts, constraintName);
@@ -1254,8 +1636,62 @@ internal sealed class Parser
             }
         }
 
-        var definition = new TableDef(parts.Name, parts.Columns, parts.PrimaryKey, parts.ForeignKeys, parts.Checks, parts.Indexes);
+        var versioning = SystemVersioningClause(parts);
+        var definition = new TableDef(parts.Name, parts.Columns, parts.PrimaryKey, parts.ForeignKeys, parts.Checks, parts.Indexes)
+        {
+            Versioning = versioning,
+        };
         return new CreateTableStmt(definition, ifNotExists);
+    }
+
+    /// <summary>
+    /// WITH (SYSTEM_VERSIONING = ON [(HISTORY_TABLE = name)]). The table needs one ROW START and one ROW END column, which
+    /// the PERIOD clause, when written, must name in that order.
+    /// </summary>
+    private SystemVersioning? SystemVersioningClause(TableParts parts)
+    {
+        if (!(IsWord("WITH") && IsSymbol("(", 1) && IsWord("SYSTEM_VERSIONING", 2)))
+        {
+            return null;
+        }
+
+        _index++;
+        ExpectSymbol("(");
+        ExpectWord("SYSTEM_VERSIONING");
+        ExpectSymbol("=");
+        if (IsWord("OFF"))
+        {
+            throw NotSupported("SYSTEM_VERSIONING = OFF is not supported.");
+        }
+
+        ExpectWord("ON");
+        string? history = null;
+        if (AcceptSymbol("("))
+        {
+            ExpectWord("HISTORY_TABLE");
+            ExpectSymbol("=");
+            history = Identifier();
+            ExpectSymbol(")");
+        }
+
+        ExpectSymbol(")");
+
+        var starts = parts.Columns.Where(c => c.RowPeriod == "START").ToList();
+        var ends = parts.Columns.Where(c => c.RowPeriod == "END").ToList();
+        if (starts.Count != 1 || ends.Count != 1)
+        {
+            throw Error("A system-versioned table needs one column GENERATED ALWAYS AS ROW START and one GENERATED ALWAYS AS ROW END");
+        }
+
+        if (parts.Period is { } period
+            && (period.Length != 2
+                || !string.Equals(period[0], starts[0].Name, StringComparison.OrdinalIgnoreCase)
+                || !string.Equals(period[1], ends[0].Name, StringComparison.OrdinalIgnoreCase)))
+        {
+            throw Error("PERIOD FOR SYSTEM_TIME must name the ROW START column and then the ROW END column");
+        }
+
+        return new SystemVersioning(history ?? $"MSSQL_TemporalHistoryFor_{parts.Name}", starts[0].Name, ends[0].Name);
     }
 
     private void ColumnDefinition(TableParts parts)
@@ -1275,6 +1711,7 @@ internal sealed class Parser
         string? collation = null;
         Expr? generated = null;
         string? generatedSql = null;
+        string? rowPeriod = null;
         while (true)
         {
             string? constraintName = null;
@@ -1321,7 +1758,22 @@ internal sealed class Parser
                 }
 
                 ExpectWord("AS");
-                if (IsSymbol("("))
+                if (AcceptWord("ROW"))
+                {
+                    // SQL Server: the period columns of a system-versioned table, which the engine sets on each write.
+                    if (AcceptWord("START"))
+                    {
+                        rowPeriod = "START";
+                    }
+                    else
+                    {
+                        ExpectWord("END");
+                        rowPeriod = "END";
+                    }
+
+                    AcceptWord("HIDDEN");
+                }
+                else if (IsSymbol("("))
                 {
                     generated = GeneratedExpression(out generatedSql);
                     AcceptStoredKind();
@@ -1403,6 +1855,12 @@ internal sealed class Parser
             throw Error($"Column {name} generates its values, so it must be an integer type");
         }
 
+        // The period columns of a system-versioned table are always set, so they are never NULL.
+        if (rowPeriod is not null)
+        {
+            notNull = true;
+        }
+
         if (generated is not null && (defaultExpr is not null || autoincrement))
         {
             throw Error($"Generated column {name} cannot also have a DEFAULT or generate its values");
@@ -1415,6 +1873,7 @@ internal sealed class Parser
             Collation = collation,
             Generated = generated,
             GeneratedSql = generatedSql,
+            RowPeriod = rowPeriod,
         });
     }
 
@@ -1721,6 +2180,27 @@ internal sealed class Parser
     private Statement Drop()
     {
         ExpectWord("DROP");
+        if (AcceptWord("VIEW"))
+        {
+            var ifViewExists = AcceptIfExists();
+            return new DropViewStmt(Identifier(), ifViewExists);
+        }
+
+        if (AcceptWord("PROCEDURE") || AcceptWord("PROC"))
+        {
+            var ifProcedureExists = AcceptIfExists();
+            return new DropProcedureStmt(Identifier(), ifProcedureExists);
+        }
+
+        if (AcceptWord("TRIGGER"))
+        {
+            var ifTriggerExists = AcceptIfExists();
+            var triggerName = Identifier();
+            // MySQL and PostgreSQL name the table too: DROP TRIGGER name ON table.
+            var triggerTable = AcceptWord("ON") ? Identifier() : null;
+            return new DropTriggerStmt(triggerName, triggerTable, ifTriggerExists);
+        }
+
         if (AcceptWord("INDEX"))
         {
             var ifIndexExists = AcceptIfExists();
@@ -2087,12 +2567,39 @@ internal sealed class Parser
             {
                 expr = new CollateExpr(expr, Identifier());
             }
+            else if (IsXmlMethod())
+            {
+                // SQL Server's XML methods: xml.value(path, type), xml.query(path) and xml.exist(path).
+                _index++;
+                var method = Advance().Text.ToUpperInvariant();
+                ExpectSymbol("(");
+                var path = Expression();
+                if (method == "VALUE")
+                {
+                    ExpectSymbol(",");
+                    if (Expression() is not Literal { Value: string type })
+                    {
+                        throw Error("The type of .value() must be a string literal");
+                    }
+
+                    ExpectSymbol(")");
+                    expr = new CastExpr(new Call("XML_VALUE", [expr, path], false, false), type);
+                }
+                else
+                {
+                    ExpectSymbol(")");
+                    expr = new Call(method == "QUERY" ? "XML_QUERY" : "XML_EXISTS", [expr, path], false, false);
+                }
+            }
             else
             {
                 return expr;
             }
         }
     }
+
+    private bool IsXmlMethod() =>
+        IsSymbol(".") && (IsWord("VALUE", 1) || IsWord("QUERY", 1) || IsWord("EXIST", 1)) && IsSymbol("(", 2);
 
     private Expr Primary()
     {
@@ -2322,6 +2829,11 @@ internal sealed class Parser
             : Identifier();
         if (AcceptSymbol("("))
         {
+            if (XmlKeywordFunctions.Contains(name.ToUpperInvariant()))
+            {
+                return XmlCall(name.ToUpperInvariant());
+            }
+
             var distinct = AcceptWord("DISTINCT");
             if (AcceptSymbol("*"))
             {
@@ -2354,12 +2866,112 @@ internal sealed class Parser
             return FinishCall(new Call(name, args, distinct, Star: false));
         }
 
+        if (IsXmlMethod())
+        {
+            return new ColumnRef(null, name);
+        }
+
         if (AcceptSymbol("."))
         {
             return new ColumnRef(name, Identifier());
         }
 
         return new ColumnRef(null, name);
+    }
+
+    /// <summary>The XML functions whose arguments use keywords (DOCUMENT, NAME, AS, PASSING) rather than plain expressions.</summary>
+    private static readonly HashSet<string> XmlKeywordFunctions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "XMLPARSE", "XMLSERIALIZE", "XMLELEMENT", "XMLFOREST", "XMLEXISTS", "XMLQUERY",
+    };
+
+    /// <summary>
+    /// Reads the arguments of an XML function whose keywords the generic argument list cannot read. The opening parenthesis is
+    /// already consumed. XMLELEMENT's attributes become marker-led triples that XmlFunctions reads back.
+    /// </summary>
+    private Expr XmlCall(string name)
+    {
+        var args = new List<Expr>();
+        switch (name)
+        {
+            case "XMLPARSE" or "XMLSERIALIZE":
+                if (!AcceptWord("DOCUMENT"))
+                {
+                    AcceptWord("CONTENT");
+                }
+
+                args.Add(Expression());
+                if (name == "XMLSERIALIZE" && AcceptWord("AS"))
+                {
+                    TypeName();
+                }
+
+                break;
+
+            case "XMLELEMENT":
+                ExpectWord("NAME");
+                args.Add(new Literal(Identifier()));
+                while (AcceptSymbol(","))
+                {
+                    if (IsWord("XMLATTRIBUTES") && IsSymbol("(", 1))
+                    {
+                        _index += 2;
+                        do
+                        {
+                            var value = Expression();
+                            ExpectWord("AS");
+                            args.Add(new Literal(XmlFunctions.AttributeMarker));
+                            args.Add(new Literal(Identifier()));
+                            args.Add(value);
+                        }
+                        while (AcceptSymbol(","));
+                        ExpectSymbol(")");
+                    }
+                    else
+                    {
+                        args.Add(Expression());
+                    }
+                }
+
+                break;
+
+            case "XMLFOREST":
+                do
+                {
+                    var value = Expression();
+                    ExpectWord("AS");
+                    args.Add(new Literal(Identifier()));
+                    args.Add(value);
+                }
+                while (AcceptSymbol(","));
+                break;
+
+            default:
+                // XMLEXISTS and XMLQUERY: path PASSING [BY VALUE | BY REF] document [RETURNING CONTENT].
+                args.Add(Expression());
+                ExpectWord("PASSING");
+                if (AcceptWord("BY"))
+                {
+                    if (!AcceptWord("VALUE"))
+                    {
+                        ExpectWord("REF");
+                    }
+                }
+
+                args.Add(Expression());
+                if (name == "XMLQUERY" && AcceptWord("RETURNING"))
+                {
+                    if (!AcceptWord("CONTENT"))
+                    {
+                        ExpectWord("SEQUENCE");
+                    }
+                }
+
+                break;
+        }
+
+        ExpectSymbol(")");
+        return new Call(name, args, false, false);
     }
 
     /// <summary>
