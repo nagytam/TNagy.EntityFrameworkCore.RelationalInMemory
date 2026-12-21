@@ -52,14 +52,14 @@ public class ProviderComparisonTests
         ("NOT NULL is enforced for raw SQL writes", static options =>
         {
             using var context = Create(options);
-            Assert.ThrowsExactly<Microsoft.Data.Sqlite.SqliteException>(() =>
+            Assert.ThrowsExactly<RelationalInMemoryException>(() =>
                 context.Database.ExecuteSqlRaw("INSERT INTO Customers (Name) VALUES (NULL)"));
         }),
         ("Restrict blocks deleting a customer with orders (raw SQL)", static options =>
         {
             using var context = Create(options);
             SeedOrder(context);
-            Assert.ThrowsExactly<Microsoft.Data.Sqlite.SqliteException>(() =>
+            Assert.ThrowsExactly<RelationalInMemoryException>(() =>
                 context.Database.ExecuteSqlRaw("DELETE FROM Customers"));
         }),
         ("Failing SaveChanges is atomic", static options =>
@@ -137,7 +137,7 @@ public class ProviderComparisonTests
         {
             using var context = Create(options);
             context.Database.ExecuteSqlRaw("INSERT INTO Products (Id, Sku, Price) VALUES (1, 'PK-A', 1)");
-            Assert.ThrowsExactly<Microsoft.Data.Sqlite.SqliteException>(() =>
+            Assert.ThrowsExactly<RelationalInMemoryException>(() =>
                 context.Database.ExecuteSqlRaw("INSERT INTO Products (Id, Sku, Price) VALUES (1, 'PK-B', 1)"));
         }),
         ("Duplicate primary key across contexts is rejected", static options =>

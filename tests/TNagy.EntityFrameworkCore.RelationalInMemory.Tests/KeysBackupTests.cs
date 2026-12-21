@@ -37,14 +37,16 @@ public class KeysBackupTests : KeysTestBase
             using var target = CreateKeysContext(targetName);
             target.Database.RestoreFromXml(_file);
 
-            var filtered = ReadRows(target,
-                "SELECT name FROM pragma_index_list('Employees') WHERE name = 'IX_Employees_Email' AND partial = 1");
+            var filtered = PragmaRows(target, "index_list", "Employees")
+                .Where(r => (string)r["name"]! == "IX_Employees_Email" && (long)r["partial"]! == 1)
+                .Select(r => (string)r["name"]!)
+                .ToList();
             CollectionAssert.AreEqual(new[] { "IX_Employees_Email" }, filtered);
 
             target.Employees.Add(new Employee { Email = "a@example.com", IsActive = true });
             var exception = Assert.ThrowsExactly<DbUpdateException>(() => target.SaveChanges());
 
-            Assert.AreEqual(SqliteConstraintUnique, SqliteExtendedErrorCode(exception));
+            Assert.AreEqual(RelationalInMemoryErrorCode.UniqueViolation, ErrorCodeOf(exception));
         }
         finally
         {
@@ -75,7 +77,7 @@ public class KeysBackupTests : KeysTestBase
             target.Bins.Add(new Bin { ShelfWarehouseCode = "Z", ShelfNumber = 9, Label = "orphan" });
             var exception = Assert.ThrowsExactly<DbUpdateException>(() => target.SaveChanges());
 
-            Assert.AreEqual(SqliteConstraintForeignKey, SqliteExtendedErrorCode(exception));
+            Assert.AreEqual(RelationalInMemoryErrorCode.ForeignKeyViolation, ErrorCodeOf(exception));
         }
         finally
         {

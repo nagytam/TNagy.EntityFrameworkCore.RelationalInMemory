@@ -1,0 +1,60 @@
+using Microsoft.EntityFrameworkCore.Diagnostics;
+// EF marks some relational services experimental (EF9002, EF9100) and keeps the query factories internal (EF1001).
+// A relational provider must register them, so the diagnostics are expected here.
+#pragma warning disable EF1001, EF9002, EF9100
+
+using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Metadata;
+using Microsoft.EntityFrameworkCore.Metadata.Conventions.Infrastructure;
+using Microsoft.EntityFrameworkCore.Migrations;
+using Microsoft.EntityFrameworkCore.Query;
+using Microsoft.EntityFrameworkCore.Query.Internal;
+using Microsoft.EntityFrameworkCore.Storage;
+using Microsoft.EntityFrameworkCore.Update;
+using Microsoft.Extensions.DependencyInjection;
+
+namespace TNagy.EntityFrameworkCore.RelationalInMemory.Infrastructure;
+
+/// <summary>Registers the RelationalInMemory provider's services with Entity Framework Core.</summary>
+public static class RelationalInMemoryServiceCollectionExtensions
+{
+    /// <summary>Adds the services the RelationalInMemory provider needs.</summary>
+    public static IServiceCollection AddEntityFrameworkRelationalInMemory(this IServiceCollection serviceCollection)
+    {
+        ArgumentNullException.ThrowIfNull(serviceCollection);
+
+        var builder = new EntityFrameworkRelationalServicesBuilder(serviceCollection)
+            // Provider-specific services.
+            .TryAdd<LoggingDefinitions, RelationalInMemoryLoggingDefinitions>()
+            .TryAdd<IDatabaseProvider, RelationalInMemoryDatabaseProvider>()
+            .TryAdd<IRelationalTypeMappingSource, RelationalInMemoryTypeMappingSource>()
+            .TryAdd<ISqlGenerationHelper, RelationalSqlGenerationHelper>()
+            .TryAdd<IRelationalConnection, RelationalInMemoryRelationalConnection>()
+            .TryAdd<IRelationalDatabaseCreator, RelationalInMemoryDatabaseCreator>()
+            .TryAdd<IUpdateSqlGenerator, RelationalInMemoryUpdateSqlGenerator>()
+            // Relational defaults the provider uses unchanged.
+            .TryAdd<IModificationCommandBatchFactory, RelationalInMemoryModificationCommandBatchFactory>()
+            .TryAdd<IQuerySqlGeneratorFactory, RelationalInMemoryQuerySqlGeneratorFactory>()
+            .TryAdd<IRelationalCommandBuilderFactory, RelationalCommandBuilderFactory>()
+            .TryAdd<IRelationalQueryStringFactory, RelationalQueryStringFactory>()
+            .TryAdd<IRelationalTransactionFactory, RelationalTransactionFactory>()
+            .TryAdd<IParameterNameGeneratorFactory, ParameterNameGeneratorFactory>()
+            .TryAdd<ISqlExpressionFactory, SqlExpressionFactory>()
+            .TryAdd<ISqlAliasManagerFactory, SqlAliasManagerFactory>()
+            .TryAdd<IRelationalSqlTranslatingExpressionVisitorFactory, RelationalSqlTranslatingExpressionVisitorFactory>()
+            .TryAdd<IRelationalParameterBasedSqlProcessorFactory, RelationalParameterBasedSqlProcessorFactory>()
+            .TryAdd<IRelationalLiftableConstantFactory, RelationalLiftableConstantFactory>()
+            .TryAdd<IMemberTranslatorProvider, RelationalMemberTranslatorProvider>()
+            .TryAdd<IMethodCallTranslatorProvider, RelationalMethodCallTranslatorProvider>()
+            .TryAdd<IAggregateMethodCallTranslatorProvider, RelationalAggregateMethodCallTranslatorProvider>()
+            .TryAdd<IRelationalAnnotationProvider, RelationalAnnotationProvider>()
+            .TryAdd<IMigrationsAnnotationProvider, MigrationsAnnotationProvider>()
+            .TryAdd<IProviderConventionSetBuilder, RelationalInMemoryConventionSetBuilder>()
+            .TryAdd<IModelRuntimeInitializer, RelationalModelRuntimeInitializer>()
+            .TryAdd<IModelValidator, RelationalModelValidator>();
+
+        builder.TryAddCoreServices();
+
+        return serviceCollection;
+    }
+}

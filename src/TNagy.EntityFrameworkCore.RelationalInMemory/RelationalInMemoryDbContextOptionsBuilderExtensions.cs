@@ -10,7 +10,7 @@ public static class RelationalInMemoryDbContextOptionsBuilderExtensions
 {
     /// <summary>
     /// Uses a named, shared, in-memory relational database with full relational integrity:
-    /// foreign keys, unique and check constraints, NOT NULL and transactions.
+    /// foreign keys, unique and check constraints, NOT NULL, indexes and transactions.
     /// </summary>
     /// <param name="optionsBuilder">The options builder.</param>
     /// <param name="databaseName">
@@ -26,22 +26,12 @@ public static class RelationalInMemoryDbContextOptionsBuilderExtensions
         bool enforceForeignKeys = true)
     {
         ArgumentNullException.ThrowIfNull(optionsBuilder);
-
-        RelationalInMemoryOptionsExtension extension;
-        if (databaseName is null)
-        {
-            extension = new RelationalInMemoryOptionsExtension(new AnonymousDatabase(), enforceForeignKeys);
-        }
-        else
+        if (databaseName is not null)
         {
             ArgumentException.ThrowIfNullOrWhiteSpace(databaseName);
-            RelationalInMemoryDatabase.EnsureAlive(databaseName);
-            extension = new RelationalInMemoryOptionsExtension(databaseName, enforceForeignKeys);
         }
 
-        optionsBuilder.UseSqlite(RelationalInMemoryDatabase.GetConnectionString(extension.DatabaseName));
-        optionsBuilder.AddInterceptors(RelationalInMemoryConnectionInterceptor.Instance);
-
+        var extension = new RelationalInMemoryOptionsExtension(databaseName, enforceForeignKeys);
         ((IDbContextOptionsBuilderInfrastructure)optionsBuilder).AddOrUpdateExtension(extension);
 
         return optionsBuilder;

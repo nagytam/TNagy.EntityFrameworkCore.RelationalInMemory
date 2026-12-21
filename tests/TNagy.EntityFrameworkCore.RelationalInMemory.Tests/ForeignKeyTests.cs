@@ -48,7 +48,7 @@ public class ForeignKeyTests : RelationalInMemoryTestBase
 
         var exception = Assert.ThrowsExactly<DbUpdateException>(() => context.SaveChanges());
 
-        Assert.AreEqual(SqliteConstraintForeignKey, SqliteExtendedErrorCode(exception));
+        Assert.AreEqual(RelationalInMemoryErrorCode.ForeignKeyViolation, ErrorCodeOf(exception));
         StringAssert.Contains(exception.InnerException!.Message, "FOREIGN KEY constraint failed");
     }
 
@@ -63,7 +63,7 @@ public class ForeignKeyTests : RelationalInMemoryTestBase
 
         var exception = Assert.ThrowsExactly<DbUpdateException>(() => context.SaveChanges());
 
-        Assert.AreEqual(SqliteConstraintForeignKey, SqliteExtendedErrorCode(exception));
+        Assert.AreEqual(RelationalInMemoryErrorCode.ForeignKeyViolation, ErrorCodeOf(exception));
     }
 
     [TestMethod]
@@ -73,11 +73,11 @@ public class ForeignKeyTests : RelationalInMemoryTestBase
         SeedCustomerWithOrder(context);
 
         // Raw SQL bypasses EF's change tracker so the database itself enforces RESTRICT.
-        var exception = Assert.ThrowsExactly<Microsoft.Data.Sqlite.SqliteException>(() =>
+        var exception = Assert.ThrowsExactly<RelationalInMemoryException>(() =>
             context.Database.ExecuteSqlRaw("DELETE FROM Customers"));
 
-        // SQLITE_CONSTRAINT (19) is the primary code for a statement-level foreign key failure.
-        Assert.AreEqual(19, exception.SqliteErrorCode);
+        // A statement-level foreign key failure is reported as ForeignKeyViolation.
+        Assert.AreEqual(RelationalInMemoryErrorCode.ForeignKeyViolation, exception.Code);
         StringAssert.Contains(exception.Message, "FOREIGN KEY constraint failed");
         Assert.AreEqual(1, context.Orders.Count(), "the failed delete must not remove the dependent");
     }
@@ -152,11 +152,7 @@ public class ForeignKeyTests : RelationalInMemoryTestBase
     {
         using var context = CreateContext();
 
-        using var command = context.Database.GetDbConnection().CreateCommand();
-        command.CommandText = "SELECT COUNT(*) FROM pragma_foreign_key_list('OrderLines')";
-        context.Database.OpenConnection();
-
-        Assert.AreEqual(2L, command.ExecuteScalar());
+        Assert.AreEqual(2, PragmaRows(context, "foreign_key_list", "OrderLines").Count);
     }
 
     private static long ReadPragma(TestDbContext context, string pragma)

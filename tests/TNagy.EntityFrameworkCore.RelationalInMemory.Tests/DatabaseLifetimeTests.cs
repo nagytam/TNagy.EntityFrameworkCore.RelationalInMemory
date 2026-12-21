@@ -111,18 +111,24 @@ public class DatabaseLifetimeTests : RelationalInMemoryTestBase
     }
 
     [TestMethod]
-    public void GetConnectionString_RejectsBlankName()
+    public void Exists_RejectsBlankName()
     {
-        Assert.ThrowsExactly<ArgumentException>(() => RelationalInMemoryDatabase.GetConnectionString("   "));
+        Assert.ThrowsExactly<ArgumentException>(() => RelationalInMemoryDatabase.Exists("   "));
     }
 
     [TestMethod]
-    public void GetConnectionString_IsSharedInMemory()
+    public void Exists_ReportsWhetherTheNamedDatabaseIsAlive()
     {
-        var connectionString = RelationalInMemoryDatabase.GetConnectionString("abc");
+        var name = $"exists-{Guid.NewGuid():N}";
+        Assert.IsFalse(RelationalInMemoryDatabase.Exists(name));
 
-        StringAssert.Contains(connectionString, "Mode=Memory");
-        StringAssert.Contains(connectionString, "Cache=Shared");
+        using var context = new TestDbContext(OptionsFor(name));
+        context.Database.EnsureCreated();
+        Assert.IsTrue(RelationalInMemoryDatabase.Exists(name));
+
+        Assert.IsTrue(RelationalInMemoryDatabase.Drop(name));
+        Assert.IsFalse(RelationalInMemoryDatabase.Exists(name));
+        Assert.IsFalse(RelationalInMemoryDatabase.Drop(name));
     }
 
     [TestMethod]

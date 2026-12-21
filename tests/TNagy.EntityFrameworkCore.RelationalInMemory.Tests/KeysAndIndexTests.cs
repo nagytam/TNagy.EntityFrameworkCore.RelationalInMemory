@@ -1,4 +1,3 @@
-using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using TNagy.EntityFrameworkCore.RelationalInMemory.Tests.Model;
@@ -8,8 +7,6 @@ namespace TNagy.EntityFrameworkCore.RelationalInMemory.Tests;
 /// <summary>Shared helpers for tests that use the keys model (<see cref="KeysDbContext"/>).</summary>
 public abstract class KeysTestBase : RelationalInMemoryTestBase
 {
-    protected const int SqliteConstraintPrimaryKey = 1555;
-
     protected KeysDbContext CreateKeysContext(string? databaseName = null)
     {
         var options = new DbContextOptionsBuilder<KeysDbContext>()
@@ -19,40 +16,6 @@ public abstract class KeysTestBase : RelationalInMemoryTestBase
         var context = new KeysDbContext(options);
         context.Database.EnsureCreated();
         return context;
-    }
-
-    /// <summary>Returns the rows of a scalar-or-table query as strings, one string per row.</summary>
-    protected static List<string> ReadRows(DbContext context, string sql)
-    {
-        context.Database.OpenConnection();
-        using var command = context.Database.GetDbConnection().CreateCommand();
-        command.CommandText = sql;
-        using var reader = command.ExecuteReader();
-
-        var rows = new List<string>();
-        while (reader.Read())
-        {
-            rows.Add(string.Join("|", Enumerable.Range(0, reader.FieldCount).Select(i => reader.GetValue(i).ToString())));
-        }
-
-        return rows;
-    }
-
-    /// <summary>Returns the detail column of EXPLAIN QUERY PLAN for <paramref name="sql"/>, one entry per plan step, joined into one string.</summary>
-    protected static string QueryPlan(DbContext context, string sql)
-    {
-        context.Database.OpenConnection();
-        using var command = context.Database.GetDbConnection().CreateCommand();
-        command.CommandText = "EXPLAIN QUERY PLAN " + sql;
-        using var reader = command.ExecuteReader();
-
-        var details = new List<string>();
-        while (reader.Read())
-        {
-            details.Add(reader.GetString(3));
-        }
-
-        return string.Join(" ; ", details);
     }
 }
 
@@ -64,7 +27,11 @@ public class PrimaryKeyTests : KeysTestBase
     {
         using var context = CreateKeysContext();
 
-        var rows = ReadRows(context, "SELECT name FROM pragma_table_info('Shelves') WHERE pk > 0 ORDER BY pk");
+        var rows = PragmaRows(context, "table_info", "Shelves")
+            .Where(r => (long)r["pk"]! > 0)
+            .OrderBy(r => (long)r["pk"]!)
+            .Select(r => (string)r["name"]!)
+            .ToList();
 
         CollectionAssert.AreEqual(new[] { "WarehouseCode", "ShelfNumber" }, rows);
     }
@@ -82,7 +49,7 @@ public class PrimaryKeyTests : KeysTestBase
         second.Shelves.Add(new Shelf { WarehouseCode = "A", ShelfNumber = 1 });
         var exception = Assert.ThrowsExactly<DbUpdateException>(() => second.SaveChanges());
 
-        Assert.AreEqual(SqliteConstraintPrimaryKey, SqliteExtendedErrorCode(exception));
+        Assert.AreEqual(RelationalInMemoryErrorCode.PrimaryKeyViolation, ErrorCodeOf(exception));
     }
 
     [TestMethod]
@@ -107,12 +74,12 @@ public class PrimaryKeyTests : KeysTestBase
             seed.SaveChanges();
         }
 
-        // A separate context, so EF's identity map does not reject the key before SQLite sees it.
+        // A separate context, so the identity map does not reject the key before the engine sees it.
         using var context = CreateKeysContext();
         context.Regions.Add(new Region { Code = "EU", Name = "Europe again" });
         var exception = Assert.ThrowsExactly<DbUpdateException>(() => context.SaveChanges());
 
-        Assert.AreEqual(SqliteConstraintPrimaryKey, SqliteExtendedErrorCode(exception));
+        Assert.AreEqual(RelationalInMemoryErrorCode.PrimaryKeyViolation, ErrorCodeOf(exception));
     }
 
     [TestMethod]
@@ -145,9 +112,17 @@ public class PrimaryKeyTests : KeysTestBase
     {
         using var context = CreateKeysContext();
 
-        var sql = ReadRows(context, "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'Employees'").Single();
+        // Ids are not reused after the newest row is deleted: the counter outlives the row, as AUTOINCREMENT does.
+        context.Employees.Add(new Employee { Email = "a@example.com", IsActive = true });
+        context.SaveChanges();
+        var first = context.Employees.Single().Id;
+        context.Employees.Remove(context.Employees.Single());
+        context.SaveChanges();
 
-        StringAssert.Contains(sql, "AUTOINCREMENT");
+        context.Employees.Add(new Employee { Email = "b@example.com", IsActive = true });
+        context.SaveChanges();
+
+        Assert.IsGreaterThan(first, context.Employees.Single().Id);
     }
 
     [TestMethod]
@@ -158,10 +133,10 @@ public class PrimaryKeyTests : KeysTestBase
         context.SaveChanges();
         var id = context.Employees.Single().Id;
 
-        var exception = Assert.ThrowsExactly<SqliteException>(() => context.Database.ExecuteSqlRaw(
+        var exception = Assert.ThrowsExactly<RelationalInMemoryException>(() => context.Database.ExecuteSqlRaw(
             "INSERT INTO Employees (Id, Email, IsActive) VALUES ({0}, 'y@example.com', 1)", id));
 
-        Assert.AreEqual(SqliteConstraintPrimaryKey, exception.SqliteExtendedErrorCode);
+        Assert.AreEqual(RelationalInMemoryErrorCode.PrimaryKeyViolation, exception.Code);
     }
 
     [TestMethod]
@@ -173,10 +148,10 @@ public class PrimaryKeyTests : KeysTestBase
             new Shelf { WarehouseCode = "A", ShelfNumber = 2 });
         context.SaveChanges();
 
-        var exception = Assert.ThrowsExactly<SqliteException>(() => context.Database.ExecuteSqlRaw(
+        var exception = Assert.ThrowsExactly<RelationalInMemoryException>(() => context.Database.ExecuteSqlRaw(
             "UPDATE Shelves SET ShelfNumber = 1 WHERE ShelfNumber = 2"));
 
-        Assert.AreEqual(SqliteConstraintPrimaryKey, exception.SqliteExtendedErrorCode);
+        Assert.AreEqual(RelationalInMemoryErrorCode.PrimaryKeyViolation, exception.Code);
     }
 }
 
@@ -188,20 +163,12 @@ public class IndexTests : KeysTestBase
     {
         using var context = CreateKeysContext();
 
-        var rows = ReadRows(context,
-            "SELECT name FROM pragma_index_list('Tickets') WHERE name = 'IX_Tickets_Status' AND \"unique\" = 0");
+        var rows = PragmaRows(context, "index_list", "Tickets")
+            .Where(r => (string)r["name"]! == "IX_Tickets_Status" && (long)r["unique"]! == 0)
+            .Select(r => (string)r["name"]!)
+            .ToList();
 
         CollectionAssert.AreEqual(new[] { "IX_Tickets_Status" }, rows);
-    }
-
-    [TestMethod]
-    public void NonUniqueIndex_IsUsedByTheQueryPlan()
-    {
-        using var context = CreateKeysContext();
-
-        var plan = QueryPlan(context, "SELECT Id FROM Tickets WHERE Status = 'open'");
-
-        StringAssert.Contains(plan, "IX_Tickets_Status");
     }
 
     [TestMethod]
@@ -239,29 +206,7 @@ public class IndexTests : KeysTestBase
         context.Bins.Add(new Bin { ShelfWarehouseCode = "A", ShelfNumber = 1, Label = "top" });
         var exception = Assert.ThrowsExactly<DbUpdateException>(() => context.SaveChanges());
 
-        Assert.AreEqual(SqliteConstraintUnique, SqliteExtendedErrorCode(exception));
-    }
-
-    [TestMethod]
-    public void CompositeUniqueIndex_IsUsedByTheQueryPlan()
-    {
-        using var context = CreateKeysContext();
-
-        var plan = QueryPlan(context,
-            "SELECT Id FROM Bins WHERE ShelfWarehouseCode = 'A' AND ShelfNumber = 1 AND Label = 'top'");
-
-        StringAssert.Contains(plan, "IX_Bins_ShelfWarehouseCode_ShelfNumber_Label");
-    }
-
-    [TestMethod]
-    public void ForeignKeyColumns_AreIndexedByEf()
-    {
-        using var context = CreateKeysContext();
-
-        var plan = QueryPlan(context, "SELECT Id FROM Bins WHERE ShelfWarehouseCode = 'A' AND ShelfNumber = 1");
-
-        StringAssert.StartsWith(plan, "SEARCH Bins USING");
-        Assert.IsFalse(plan.Contains("SCAN Bins"), plan);
+        Assert.AreEqual(RelationalInMemoryErrorCode.UniqueViolation, ErrorCodeOf(exception));
     }
 
     [TestMethod]
@@ -269,8 +214,10 @@ public class IndexTests : KeysTestBase
     {
         using var context = CreateKeysContext();
 
-        var rows = ReadRows(context,
-            "SELECT name FROM pragma_index_list('Employees') WHERE name = 'IX_Employees_Email' AND partial = 1");
+        var rows = PragmaRows(context, "index_list", "Employees")
+            .Where(r => (string)r["name"]! == "IX_Employees_Email" && (long)r["partial"]! == 1)
+            .Select(r => (string)r["name"]!)
+            .ToList();
 
         CollectionAssert.AreEqual(new[] { "IX_Employees_Email" }, rows);
     }
@@ -298,7 +245,7 @@ public class IndexTests : KeysTestBase
         context.Employees.Add(new Employee { Email = "dup@example.com", IsActive = true });
         var exception = Assert.ThrowsExactly<DbUpdateException>(() => context.SaveChanges());
 
-        Assert.AreEqual(SqliteConstraintUnique, SqliteExtendedErrorCode(exception));
+        Assert.AreEqual(RelationalInMemoryErrorCode.UniqueViolation, ErrorCodeOf(exception));
     }
 
     [TestMethod]
@@ -313,7 +260,7 @@ public class IndexTests : KeysTestBase
         context.Employees.Single(e => !e.IsActive).IsActive = true;
         var exception = Assert.ThrowsExactly<DbUpdateException>(() => context.SaveChanges());
 
-        Assert.AreEqual(SqliteConstraintUnique, SqliteExtendedErrorCode(exception));
+        Assert.AreEqual(RelationalInMemoryErrorCode.UniqueViolation, ErrorCodeOf(exception));
     }
 }
 
@@ -328,7 +275,7 @@ public class ForeignKeyShapeTests : KeysTestBase
         context.Bins.Add(new Bin { ShelfWarehouseCode = "A", ShelfNumber = 99, Label = "orphan" });
         var exception = Assert.ThrowsExactly<DbUpdateException>(() => context.SaveChanges());
 
-        Assert.AreEqual(SqliteConstraintForeignKey, SqliteExtendedErrorCode(exception));
+        Assert.AreEqual(RelationalInMemoryErrorCode.ForeignKeyViolation, ErrorCodeOf(exception));
     }
 
     [TestMethod]
@@ -344,7 +291,7 @@ public class ForeignKeyShapeTests : KeysTestBase
         context.Bins.Add(new Bin { ShelfWarehouseCode = "A", ShelfNumber = 2, Label = "mismatch" });
         var exception = Assert.ThrowsExactly<DbUpdateException>(() => context.SaveChanges());
 
-        Assert.AreEqual(SqliteConstraintForeignKey, SqliteExtendedErrorCode(exception));
+        Assert.AreEqual(RelationalInMemoryErrorCode.ForeignKeyViolation, ErrorCodeOf(exception));
     }
 
     [TestMethod]
@@ -391,7 +338,7 @@ public class ForeignKeyShapeTests : KeysTestBase
 
         var exception = Assert.ThrowsExactly<DbUpdateException>(() => context.SaveChanges());
 
-        Assert.AreEqual(SqliteConstraintForeignKey, SqliteExtendedErrorCode(exception));
+        Assert.AreEqual(RelationalInMemoryErrorCode.ForeignKeyViolation, ErrorCodeOf(exception));
     }
 
     [TestMethod]
@@ -407,10 +354,10 @@ public class ForeignKeyShapeTests : KeysTestBase
 
         // EF refuses to change a key property in its tracker, so the rule is checked at the database with raw SQL.
         using var context = CreateKeysContext();
-        var exception = Assert.ThrowsExactly<SqliteException>(() => context.Database.ExecuteSqlRaw(
+        var exception = Assert.ThrowsExactly<RelationalInMemoryException>(() => context.Database.ExecuteSqlRaw(
             "UPDATE Regions SET Name = 'European Union' WHERE Code = 'EU'"));
 
-        Assert.AreEqual(SqliteConstraintForeignKey, exception.SqliteExtendedErrorCode);
+        Assert.AreEqual(RelationalInMemoryErrorCode.ForeignKeyViolation, exception.Code);
     }
 
     [TestMethod]
@@ -426,7 +373,7 @@ public class ForeignKeyShapeTests : KeysTestBase
         context.Regions.Add(new Region { Code = "EU2", Name = "Europe" });
         var exception = Assert.ThrowsExactly<DbUpdateException>(() => context.SaveChanges());
 
-        Assert.AreEqual(SqliteConstraintUnique, SqliteExtendedErrorCode(exception));
+        Assert.AreEqual(RelationalInMemoryErrorCode.UniqueViolation, ErrorCodeOf(exception));
     }
 
     [TestMethod]
@@ -437,7 +384,7 @@ public class ForeignKeyShapeTests : KeysTestBase
 
         var exception = Assert.ThrowsExactly<DbUpdateException>(() => context.SaveChanges());
 
-        Assert.AreEqual(SqliteConstraintForeignKey, SqliteExtendedErrorCode(exception));
+        Assert.AreEqual(RelationalInMemoryErrorCode.ForeignKeyViolation, ErrorCodeOf(exception));
     }
 
     [TestMethod]
@@ -468,10 +415,13 @@ public class ForeignKeyShapeTests : KeysTestBase
     {
         using var context = CreateKeysContext();
 
-        var binsFk = ReadRows(context,
-            "SELECT \"from\" FROM pragma_foreign_key_list('Bins') ORDER BY \"from\"");
-        var ticketsFk = ReadRows(context,
-            "SELECT \"to\" FROM pragma_foreign_key_list('Tickets')");
+        var binsFk = PragmaRows(context, "foreign_key_list", "Bins")
+            .Select(r => (string)r["from"]!)
+            .OrderBy(column => column, StringComparer.Ordinal)
+            .ToList();
+        var ticketsFk = PragmaRows(context, "foreign_key_list", "Tickets")
+            .Select(r => (string)r["to"]!)
+            .ToList();
 
         CollectionAssert.AreEqual(new[] { "ShelfNumber", "ShelfWarehouseCode" }, binsFk);
         CollectionAssert.AreEqual(new[] { "Name" }, ticketsFk);

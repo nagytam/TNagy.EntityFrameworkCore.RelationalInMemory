@@ -28,11 +28,11 @@ public class OptionsTests : RelationalInMemoryTestBase
     }
 
     [TestMethod]
-    public void Extension_IsNotADatabaseProvider_SoSqliteStaysTheSingleProvider()
+    public void Extension_IsTheDatabaseProvider()
     {
         var options = OptionsFor(DatabaseName);
 
-        Assert.IsFalse(options.FindExtension<RelationalInMemoryOptionsExtension>()!.Info.IsDatabaseProvider);
+        Assert.IsTrue(options.FindExtension<RelationalInMemoryOptionsExtension>()!.Info.IsDatabaseProvider);
     }
 
     [TestMethod]

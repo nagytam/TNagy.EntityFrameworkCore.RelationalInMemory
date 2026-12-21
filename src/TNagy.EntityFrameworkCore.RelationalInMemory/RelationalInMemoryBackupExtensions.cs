@@ -3,6 +3,7 @@ using System.Data.Common;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Storage;
 using TNagy.EntityFrameworkCore.RelationalInMemory;
+using TNagy.EntityFrameworkCore.RelationalInMemory.Data;
 
 namespace Microsoft.EntityFrameworkCore;
 
@@ -94,19 +95,19 @@ public static class RelationalInMemoryBackupExtensions
 
         var connection = database.GetDbConnection();
         var openedHere = OpenIfClosed(database);
-        var foreignKeysWereOn = ReadForeignKeysPragma(connection);
+        var session = ((RelationalInMemoryConnection)connection).Session;
+        var foreignKeysWereOn = session.ForeignKeys;
         try
         {
-            // PRAGMA foreign_keys is a no-op inside a transaction, so it is switched off before the restore
-            // transaction starts. The restored data is then checked with PRAGMA foreign_key_check instead.
-            SetForeignKeysPragma(connection, enabled: false);
+            // Foreign keys are switched off for the restore; the restored data is checked with PRAGMA foreign_key_check.
+            session.ForeignKeys = false;
             try
             {
                 RelationalInMemoryBackup.Restore(connection, stream, () => database.BeginTransaction());
             }
             finally
             {
-                SetForeignKeysPragma(connection, foreignKeysWereOn);
+                session.ForeignKeys = foreignKeysWereOn;
             }
         }
         finally
@@ -132,19 +133,5 @@ public static class RelationalInMemoryBackupExtensions
         {
             database.CloseConnection();
         }
-    }
-
-    private static bool ReadForeignKeysPragma(DbConnection connection)
-    {
-        using var command = connection.CreateCommand();
-        command.CommandText = "PRAGMA foreign_keys";
-        return Convert.ToInt64(command.ExecuteScalar()) == 1;
-    }
-
-    private static void SetForeignKeysPragma(DbConnection connection, bool enabled)
-    {
-        using var command = connection.CreateCommand();
-        command.CommandText = enabled ? "PRAGMA foreign_keys = ON" : "PRAGMA foreign_keys = OFF";
-        command.ExecuteNonQuery();
     }
 }

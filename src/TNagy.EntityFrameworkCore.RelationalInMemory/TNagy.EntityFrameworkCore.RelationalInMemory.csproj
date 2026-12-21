@@ -18,7 +18,7 @@
     <Version>0.0.0.$(BuildNumber)</Version>
     <Authors>Tamas Nagy</Authors>
     <Description>An in-memory Entity Framework Core relational provider that keeps relational integrity: foreign keys, unique and check constraints, NOT NULL and transactions.</Description>
-    <PackageTags>entityframeworkcore;efcore;in-memory;relational;sqlite;testing;foreign-key</PackageTags>
+    <PackageTags>entityframeworkcore;efcore;in-memory;relational;testing;foreign-key;transactions</PackageTags>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <PackageProjectUrl>https://github.com/nagytam/TNagy.EntityFrameworkCore.RelationalInMemory</PackageProjectUrl>
@@ -36,7 +36,7 @@
   </ItemGroup>
 
   <ItemGroup>
-    <PackageReference Include="Microsoft.EntityFrameworkCore.Sqlite" Version="11.0.1" />
+    <PackageReference Include="Microsoft.EntityFrameworkCore.Relational" Version="11.0.1" />
   </ItemGroup>
 
 </Project>
