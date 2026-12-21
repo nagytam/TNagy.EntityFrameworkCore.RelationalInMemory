@@ -486,3 +486,14 @@ $RECYCLE.BIN/
 # Vim temporary swap files
 *.swp
 artifacts/
+
+# ---- Build output and packages: never commit these (added for this repository) ----
+[Bb]in/
+[Oo]bj/
+[Aa]rtifacts/
+[Tt]est[Rr]esult*/
+*.dll
+*.exe
+*.pdb
+*.nupkg
+*.snupkg
