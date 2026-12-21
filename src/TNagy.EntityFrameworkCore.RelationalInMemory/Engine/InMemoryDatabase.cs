@@ -137,6 +137,9 @@ internal sealed class InMemoryDatabase
         }
     }
 
+    /// <summary>True when a commit has changed any table since <paramref name="snapshot"/> was the committed state.</summary>
+    public bool ChangedSince(Catalog snapshot) => ChangedTables(snapshot, Committed).Count > 0;
+
     private static List<string> ChangedTables(Catalog @base, Catalog working)
     {
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);

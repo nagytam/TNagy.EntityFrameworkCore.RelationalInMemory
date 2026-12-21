@@ -15,6 +15,10 @@ internal enum StoreKind
     Guid,
     DateTime,
     Time,
+    Date,
+    DateTimeOffset,
+    TimeOfDay,
+    UnsignedInt64,
 }
 
 /// <summary>The SQL and value rules of each emulated database.</summary>
@@ -47,11 +51,15 @@ internal static class Dialect
             StoreKind.Single => "real",
             StoreKind.Double => "float",
             StoreKind.Decimal => "decimal(18, 2)",
+            StoreKind.UnsignedInt64 => "numeric(20, 0)",
             StoreKind.Text => "nvarchar(max)",
             StoreKind.Binary => "varbinary(max)",
             StoreKind.Guid => "uniqueidentifier",
             StoreKind.DateTime => "datetime2",
-            _ => "time",
+            StoreKind.Date => "date",
+            StoreKind.DateTimeOffset => "datetimeoffset",
+            StoreKind.Time or StoreKind.TimeOfDay => "time",
+            _ => throw Unknown(c, kind),
         },
         RelationalInMemoryCompatibility.PostgreSql => kind switch
         {
@@ -62,41 +70,22 @@ internal static class Dialect
             StoreKind.Single => "real",
             StoreKind.Double => "double precision",
             StoreKind.Decimal => "numeric(18, 2)",
+            StoreKind.UnsignedInt64 => "numeric(20, 0)",
             StoreKind.Text => "text",
             StoreKind.Binary => "bytea",
             StoreKind.Guid => "uuid",
             StoreKind.DateTime => "timestamp",
-            _ => "interval",
+            StoreKind.Date => "date",
+            StoreKind.DateTimeOffset => "timestamp with time zone",
+            StoreKind.Time => "interval",
+            StoreKind.TimeOfDay => "time",
+            _ => throw Unknown(c, kind),
         },
-        RelationalInMemoryCompatibility.MySql => kind switch
-        {
-            StoreKind.Int16 => "smallint",
-            StoreKind.Int32 => "int",
-            StoreKind.Int64 => "bigint",
-            StoreKind.Boolean => "tinyint(1)",
-            StoreKind.Single => "float",
-            StoreKind.Double => "double",
-            StoreKind.Decimal => "decimal(18, 2)",
-            StoreKind.Text => "longtext",
-            StoreKind.Binary => "longblob",
-            StoreKind.Guid => "char(36)",
-            StoreKind.DateTime => "datetime(6)",
-            _ => "time(6)",
-        },
+        RelationalInMemoryCompatibility.MySql => MySqlTypeName(kind),
         RelationalInMemoryCompatibility.MariaDb => kind switch
         {
-            StoreKind.Int16 => "smallint",
-            StoreKind.Int32 => "int",
-            StoreKind.Int64 => "bigint",
-            StoreKind.Boolean => "tinyint(1)",
-            StoreKind.Single => "float",
-            StoreKind.Double => "double",
-            StoreKind.Decimal => "decimal(18, 2)",
-            StoreKind.Text => "longtext",
-            StoreKind.Binary => "longblob",
             StoreKind.Guid => "uuid",
-            StoreKind.DateTime => "datetime(6)",
-            _ => "time(6)",
+            _ => MySqlTypeName(kind),
         },
         RelationalInMemoryCompatibility.Oracle => kind switch
         {
@@ -107,17 +96,22 @@ internal static class Dialect
             StoreKind.Single => "BINARY_FLOAT",
             StoreKind.Double => "BINARY_DOUBLE",
             StoreKind.Decimal => "NUMBER(18, 2)",
+            StoreKind.UnsignedInt64 => "VARCHAR2(20)",
             StoreKind.Text => "CLOB",
             StoreKind.Binary => "BLOB",
             StoreKind.Guid => "VARCHAR2(36)",
             StoreKind.DateTime => "TIMESTAMP",
-            _ => "INTERVAL DAY TO SECOND",
+            StoreKind.Date => "DATE",
+            StoreKind.DateTimeOffset => "TIMESTAMP WITH TIME ZONE",
+            StoreKind.Time => "INTERVAL DAY TO SECOND",
+            StoreKind.TimeOfDay => "VARCHAR2(16)",
+            _ => throw Unknown(c, kind),
         },
         RelationalInMemoryCompatibility.Sqlite => kind switch
         {
             StoreKind.Int16 or StoreKind.Int32 or StoreKind.Int64 or StoreKind.Boolean => "INTEGER",
             StoreKind.Single or StoreKind.Double => "REAL",
-            StoreKind.Decimal => "NUMERIC",
+            StoreKind.Decimal or StoreKind.UnsignedInt64 => "NUMERIC",
             StoreKind.Binary => "BLOB",
             _ => "TEXT",
         },
@@ -130,13 +124,40 @@ internal static class Dialect
             StoreKind.Single => "REAL",
             StoreKind.Double => "DOUBLE",
             StoreKind.Decimal => "DECIMAL(18, 2)",
+            StoreKind.UnsignedInt64 => "DECIMAL(20, 0)",
             StoreKind.Text => "CLOB(2G)",
             StoreKind.Binary => "BLOB(2G)",
             StoreKind.Guid => "CHAR(36)",
             StoreKind.DateTime => "TIMESTAMP",
-            _ => "TIME",
+            StoreKind.Date => "DATE",
+            StoreKind.DateTimeOffset => "VARCHAR(64)",
+            StoreKind.Time or StoreKind.TimeOfDay => "TIME",
+            _ => throw Unknown(c, kind),
         },
     };
+
+    private static string MySqlTypeName(StoreKind kind) => kind switch
+    {
+        StoreKind.Int16 => "smallint",
+        StoreKind.Int32 => "int",
+        StoreKind.Int64 => "bigint",
+        StoreKind.Boolean => "tinyint(1)",
+        StoreKind.Single => "float",
+        StoreKind.Double => "double",
+        StoreKind.Decimal => "decimal(18, 2)",
+        StoreKind.UnsignedInt64 => "decimal(20, 0)",
+        StoreKind.Text => "longtext",
+        StoreKind.Binary => "longblob",
+        StoreKind.Guid => "char(36)",
+        StoreKind.DateTime => "datetime(6)",
+        StoreKind.Date => "date",
+        StoreKind.DateTimeOffset => "varchar(64)",
+        StoreKind.Time or StoreKind.TimeOfDay => "time(6)",
+        _ => throw new ArgumentOutOfRangeException(nameof(kind), kind, null),
+    };
+
+    private static ArgumentOutOfRangeException Unknown(RelationalInMemoryCompatibility c, StoreKind kind) =>
+        new(nameof(kind), kind, $"No {c} type for this storage kind.");
 
     /// <summary>The column clause that makes an integer primary key generate its values.</summary>
     public static string IdentityClause(RelationalInMemoryCompatibility c) => c switch
@@ -171,6 +192,17 @@ internal static class Dialect
 
     /// <summary>True when dividing by zero yields NULL instead of an error (MySQL family, in non-strict expressions).</summary>
     public static bool DivideByZeroIsNull(RelationalInMemoryCompatibility c) => IsMySqlFamily(c) || c == RelationalInMemoryCompatibility.Sqlite;
+
+    /// <summary>True when <c>||</c> is logical OR (the MySQL family by default), not string concatenation.</summary>
+    public static bool PipesAreOr(RelationalInMemoryCompatibility c) => IsMySqlFamily(c);
+
+    /// <summary>True when <c>/</c> on two integers yields a fraction (the MySQL family and Oracle), not a truncated integer.</summary>
+    public static bool DivideReturnsFraction(RelationalInMemoryCompatibility c) =>
+        IsMySqlFamily(c) || c == RelationalInMemoryCompatibility.Oracle;
+
+    /// <summary>True when LIKE ignores ASCII letter case: SQL Server, the MySQL family and SQLite. PostgreSQL, Oracle and Db2 are case-sensitive.</summary>
+    public static bool LikeIgnoresCase(RelationalInMemoryCompatibility c) =>
+        CaseInsensitiveText(c) || c == RelationalInMemoryCompatibility.Sqlite;
 
     /// <summary>True when the dialect pages with OFFSET ... FETCH (SQL Server, Oracle, Db2), rather than LIMIT ... OFFSET.</summary>
     public static bool UsesFetchPaging(RelationalInMemoryCompatibility c) =>

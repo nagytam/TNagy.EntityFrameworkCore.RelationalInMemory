@@ -31,6 +31,9 @@ internal static class SqlValue
                         short s => (long)s,
                         byte b => (long)b,
                         bool t => t ? 1L : 0L,
+                        // Convert rounds to the nearest integer; a fraction must be rejected, not silently lost.
+                        double d when d != Math.Floor(d) || !double.IsFinite(d) => throw new InvalidCastException(),
+                        decimal m when m != Math.Floor(m) => throw new InvalidCastException(),
                         _ => Convert.ToInt64(value, CultureInfo.InvariantCulture),
                     };
 

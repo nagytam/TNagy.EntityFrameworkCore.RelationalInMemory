@@ -51,6 +51,12 @@ internal sealed record ColumnDef(
     /// omits the column (for example when the value is the CLR default and EF leaves it out). Null when there is none.
     /// </summary>
     internal Expr? Default { get; init; }
+
+    /// <summary>
+    /// The default as SQL text, written back by the DDL of a backup. Null when the default is a constant that the DDL
+    /// writes from <see cref="Default"/>.
+    /// </summary>
+    internal string? DefaultSql { get; init; }
 }
 
 /// <summary>A foreign key from this table's columns to the principal's columns.</summary>

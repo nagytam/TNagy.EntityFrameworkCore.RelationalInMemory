@@ -28,7 +28,8 @@ internal sealed record InExpr(Expr Operand, IReadOnlyList<Expr>? Items, SelectSt
 internal sealed record Between(Expr Operand, Expr Low, Expr High, bool Negated) : Expr;
 
 /// <summary>x LIKE pattern [ESCAPE escape].</summary>
-internal sealed record Like(Expr Operand, Expr Pattern, Expr? Escape, bool Negated) : Expr;
+/// <summary>A pattern match. Kind is LIKE, ILIKE, GLOB, SIMILAR, REGEXP (case-sensitive search) or REGEXP_CI (case-insensitive search).</summary>
+internal sealed record Like(Expr Operand, Expr Pattern, Expr? Escape, bool Negated, string Kind = "LIKE") : Expr;
 
 /// <summary>CASE [operand] WHEN ... THEN ... [ELSE ...] END.</summary>
 internal sealed record CaseExpr(Expr? Operand, IReadOnlyList<(Expr When, Expr Then)> Whens, Expr? Else) : Expr;
@@ -46,6 +47,12 @@ internal sealed record Exists(SelectStmt Select, bool Negated) : Expr;
 internal sealed record ScalarSubquery(SelectStmt Select) : Expr;
 
 /// <summary>A SQL statement.</summary>
+/// <summary>IS [NOT] TRUE, FALSE or UNKNOWN. A null <see cref="Value"/> is UNKNOWN.</summary>
+internal sealed record TruthTest(Expr Operand, bool? Value, bool Negated) : Expr;
+
+/// <summary>A comparison with ANY, SOME or ALL of a subquery's first column: <c>left op ANY (SELECT ...)</c>.</summary>
+internal sealed record Quantified(Expr Left, string Op, bool All, SelectStmt Select) : Expr;
+
 internal abstract record Statement;
 
 /// <summary>One item of a select list or RETURNING list. <see cref="Star"/> with a null table means *.</summary>

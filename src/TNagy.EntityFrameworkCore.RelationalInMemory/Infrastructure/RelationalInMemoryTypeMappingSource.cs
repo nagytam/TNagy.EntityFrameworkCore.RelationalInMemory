@@ -42,9 +42,19 @@ public sealed class RelationalInMemoryTypeMappingSource : RelationalTypeMappingS
             return Map(StoreKind.Int32);
         }
 
-        if (clrType == typeof(long) || clrType == typeof(ulong))
+        if (clrType == typeof(long))
         {
             return Map(StoreKind.Int64);
+        }
+
+        if (clrType == typeof(ulong))
+        {
+            // Values above long.MaxValue do not fit an INTEGER column, so they are stored as exact text.
+            return Map(
+                StoreKind.UnsignedInt64,
+                new ValueConverter<ulong, string>(
+                    v => v.ToString(CultureInfo.InvariantCulture),
+                    s => ulong.Parse(s, NumberStyles.None, CultureInfo.InvariantCulture)));
         }
 
         if (clrType == typeof(short) || clrType == typeof(ushort) || clrType == typeof(byte) || clrType == typeof(sbyte))
@@ -101,7 +111,62 @@ public sealed class RelationalInMemoryTypeMappingSource : RelationalTypeMappingS
             return Map(StoreKind.Time, new TimeSpanToStringConverter());
         }
 
+        if (clrType == typeof(DateTimeOffset))
+        {
+            // The round-trip "O" format keeps the offset and the full tick precision, and sorts as text.
+            return Map(
+                StoreKind.DateTimeOffset,
+                new ValueConverter<DateTimeOffset, string>(
+                    v => v.ToString("O", CultureInfo.InvariantCulture),
+                    s => DateTimeOffset.Parse(s, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind)));
+        }
+
+        if (clrType == typeof(DateOnly))
+        {
+            return Map(
+                StoreKind.Date,
+                new ValueConverter<DateOnly, string>(
+                    v => v.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+                    s => DateOnly.ParseExact(s, "yyyy-MM-dd", CultureInfo.InvariantCulture)));
+        }
+
+        if (clrType == typeof(TimeOnly))
+        {
+            return Map(
+                StoreKind.TimeOfDay,
+                new ValueConverter<TimeOnly, string>(
+                    v => v.ToString("HH:mm:ss.fffffff", CultureInfo.InvariantCulture),
+                    s => TimeOnly.ParseExact(s, "HH:mm:ss.fffffff", CultureInfo.InvariantCulture)));
+        }
+
+        if (clrType == typeof(char))
+        {
+            return Map(
+                StoreKind.Text,
+                new ValueConverter<char, string>(
+                    v => v.ToString(),
+                    s => s[0]));
+        }
+
         return null;
+    }
+
+    /// <summary>
+    /// The mapping of a collection, such as the List&lt;Guid&gt; of an IN clause: the collection's CLR type, with the
+    /// element's mapping as <see cref="CoreTypeMapping.ElementTypeMapping"/>. EF expands the parameter per element.
+    /// </summary>
+    protected override RelationalTypeMapping? FindCollectionMapping(
+        RelationalTypeMappingInfo info,
+        Type modelType,
+        Type? providerType,
+        CoreTypeMapping? elementMapping)
+    {
+        if (elementMapping is RelationalTypeMapping element && modelType != typeof(string) && modelType != typeof(byte[]))
+        {
+            return new RelationalInMemoryTypeMapping(modelType, element.StoreType, _compatibility, elementMapping: element);
+        }
+
+        return base.FindCollectionMapping(info, modelType, providerType, elementMapping);
     }
 }
 
@@ -109,30 +174,37 @@ public sealed class RelationalInMemoryTypeMappingSource : RelationalTypeMappingS
 public sealed class RelationalInMemoryTypeMapping : RelationalTypeMapping
 {
     private readonly RelationalInMemoryCompatibility _compatibility;
+    private readonly CoreTypeMapping? _elementMapping;
 
     /// <summary>Creates a mapping.</summary>
     public RelationalInMemoryTypeMapping(
         Type clrType,
         string storeType,
         RelationalInMemoryCompatibility compatibility,
-        ValueConverter? converter = null)
+        ValueConverter? converter = null,
+        CoreTypeMapping? elementMapping = null)
         : base(new RelationalTypeMappingParameters(
             new CoreTypeMappingParameters(clrType, converter),
             storeType,
             StoreTypePostfix.None))
     {
         _compatibility = compatibility;
+        _elementMapping = elementMapping;
     }
 
-    private RelationalInMemoryTypeMapping(RelationalTypeMappingParameters parameters, RelationalInMemoryCompatibility compatibility)
+    private RelationalInMemoryTypeMapping(RelationalTypeMappingParameters parameters, RelationalInMemoryCompatibility compatibility, CoreTypeMapping? elementMapping)
         : base(parameters)
     {
         _compatibility = compatibility;
+        _elementMapping = elementMapping;
     }
 
     /// <inheritdoc />
+    public override CoreTypeMapping? ElementTypeMapping => _elementMapping;
+
+    /// <inheritdoc />
     protected override RelationalTypeMapping Clone(RelationalTypeMappingParameters parameters) =>
-        new RelationalInMemoryTypeMapping(parameters, _compatibility);
+        new RelationalInMemoryTypeMapping(parameters, _compatibility, _elementMapping);
 
     /// <summary>Writes a value as an SQL literal of the dialect: quoted text, hex binary, numbers and TRUE/FALSE or 1/0.</summary>
     protected override string GenerateNonNullSqlLiteral(object value) => value switch

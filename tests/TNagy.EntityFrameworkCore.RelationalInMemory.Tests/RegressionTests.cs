@@ -168,7 +168,8 @@ public class RegressionTests : RelationalInMemoryTestBase
         context.SaveChanges();
 
         Assert.AreEqual(0, context.Customers.Count(c => c.Name == "ALICE"));
-        Assert.AreEqual(1, context.Customers.Count(c => EF.Functions.Like(c.Name, "ALICE")));
+        // The default dialect is PostgreSQL, whose LIKE is case-sensitive (see OperatorTests for the other dialects).
+        Assert.AreEqual(0, context.Customers.Count(c => EF.Functions.Like(c.Name, "ALICE")));
     }
 
     private static long Pragma(DbContext context, string pragma)

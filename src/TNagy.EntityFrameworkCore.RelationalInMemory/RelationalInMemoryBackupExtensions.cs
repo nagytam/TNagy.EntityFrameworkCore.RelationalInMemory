@@ -14,7 +14,7 @@ public static class RelationalInMemoryBackupExtensions
 {
     /// <summary>
     /// Writes the database's tables, indices and rows to an XML file, replacing the file if it exists.
-    /// The snapshot is taken in a single serializable transaction.
+    /// The snapshot is taken in a single snapshot-isolation transaction, so every table is read from the same committed state.
     /// </summary>
     /// <param name="database">The context's database facade.</param>
     /// <param name="path">The file to write.</param>
@@ -28,7 +28,7 @@ public static class RelationalInMemoryBackupExtensions
 
     /// <summary>
     /// Writes the database's tables, indices and rows as XML to <paramref name="stream"/>.
-    /// The snapshot is taken in a single serializable transaction, or in the current transaction if one is open.
+    /// The snapshot is taken in a single snapshot-isolation transaction, or in the current transaction if one is open.
     /// </summary>
     public static void BackupToXml(this DatabaseFacade database, Stream stream)
     {
@@ -40,7 +40,7 @@ public static class RelationalInMemoryBackupExtensions
         {
             var ownsTransaction = database.CurrentTransaction is null;
             var transaction = ownsTransaction
-                ? database.BeginTransaction(IsolationLevel.Serializable)
+                ? database.BeginTransaction(IsolationLevel.Snapshot)
                 : database.CurrentTransaction!;
             try
             {

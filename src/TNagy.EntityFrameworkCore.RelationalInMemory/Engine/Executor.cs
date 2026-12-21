@@ -12,6 +12,11 @@ internal sealed class Executor : ISubqueryRunner
     private readonly IReadOnlyDictionary<string, object?> _parameters;
     private readonly bool _foreignKeys;
 
+    // Foreign keys are checked when the statement ends, as SQLite does for immediate constraints, so a row may
+    // reference a row that the same statement writes, and a NO ACTION key may be deleted together with its dependents.
+    private readonly List<(TableDef Def, object?[] Row)> _writtenRows = [];
+    private readonly List<(string Child, ForeignKeyDef Fk, object?[] Key)> _pendingNoAction = [];
+
     public Executor(Catalog catalog, IReadOnlyDictionary<string, object?> parameters, bool foreignKeys)
     {
         _catalog = catalog;
@@ -24,9 +29,9 @@ internal sealed class Executor : ISubqueryRunner
     public QueryResult Run(Statement statement) => statement switch
     {
         SelectStmt select => Select(select, outer: null),
-        InsertStmt insert => Insert(insert),
-        UpdateStmt update => Update(update),
-        DeleteStmt delete => Delete(delete),
+        InsertStmt insert => Statement(() => Insert(insert)),
+        UpdateStmt update => Statement(() => Update(update)),
+        DeleteStmt delete => Statement(() => Delete(delete)),
         CreateTableStmt create => CreateTable(create),
         CreateIndexStmt index => CreateIndex(index),
         DropTableStmt drop => DropTable(drop),
@@ -36,6 +41,29 @@ internal sealed class Executor : ISubqueryRunner
     };
 
     QueryResult ISubqueryRunner.RunSubquery(SelectStmt select, EvalContext outer) => Select(select, outer);
+
+    /// <summary>Runs a write and then checks its foreign keys against the state the whole statement leaves.</summary>
+    private QueryResult Statement(Func<QueryResult> write)
+    {
+        var result = write();
+        if (_foreignKeys)
+        {
+            foreach (var (def, row) in _writtenRows)
+            {
+                CheckForeignKeys(def, row);
+            }
+
+            foreach (var (child, fk, key) in _pendingNoAction)
+            {
+                if (DependentRowIds(child, fk, key).Count > 0)
+                {
+                    throw ForeignKeyViolation(child, fk.Columns, "the row it references is still in use");
+                }
+            }
+        }
+
+        return result;
+    }
 
     // ---- SELECT ----
 
@@ -331,6 +359,7 @@ internal sealed class Executor : ISubqueryRunner
             CheckRow(def, row);
             table.Insert(row);
             inserted.Add(row);
+            _writtenRows.Add((def, row));
         }
 
         return Returning(s.Returning, def, inserted, inserted.Count);
@@ -361,6 +390,7 @@ internal sealed class Executor : ISubqueryRunner
             table.AssignSequence(row);
             table.Update(rowId, row);
             updated.Add(row);
+            _writtenRows.Add((def, row));
         }
 
         return Returning(s.Returning, def, updated, updated.Count);
@@ -444,6 +474,11 @@ internal sealed class Executor : ISubqueryRunner
                             SetDependentsNull(child, fk, dependents);
                             break;
 
+                        case ReferentialAction.NoAction:
+                            // Checked at the end of the statement: a dependent the statement also deletes is no violation.
+                            _pendingNoAction.Add((child, fk, key));
+                            break;
+
                         default:
                             throw ForeignKeyViolation(child, fk.Columns, "the row it references is still in use");
                     }
@@ -486,6 +521,25 @@ internal sealed class Executor : ISubqueryRunner
         }
     }
 
+    /// <summary>Checks that the foreign keys of a written row have a principal row in the state the statement leaves.</summary>
+    private void CheckForeignKeys(TableDef def, object?[] row)
+    {
+        foreach (var fk in def.ForeignKeys)
+        {
+            var key = fk.Columns.Select(c => row[ColumnIndex(def, c)]).ToArray();
+            if (key.Any(k => k is null))
+            {
+                // A foreign key with a NULL part is not checked.
+                continue;
+            }
+
+            if (!HasPrincipal(fk, key))
+            {
+                throw ForeignKeyViolation(def.Name, fk.Columns, $"no row in {fk.PrincipalTable} matches the key");
+            }
+        }
+    }
+
     /// <summary>When a referenced key changes, rows that still refer to the old key block the change.</summary>
     private void CheckReferencedKeyChange(TableDef def, object?[] old, object?[] row)
     {
@@ -515,6 +569,13 @@ internal sealed class Executor : ISubqueryRunner
                     continue;
                 }
 
+                if (fk.OnDelete == ReferentialAction.NoAction)
+                {
+                    // The key may be restored by another row of this statement; checked at the end of the statement.
+                    _pendingNoAction.Add((child, fk, oldKey));
+                    continue;
+                }
+
                 throw ForeignKeyViolation(child, fk.Columns, "the referenced key is still in use");
             }
         }
@@ -541,26 +602,6 @@ internal sealed class Executor : ISubqueryRunner
                 throw new RelationalInMemoryException(
                     RelationalInMemoryErrorCode.CheckViolation,
                     $"CHECK constraint failed: {check.Name} ({check.Sql}) on table {def.Name}.");
-            }
-        }
-
-        if (!_foreignKeys)
-        {
-            return;
-        }
-
-        foreach (var fk in def.ForeignKeys)
-        {
-            var key = fk.Columns.Select(c => row[ColumnIndex(def, c)]).ToArray();
-            if (key.Any(k => k is null))
-            {
-                // A foreign key with a NULL part is not checked.
-                continue;
-            }
-
-            if (!HasPrincipal(fk, key))
-            {
-                throw ForeignKeyViolation(def.Name, fk.Columns, $"no row in {fk.PrincipalTable} matches the key");
             }
         }
     }

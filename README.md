@@ -118,7 +118,7 @@ A column that generates values must be an integer type, or the table is rejected
 
 **Data definition.** `CREATE TABLE` and `CREATE INDEX` are written in the dialect's quoting and identity syntax, and
 the backup file stores that DDL. `CHECK`, `UNIQUE`, `PRIMARY KEY`, `FOREIGN KEY … ON DELETE` and filtered indexes
-are supported. `DEFAULT` clauses are not supported in any dialect. Oracle has no `NO ACTION` or `RESTRICT`, so its
+are supported. `DEFAULT` clauses are supported in every dialect: a constant or a parenthesised expression, written back to the backup file. Oracle has no `NO ACTION` or `RESTRICT`, so its
 DDL omits the `ON DELETE` clause for a restricting foreign key; the engine treats the omitted clause as `NO ACTION`.
 
 ### Data types
@@ -129,7 +129,7 @@ the one the dialect uses. The table lists the names EF Core writes.
 | CLR type | SQL Server | PostgreSQL | MySQL / MariaDB | Oracle | Db2 | SQLite |
 |----------|------------|------------|-----------------|--------|-----|--------|
 | `int`, `uint` | `int` | `integer` | `int` | `NUMBER(10)` | `INTEGER` | `INTEGER` |
-| `long`, `ulong` | `bigint` | `bigint` | `bigint` | `NUMBER(19)` | `BIGINT` | `INTEGER` |
+| `long` | `bigint` | `bigint` | `bigint` | `NUMBER(19)` | `BIGINT` | `INTEGER` |
 | `short`, `byte` | `smallint` | `smallint` | `smallint` | `NUMBER(5)` | `SMALLINT` | `INTEGER` |
 | `bool` | `bit` | `boolean` | `tinyint(1)` | `NUMBER(1)` | `SMALLINT` | `INTEGER` |
 | `double` | `float` | `double precision` | `double` | `BINARY_DOUBLE` | `DOUBLE` | `REAL` |
@@ -137,6 +137,11 @@ the one the dialect uses. The table lists the names EF Core writes.
 | `decimal` | `decimal(18, 2)` | `numeric(18, 2)` | `decimal(18, 2)` | `NUMBER(18, 2)` | `DECIMAL(18, 2)` | `NUMERIC` |
 | `string` | `nvarchar(max)` | `text` | `longtext` | `CLOB` | `CLOB(2G)` | `TEXT` |
 | `byte[]` | `varbinary(max)` | `bytea` | `longblob` | `BLOB` | `BLOB(2G)` | `BLOB` |
+| `ulong` | `numeric(20, 0)` | `numeric(20, 0)` | `decimal(20, 0)` | `VARCHAR2(20)` | `DECIMAL(20, 0)` | `NUMERIC` |
+| `DateTimeOffset` | `datetimeoffset` | `timestamp with time zone` | `varchar(64)` (MySQL), `varchar(64)` (MariaDB) | `TIMESTAMP WITH TIME ZONE` | `VARCHAR(64)` | `TEXT` |
+| `DateOnly` | `date` | `date` | `date` | `DATE` | `DATE` | `TEXT` |
+| `TimeOnly` | `time` | `time` | `time(6)` | `VARCHAR2(16)` | `TIME` | `TEXT` |
+| `char` | `nvarchar(max)` | `text` | `longtext` | `CLOB` | `CLOB(2G)` | `TEXT` |
 | `Guid` | `uniqueidentifier` | `uuid` | `char(36)` (MySQL), `uuid` (MariaDB) | `VARCHAR2(36)` | `CHAR(36)` | `TEXT` |
 | `DateTime` | `datetime2` | `timestamp` | `datetime(6)` | `TIMESTAMP` | `TIMESTAMP` | `TEXT` |
 | `TimeSpan` | `time` | `interval` | `time(6)` | `INTERVAL DAY TO SECOND` | `TIME` | `TEXT` |
@@ -153,6 +158,11 @@ Rules that apply to the types:
   width: `smallint` accepts 100000. Overflow is not emulated.
 - **Booleans.** Stored as 0 and 1. A `bit`, `boolean`, `tinyint(1)`, `NUMBER(1)` or `SMALLINT` column reads back as an
   integer, and EF Core converts it to `bool`.
+- **Unknown type names.** A column type the engine does not know is rejected with `NotSupported` when the table is
+  created. The known names are those the seven dialects document, including the multi-word forms (`bit varying`,
+  `long raw`, `timestamp with time zone`, `char(36) for bit data`). They are classed by storage: `money` and
+  `xml` are text, `rowversion` is binary, `decfloat` is real, `year` is integer.
+- **Unsigned 64-bit.** A `ulong` is stored as exact text, because values above `long.MaxValue` do not fit INTEGER.
 - **Empty string in Oracle.** `''` is stored as NULL, both as a literal and as a parameter value. Other dialects store
   the empty string.
 
@@ -164,8 +174,9 @@ primary keys and foreign keys. A unique index on a text column in these dialects
 `'ABC'`, as the database does. In PostgreSQL, Oracle, Db2 and SQLite text compares byte by byte, which is the
 ordinal comparison the engine uses.
 
-`LIKE` is case-insensitive for ASCII letters in every dialect, as it always has been in the engine. The dialects'
-`LIKE` escape rules are not emulated.
+`LIKE` ignores ASCII letter case in SQL Server, the MySQL family and SQLite, and is case-sensitive in PostgreSQL,
+Oracle and Db2. The `ESCAPE` clause is supported; the dialects' default escape characters are not emulated. The
+operators are listed in [docs/DATABASE-FEATURES.md](docs/DATABASE-FEATURES.md#operators).
 
 ### NULL ordering
 
@@ -262,9 +273,11 @@ The schema can be inspected with `PRAGMA table_info('Table')`, `PRAGMA index_lis
   its own database name rather than sharing one database across parallel writers.
 - `Snapshot` transactions read the state they began with. When two snapshot transactions change the same
   table, the first to commit wins and the other fails with `RelationalInMemoryErrorCode.WriteConflict`.
-- `ReadCommitted` and `Serializable` do not hold a read snapshot: each read sees the latest committed state, so
-  a transaction can see another transaction's commit between two reads. Writers are serialised under both, so
-  two writers never interleave their changes. Use `Snapshot` when a transaction needs a stable view.
+- `ReadCommitted` does not hold a read snapshot: each read sees the latest committed state, so a transaction can
+  see another transaction's commit between two reads.
+- `Serializable` reads the state it began with, so its reads are repeatable. Its first write takes the writer lock,
+  and it fails with `WriteConflict` if any table changed since it began. A transaction that only reads never conflicts.
+- Under `ReadCommitted` and `Serializable`, writers are serialised, so two writers never interleave their changes.
 - `ReadUncommitted` lets a transaction read rows another open transaction has not committed. Use it only where a
   dirty read is wanted.
 - SQL Server's `OUTPUT` clause is not emitted. EF Core's generated-key reads use the engine's `RETURNING` form in every

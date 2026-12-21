@@ -144,6 +144,7 @@ public sealed class RelationalInMemoryDatabaseCreator : RelationalDatabaseCreato
             MaxLength: StoreTypes.MaxLengthOf(column.StoreType))
         {
             Default = DefaultOf(column, compatibility),
+            DefaultSql = column.DefaultValueSql,
         }).ToList();
 
         var primaryKey = table.PrimaryKey?.Columns.Select(c => c.Name).ToArray();

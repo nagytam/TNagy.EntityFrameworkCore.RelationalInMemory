@@ -83,7 +83,7 @@ does not depend on a scan. `EXPLAIN` is not supported.
 | Bulk `ExecuteDelete` rolls back | Part of the transaction | `BulkExecuteDelete_IsRolledBack` |
 | Transactions cannot be nested with another `BeginTransaction` | Error | `Transaction_CanNotBeNested_UsingAnotherBeginTransaction` |
 | Uncommitted rows are visible in their own transaction | Same connection | `UncommittedWrites_AreVisibleInsideTheTransaction` |
-| Uncommitted rows are hidden from other contexts | `ReadCommitted`/`Serializable` read the committed state | `UncommittedWrites_AreNotVisibleToOtherContexts_UntilCommit` |
+| Uncommitted rows are hidden from other contexts | `ReadCommitted` reads the committed state; `Serializable` reads its begin-time snapshot | `UncommittedWrites_AreNotVisibleToOtherContexts_UntilCommit` |
 | `ReadUncommitted` isolation reads uncommitted rows | Reads the working state of the open writer | `ReadUncommitted_SeesRowsOfAnotherOpenTransaction` |
 | Snapshot isolation reads the state the transaction began with | The transaction keeps the committed state from its start | `SnapshotIsolation_ReadsTheStateItBeganWith` |
 | Snapshot first committer wins | A commit fails with `WriteConflict` when a changed table was changed by another commit after the snapshot began | `SnapshotIsolation_FirstCommitterWins_WhenTheSameTableChanged` |
@@ -112,8 +112,53 @@ Definitions are checked when they are created. Errors use these codes:
 | Duplicate column; two primary keys; malformed clause | `SyntaxError` | `CreateTable_DuplicateColumn_IsSyntaxError`, `CreateTable_TwoPrimaryKeys_IsSyntaxError_AndNoTableIsCreated`, `CreateTable_UnterminatedTypeArguments_IsSyntaxError`, `CreateTable_ConstraintNameWithoutAConstraint_IsSyntaxError`, `CreateTable_Unbalanced_IsSyntaxError` |
 | Key, index or foreign key names a missing column; table or index missing | `NotFound` | `CreateTable_PrimaryKeyOnUnknownColumn_IsNotFound`, `CreateTable_UniqueConstraintOnUnknownColumn_IsNotFound`, `CreateTable_ForeignKeyFromUnknownColumn_IsNotFound`, `CreateTable_ForeignKeyToUnknownPrincipalColumn_IsNotFound`, `CreateIndex_OnMissingTable_IsNotFound`, `CreateIndex_OnMissingColumn_IsNotFound`, `DropTable_Missing_IsNotFound_AndIfExistsIsNoOp`, `DropIndex_Missing_IsNotFound` |
 | Foreign key column count differs from the principal's; principal has no primary key | `InvalidValue` | `CreateTable_ForeignKeyColumnCountMismatch_IsInvalidValue`, `CreateTable_ReferencesWithoutColumnList_ToTableWithoutKey_IsInvalidValue` |
-| Statements outside the subset: `ALTER`, `CREATE VIEW`, `CREATE TRIGGER`, `CREATE TEMP`/`VIRTUAL TABLE`, column `DEFAULT` | `NotSupported` | `AlterTable_IsNotSupported`, `CreateView_AndTrigger_AreNotSupported`, `CreateTable_TemporaryOrVirtual_IsNotSupported`, `CreateTable_DefaultValue_IsNotSupported` |
+| Column `DEFAULT` clause | Stored with the column, applied when an INSERT omits it (an explicit NULL stays NULL); written to backups | `CreateTable_DefaultValue_IsAccepted_AndAppliedOnInsert`, `DefaultClause_IsAppliedWhenTheColumnIsOmitted_AndNotWhenNullIsGiven`, `EfDefault_SurvivesBackupAndRestore` |
+| Statements outside the subset: `ALTER`, `CREATE VIEW`, `CREATE TRIGGER`, `CREATE TEMP`/`VIRTUAL TABLE` | `NotSupported` | `AlterTable_IsNotSupported`, `CreateView_AndTrigger_AreNotSupported`, `CreateTable_TemporaryOrVirtual_IsNotSupported` |
+
+Foreign keys and the NOT NULL and CHECK constraints are checked when the statement ends, as SQLite checks immediate
+constraints: a row may reference a row the same statement writes, and a `NO ACTION` key may be deleted together with its
+dependents. `RESTRICT` and cascade or set-null actions are applied at the row that causes them.
+
+Integer columns reject a fractional value (`InvalidValue`) instead of rounding it. Backups read every table in one
+snapshot-isolation transaction.
 | A failed statement leaves nothing behind, and a transaction's DDL rolls back | Definitions are validated before the table is added | `CreateTable_DuplicateName_IsRejected_AndLeavesTheExistingTable`, `Schema_Failures_RollBackWithTheTransaction` |
+
+## Operators
+
+Every operator is evaluated with SQL's three-valued logic: a comparison with NULL is NULL, and `NULL` propagates
+through arithmetic, bitwise and concatenation operators.
+
+| Operators | Behaviour | Dialects |
+|---|---|---|
+| `=` `==` `<>` `!=` `<` `<=` `>` `>=` | Comparison | all |
+| `<=>`, `IS [NOT] DISTINCT FROM` | Null-safe equality: two NULLs are equal, NULL differs from any value | `<=>` is MySQL's spelling; `IS DISTINCT FROM` is accepted everywhere |
+| `IS [NOT] NULL`, `ISNULL`, `NOTNULL` | NULL test | `ISNULL`/`NOTNULL` are PostgreSQL's spellings |
+| `IS [NOT] TRUE`, `FALSE`, `UNKNOWN` | Truth test; never returns NULL | all |
+| `+` `-` `*` `/` `%`, `DIV`, `MOD` | Arithmetic | `/` on two integers truncates, except MySQL, MariaDB and Oracle, which return a fraction; `DIV` is integer division; `MOD` is `%` |
+| `+` on two strings | Concatenation | SQL Server; elsewhere `+` adds numbers |
+| `\|\|` | Concatenation | all; in MySQL and MariaDB it is logical OR |
+| `&` `\|` `^` `<<` `>>` `~` | 64-bit bitwise operators | all |
+| `NOT` `!` `AND` `OR` `XOR` | Logic. `!` and `XOR` are MySQL's spellings | all |
+| `-` `+` (unary) | Sign | all |
+| `value::type` | PostgreSQL cast | all |
+| `BETWEEN [NOT]` | `low <= value AND value <= high`, three-valued | all |
+| `IN [NOT]` | List or subquery membership | all |
+| `[NOT] LIKE ... [ESCAPE]` | `%` and `_` wildcards; case rule above | all |
+| `[NOT] ILIKE` | `LIKE` that ignores case | all spellings are accepted; PostgreSQL's operator |
+| `[NOT] GLOB` | `*`, `?`, `[...]`; case-sensitive | SQLite |
+| `[NOT] REGEXP`, `[NOT] RLIKE` | Regular-expression search; ignores case under the default collation | MySQL, MariaDB |
+| `~` `~*` `!~` `!~*` | Regular-expression search; `*` variants ignore case | PostgreSQL |
+| `[NOT] SIMILAR TO` | SQL regular expression, matched against the whole value | PostgreSQL |
+| `op ANY`, `SOME`, `ALL (subquery)` | Quantified comparison; an empty subquery gives FALSE for ANY and TRUE for ALL | all |
+| `[NOT] EXISTS (subquery)`, `CASE`, `CAST` | As documented for each dialect's type names | all |
+
+Operators are accepted in every dialect even where another dialect would reject them, so a query written for one
+dialect runs against the engine; the table names the dialect that defines each spelling. Operator precedence follows
+PostgreSQL: `||` and the bitwise operators bind looser than `+` and `-`, which bind looser than `*`, `/` and `%`, which
+bind looser than unary operators and `::`. Comparison operators bind looser than all of these.
+
+Not emulated: `COLLATE`, `&&`, the JSON and array operators (`->`, `@>`, `?`), the PostgreSQL power operator `^`
+(`^` is XOR here), and `OVERLAPS`.
 
 ## Backup and restore
 

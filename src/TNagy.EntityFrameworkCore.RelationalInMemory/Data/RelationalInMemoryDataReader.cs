@@ -236,6 +236,17 @@ public sealed class RelationalInMemoryDataReader : DbDataReader
             return (T)(object)GetGuid(ordinal);
         }
 
+        if (type == typeof(char))
+        {
+            return (T)(object)GetString(ordinal)[0];
+        }
+
+        // Narrower and unsigned integers and float: the stored value is a long or a double.
+        if (type.IsPrimitive && value is not null)
+        {
+            return (T)Convert.ChangeType(value, type, CultureInfo.InvariantCulture);
+        }
+
         return (T)value;
     }
 
