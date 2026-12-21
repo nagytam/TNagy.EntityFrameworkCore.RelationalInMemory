@@ -12,11 +12,13 @@ internal sealed class Parser
     };
 
     private readonly List<Token> _tokens;
+    private readonly string _sql;
     private readonly RelationalInMemoryCompatibility _compatibility;
     private int _index;
 
     private Parser(string sql, RelationalInMemoryCompatibility compatibility)
     {
+        _sql = sql;
         _compatibility = compatibility;
         _tokens = new Lexer(sql, compatibility).Tokenize();
     }
@@ -660,10 +662,16 @@ internal sealed class Parser
     {
         var name = Identifier();
         var typeText = TypeName();
+        if (!StoreTypes.IsKnown(typeText))
+        {
+            throw NotSupported($"Column type '{typeText}' is not supported.");
+        }
 
         var notNull = false;
         var autoincrement = false;
         var isPrimaryKey = false;
+        Expr? defaultExpr = null;
+        string? defaultSql = null;
         while (true)
         {
             string? constraintName = null;
@@ -727,7 +735,10 @@ internal sealed class Parser
             }
             else if (AcceptWord("DEFAULT"))
             {
-                throw NotSupported("DEFAULT values are not supported.");
+                // The text is kept as written, so a backup can write the default back out unchanged.
+                var start = Peek().Start;
+                defaultExpr = Expression();
+                defaultSql = _sql[start.._tokens[_index - 1].End];
             }
             else if (constraintName is not null)
             {
@@ -769,7 +780,11 @@ internal sealed class Parser
             throw Error($"Column {name} generates its values, so it must be an integer type");
         }
 
-        parts.Columns.Add(new ColumnDef(name, affinity, notNull, autoincrement, typeText, StoreTypes.MaxLengthOf(typeText)));
+        parts.Columns.Add(new ColumnDef(name, affinity, notNull, autoincrement, typeText, StoreTypes.MaxLengthOf(typeText))
+        {
+            Default = defaultExpr,
+            DefaultSql = defaultSql,
+        });
     }
 
     /// <summary>
@@ -812,8 +827,19 @@ internal sealed class Parser
             text += "(" + string.Join(", ", args) + ")";
         }
 
+        // Qualifiers that follow the size: TIMESTAMP(6) WITH TIME ZONE, CHAR(36) FOR BIT DATA, INT(10) UNSIGNED.
+        while (Peek().Kind == TokenKind.Word && TypeQualifiers.Contains(Peek().Text))
+        {
+            text += " " + Advance().Text;
+        }
+
         return text;
     }
+
+    private static readonly HashSet<string> TypeQualifiers = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "WITH", "WITHOUT", "TIME", "ZONE", "LOCAL", "FOR", "BIT", "DATA", "VARYING", "UNSIGNED", "ZEROFILL",
+    };
 
     /// <summary>True when the word starts a column constraint rather than a type name.</summary>
     private bool IsColumnConstraintWord() =>
@@ -1035,15 +1061,16 @@ internal sealed class Parser
 
     // ---- expressions ----
 
-    /// <summary>Parses an expression: OR is the loosest operator.</summary>
+    /// <summary>Parses an expression: OR and XOR are the loosest operators.</summary>
     internal Expr Expression() => Or();
 
     private Expr Or()
     {
         var left = And();
-        while (AcceptWord("OR"))
+        while (IsWord("OR") || IsWord("XOR"))
         {
-            left = new BinaryOp("OR", left, And());
+            var op = Advance().Text.ToUpperInvariant();
+            left = new BinaryOp(op, left, And());
         }
 
         return left;
@@ -1072,19 +1099,29 @@ internal sealed class Parser
 
     private Expr Comparison()
     {
-        var left = Additive();
+        var left = Other();
         while (true)
         {
+            if (AcceptWord("ISNULL"))
+            {
+                left = new IsNull(left, false);
+                continue;
+            }
+
+            if (AcceptWord("NOTNULL"))
+            {
+                left = new IsNull(left, true);
+                continue;
+            }
+
             if (AcceptWord("IS"))
             {
-                var negated = AcceptWord("NOT");
-                ExpectWord("NULL");
-                left = new IsNull(left, negated);
+                left = IsTail(left);
                 continue;
             }
 
             var negatedForm = false;
-            if (IsWord("NOT") && (IsWord("IN", 1) || IsWord("LIKE", 1) || IsWord("BETWEEN", 1)))
+            if (IsWord("NOT") && IsNegatableOperatorAhead())
             {
                 _index++;
                 negatedForm = true;
@@ -1096,38 +1133,115 @@ internal sealed class Parser
                 continue;
             }
 
-            if (AcceptWord("LIKE"))
+            if (AcceptWord("BETWEEN"))
             {
-                var pattern = Additive();
-                Expr? escape = AcceptWord("ESCAPE") ? Additive() : null;
-                left = new Like(left, pattern, escape, negatedForm);
+                var low = Other();
+                ExpectWord("AND");
+                var high = Other();
+                left = new Between(left, low, high, negatedForm);
                 continue;
             }
 
-            if (AcceptWord("BETWEEN"))
+            if (TryPatternKeyword(out var kind))
             {
-                var low = Additive();
-                ExpectWord("AND");
-                var high = Additive();
-                left = new Between(left, low, high, negatedForm);
+                var pattern = Other();
+                Expr? escape = null;
+                if (kind is not ("GLOB" or "REGEXP" or "REGEXP_CI") && AcceptWord("ESCAPE"))
+                {
+                    escape = Other();
+                }
+
+                left = new Like(left, pattern, escape, negatedForm, kind);
                 continue;
             }
 
             if (negatedForm)
             {
-                throw Error("Expected IN, LIKE or BETWEEN after NOT");
+                throw Error("Expected IN, BETWEEN or a pattern operator after NOT");
             }
 
             var op = Peek().Kind == TokenKind.Symbol ? Peek().Text : null;
-            if (op is "=" or "==" or "<>" or "!=" or "<" or "<=" or ">" or ">=")
+            if (op is "~" or "~*" or "!~" or "!~*")
             {
                 _index++;
-                left = new BinaryOp(op switch { "==" => "=", "!=" => "<>", _ => op }, left, Additive());
+                left = new Like(left, Other(), null, op.StartsWith('!'), op.EndsWith('*') ? "REGEXP_CI" : "REGEXP");
+                continue;
+            }
+
+            if (op is "=" or "==" or "<>" or "!=" or "<" or "<=" or ">" or ">=" or "<=>")
+            {
+                _index++;
+                if (op == "<=>")
+                {
+                    left = new BinaryOp("IS NOT DISTINCT FROM", left, Other());
+                    continue;
+                }
+
+                var normalized = op switch { "==" => "=", "!=" => "<>", _ => op };
+                if ((IsWord("ANY") || IsWord("SOME") || IsWord("ALL")) && IsSymbol("(", 1) && IsWord("SELECT", 2))
+                {
+                    var all = Advance().Text.Equals("ALL", StringComparison.OrdinalIgnoreCase);
+                    ExpectSymbol("(");
+                    var select = Select();
+                    ExpectSymbol(")");
+                    left = new Quantified(left, normalized, all, select);
+                    continue;
+                }
+
+                left = new BinaryOp(normalized, left, Other());
                 continue;
             }
 
             return left;
         }
+    }
+
+    /// <summary>True when the word after NOT starts a negatable IN, BETWEEN or pattern operator.</summary>
+    private bool IsNegatableOperatorAhead() =>
+        IsWord("IN", 1) || IsWord("BETWEEN", 1) || IsWord("LIKE", 1) || IsWord("ILIKE", 1) || IsWord("GLOB", 1)
+        || IsWord("REGEXP", 1) || IsWord("RLIKE", 1) || (IsWord("SIMILAR", 1) && IsWord("TO", 2));
+
+    /// <summary>Consumes LIKE, ILIKE, GLOB, RLIKE, REGEXP or SIMILAR TO and returns the pattern kind.</summary>
+    private bool TryPatternKeyword(out string kind)
+    {
+        if (AcceptWord("LIKE")) { kind = "LIKE"; return true; }
+        if (AcceptWord("ILIKE")) { kind = "ILIKE"; return true; }
+        if (AcceptWord("GLOB")) { kind = "GLOB"; return true; }
+
+        // MySQL REGEXP and RLIKE match ignoring case under the default collation.
+        if (AcceptWord("REGEXP") || AcceptWord("RLIKE")) { kind = "REGEXP_CI"; return true; }
+
+        if (IsWord("SIMILAR") && IsWord("TO", 1))
+        {
+            _index += 2;
+            kind = "SIMILAR";
+            return true;
+        }
+
+        kind = string.Empty;
+        return false;
+    }
+
+    /// <summary>The tail of IS: NULL, DISTINCT FROM, TRUE, FALSE or UNKNOWN, each optionally negated.</summary>
+    private Expr IsTail(Expr left)
+    {
+        var negated = AcceptWord("NOT");
+        if (AcceptWord("NULL"))
+        {
+            return new IsNull(left, negated);
+        }
+
+        if (AcceptWord("DISTINCT"))
+        {
+            ExpectWord("FROM");
+            return new BinaryOp(negated ? "IS NOT DISTINCT FROM" : "IS DISTINCT FROM", left, Other());
+        }
+
+        if (AcceptWord("TRUE")) return new TruthTest(left, true, negated);
+        if (AcceptWord("FALSE")) return new TruthTest(left, false, negated);
+        if (AcceptWord("UNKNOWN")) return new TruthTest(left, null, negated);
+
+        throw Error("Expected NULL, DISTINCT FROM, TRUE, FALSE or UNKNOWN after IS");
     }
 
     private Expr InTail(Expr operand, bool negated)
@@ -1154,6 +1268,19 @@ internal sealed class Parser
         return new InExpr(operand, items, null, negated);
     }
 
+    /// <summary>Concatenation and bitwise operators: looser than + and -, tighter than comparisons (PostgreSQL order).</summary>
+    private Expr Other()
+    {
+        var left = Additive();
+        while (IsSymbol("||") || IsSymbol("|") || IsSymbol("&") || IsSymbol("^") || IsSymbol("<<") || IsSymbol(">>"))
+        {
+            var op = Advance().Text;
+            left = new BinaryOp(op, left, Additive());
+        }
+
+        return left;
+    }
+
     private Expr Additive()
     {
         var left = Multiplicative();
@@ -1168,22 +1295,12 @@ internal sealed class Parser
 
     private Expr Multiplicative()
     {
-        var left = Concat();
-        while (IsSymbol("*") || IsSymbol("/") || IsSymbol("%"))
-        {
-            var op = Advance().Text;
-            left = new BinaryOp(op, left, Concat());
-        }
-
-        return left;
-    }
-
-    private Expr Concat()
-    {
         var left = Unary();
-        while (AcceptSymbol("||"))
+        while (IsSymbol("*") || IsSymbol("/") || IsSymbol("%") || IsWord("DIV") || IsWord("MOD"))
         {
-            left = new BinaryOp("||", left, Unary());
+            var token = Advance();
+            var op = token.Kind == TokenKind.Word ? token.Text.ToUpperInvariant() : token.Text;
+            left = new BinaryOp(op == "MOD" ? "%" : op, left, Unary());
         }
 
         return left;
@@ -1201,7 +1318,29 @@ internal sealed class Parser
             return Unary();
         }
 
-        return Primary();
+        if (AcceptSymbol("~"))
+        {
+            return new UnaryOp("~", Unary());
+        }
+
+        if (AcceptSymbol("!"))
+        {
+            return new UnaryOp("NOT", Unary());
+        }
+
+        return Postfix();
+    }
+
+    /// <summary>The PostgreSQL cast suffix: <c>value::type</c>.</summary>
+    private Expr Postfix()
+    {
+        var expr = Primary();
+        while (AcceptSymbol("::"))
+        {
+            expr = new CastExpr(expr, TypeName());
+        }
+
+        return expr;
     }
 
     private Expr Primary()
@@ -1282,7 +1421,7 @@ internal sealed class Parser
                 ExpectSymbol("(");
                 var operand = Expression();
                 ExpectWord("AS");
-                var typeName = Advance().Text;
+                var typeName = TypeName();
                 ExpectSymbol(")");
                 return new CastExpr(operand, typeName);
         }

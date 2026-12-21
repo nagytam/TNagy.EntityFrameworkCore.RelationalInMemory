@@ -1,4 +1,5 @@
 using System.Text;
+using TNagy.EntityFrameworkCore.RelationalInMemory.Engine.Sql;
 
 namespace TNagy.EntityFrameworkCore.RelationalInMemory.Engine;
 
@@ -27,6 +28,11 @@ internal static class Ddl
             if (column.NotNull)
             {
                 part.Append(" NOT NULL");
+            }
+
+            if (DefaultText(column) is { } defaultText)
+            {
+                part.Append(" DEFAULT ").Append(defaultText);
             }
 
             if (column.Autoincrement && compatibility != RelationalInMemoryCompatibility.Sqlite)
@@ -77,6 +83,28 @@ internal static class Ddl
 
         return sql.ToString();
     }
+
+    /// <summary>The DEFAULT expression text of a column: the SQL as written, or the SQL literal of a constant default.</summary>
+    private static string? DefaultText(ColumnDef column)
+    {
+        if (column.DefaultSql is not null)
+        {
+            return column.DefaultSql;
+        }
+
+        return column.Default is Literal literal ? LiteralText(literal.Value) : null;
+    }
+
+    private static string? LiteralText(object? value) => value switch
+    {
+        null => "NULL",
+        bool b => b ? "1" : "0",
+        long l => l.ToString(System.Globalization.CultureInfo.InvariantCulture),
+        int i => i.ToString(System.Globalization.CultureInfo.InvariantCulture),
+        double d => d.ToString("R", System.Globalization.CultureInfo.InvariantCulture),
+        string s => "'" + s.Replace("'", "''", StringComparison.Ordinal) + "'",
+        _ => null,
+    };
 
     /// <summary>The storage kind of an affinity, used when a column was declared without a type.</summary>
     private static StoreKind StoreKindOf(ColumnAffinity affinity) => affinity switch

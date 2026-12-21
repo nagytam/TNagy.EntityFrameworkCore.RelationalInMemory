@@ -466,11 +466,17 @@ public class DdlErrorTests : DdlTestBase
     }
 
     [TestMethod]
-    public void CreateTable_DefaultValue_IsNotSupported()
+    public void CreateTable_DefaultValue_IsAccepted_AndAppliedOnInsert()
     {
         using var context = EmptyContext();
+        context.Database.ExecuteSqlRaw("CREATE TABLE T (Id INTEGER PRIMARY KEY, Qty INTEGER DEFAULT 1)");
 
-        Assert.AreEqual(RelationalInMemoryErrorCode.NotSupported, FailureOf(context, "CREATE TABLE T (Id INTEGER, Qty INTEGER DEFAULT 1)"));
+        context.Database.ExecuteSqlRaw("INSERT INTO T (Id) VALUES (1)");
+
+        context.Database.OpenConnection();
+        using var command = context.Database.GetDbConnection().CreateCommand();
+        command.CommandText = "SELECT Qty FROM T WHERE Id = 1";
+        Assert.AreEqual(1L, Convert.ToInt64(command.ExecuteScalar()));
     }
 
     [TestMethod]

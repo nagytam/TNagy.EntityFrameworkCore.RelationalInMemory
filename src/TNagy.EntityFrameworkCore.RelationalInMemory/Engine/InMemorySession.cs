@@ -263,15 +263,26 @@ internal sealed class InMemorySession : IDisposable
         }
 
         AcquireWriter();
-        transaction.HoldsLock = true;
-        if (transaction.Isolation == IsolationLevel.Snapshot)
+        if (transaction.Isolation is IsolationLevel.Snapshot or IsolationLevel.Serializable)
         {
-            // Snapshot transactions keep the state they began with. The commit checks it is still current.
+            // Snapshot and serializable transactions keep the state they began with.
+            // A serializable transaction also needs its reads to still hold once it writes: any table a commit
+            // changed since BEGIN makes the transaction fail (a table-level conflict, since reads are not tracked per table).
+            if (transaction.Isolation == IsolationLevel.Serializable && _database.ChangedSince(transaction.Base))
+            {
+                _database.WriterLock.Release();
+                throw new RelationalInMemoryException(
+                    RelationalInMemoryErrorCode.WriteConflict,
+                    "A table was changed by another transaction after this serializable transaction began.");
+            }
+
+            transaction.HoldsLock = true;
             transaction.Working = transaction.Base.Clone();
         }
         else
         {
-            // Serialised writers always start from the latest committed state.
+            // Read committed and read uncommitted writers start from the latest committed state.
+            transaction.HoldsLock = true;
             transaction.Base = _database.Committed;
             transaction.Working = transaction.Base.Clone();
         }
@@ -307,7 +318,7 @@ internal sealed class InMemorySession : IDisposable
 
         return _transaction.Isolation switch
         {
-            IsolationLevel.Snapshot => _transaction.Base,
+            IsolationLevel.Snapshot or IsolationLevel.Serializable => _transaction.Base,
             IsolationLevel.ReadUncommitted => _database.ActiveWorking ?? _database.Committed,
             _ => _database.Committed,
         };
@@ -333,7 +344,8 @@ internal sealed class InMemorySession : IDisposable
     {
         IsolationLevel.Snapshot or IsolationLevel.RepeatableRead => IsolationLevel.Snapshot,
         IsolationLevel.ReadUncommitted => IsolationLevel.ReadUncommitted,
-        IsolationLevel.Serializable or IsolationLevel.ReadCommitted or IsolationLevel.Unspecified => IsolationLevel.Serializable,
+        IsolationLevel.ReadCommitted => IsolationLevel.ReadCommitted,
+        IsolationLevel.Serializable or IsolationLevel.Unspecified => IsolationLevel.Serializable,
         _ => throw new ArgumentException($"The isolation level '{level}' is not supported.", nameof(level)),
     };
 
@@ -341,7 +353,8 @@ internal sealed class InMemorySession : IDisposable
     {
         "SNAPSHOT" => IsolationLevel.Snapshot,
         "READ UNCOMMITTED" => IsolationLevel.ReadUncommitted,
-        "SERIALIZABLE" or "READ COMMITTED" => IsolationLevel.Serializable,
+        "SERIALIZABLE" => IsolationLevel.Serializable,
+        "READ COMMITTED" => IsolationLevel.ReadCommitted,
         _ => throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotSupported, $"Unknown isolation level {text}."),
     };
 

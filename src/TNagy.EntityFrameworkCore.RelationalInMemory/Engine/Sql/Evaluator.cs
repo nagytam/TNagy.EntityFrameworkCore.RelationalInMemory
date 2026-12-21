@@ -115,7 +115,9 @@ internal static class Evaluator
         IsNull n => ContainsAggregate(n.Operand),
         InExpr i => ContainsAggregate(i.Operand) || (i.Items?.Any(ContainsAggregate) ?? false),
         Between b => ContainsAggregate(b.Operand) || ContainsAggregate(b.Low) || ContainsAggregate(b.High),
-        Like l => ContainsAggregate(l.Operand) || ContainsAggregate(l.Pattern),
+        Like l => ContainsAggregate(l.Operand) || ContainsAggregate(l.Pattern) || (l.Escape is not null && ContainsAggregate(l.Escape)),
+        TruthTest t => ContainsAggregate(t.Operand),
+        Quantified q => ContainsAggregate(q.Left),
         CaseExpr c => (c.Operand is not null && ContainsAggregate(c.Operand))
             || c.Whens.Any(w => ContainsAggregate(w.When) || ContainsAggregate(w.Then))
             || (c.Else is not null && ContainsAggregate(c.Else)),
@@ -161,6 +163,12 @@ internal static class Evaluator
 
             case Like like:
                 return EvalLike(like, ctx);
+
+            case TruthTest truth:
+                return EvalTruth(truth, ctx);
+
+            case Quantified quantified:
+                return EvalQuantified(quantified, ctx);
 
             case CaseExpr caseExpr:
                 return EvalCase(caseExpr, ctx);
@@ -230,6 +238,9 @@ internal static class Evaluator
                     _ => Negate(ToNumber(operand)),
                 };
 
+            case "~":
+                return operand is null ? null : ~ToInteger(operand);
+
             default:
                 return operand;
         }
@@ -265,7 +276,15 @@ internal static class Evaluator
             return left is null || right is null ? null : Bool(true);
         }
 
-        if (binary.Op == "OR")
+        if (binary.Op == "XOR")
+        {
+            var x = SqlValue.Truth(Eval(binary.Left, ctx));
+            var y = SqlValue.Truth(Eval(binary.Right, ctx));
+            return x is null || y is null ? null : Bool(x != y);
+        }
+
+        // In the MySQL family, || is logical OR unless PIPES_AS_CONCAT is set; this emulation uses the default.
+        if (binary.Op == "OR" || (binary.Op == "||" && Dialect.PipesAreOr(DialectScope.Current)))
         {
             var left = SqlValue.Truth(Eval(binary.Left, ctx));
             if (left == true)
@@ -285,6 +304,13 @@ internal static class Evaluator
         var a = Eval(binary.Left, ctx);
         var b = Eval(binary.Right, ctx);
 
+        if (binary.Op is "IS DISTINCT FROM" or "IS NOT DISTINCT FROM")
+        {
+            // Null-safe: two NULLs are not distinct, and NULL is distinct from every value.
+            var distinct = a is null || b is null ? a is not null || b is not null : SqlValue.Compare(a, b) != 0;
+            return Bool(binary.Op == "IS DISTINCT FROM" ? distinct : !distinct);
+        }
+
         switch (binary.Op)
         {
             case "=":
@@ -293,29 +319,63 @@ internal static class Evaluator
             case "<=":
             case ">":
             case ">=":
-                if (a is null || b is null)
-                {
-                    return null;
-                }
-
-                var order = SqlValue.Compare(a, b);
-                return Bool(binary.Op switch
-                {
-                    "=" => order == 0,
-                    "<>" => order != 0,
-                    "<" => order < 0,
-                    "<=" => order <= 0,
-                    ">" => order > 0,
-                    _ => order >= 0,
-                });
+                var result = Compare3(binary.Op, a, b);
+                return result is null ? null : Bool(result.Value);
 
             case "||":
                 return a is null || b is null ? null : Text(a) + Text(b);
+
+            case "+" when DialectScope.Current == RelationalInMemoryCompatibility.SqlServer && a is string && b is string:
+                // SQL Server concatenates two strings with +; the other dialects add them as numbers.
+                return Text(a) + Text(b);
+
+            case "&":
+            case "|":
+            case "^":
+            case "<<":
+            case ">>":
+                return a is null || b is null ? null : Bitwise(binary.Op, ToInteger(a), ToInteger(b));
 
             default:
                 return Arithmetic(binary.Op, a, b);
         }
     }
+
+    /// <summary>Applies a comparison operator with SQL NULL semantics: null when either side is NULL.</summary>
+    private static bool? Compare3(string op, object? a, object? b)
+    {
+        if (a is null || b is null)
+        {
+            return null;
+        }
+
+        var order = SqlValue.Compare(a, b);
+        return op switch
+        {
+            "=" => order == 0,
+            "<>" => order != 0,
+            "<" => order < 0,
+            "<=" => order <= 0,
+            ">" => order > 0,
+            _ => order >= 0,
+        };
+    }
+
+    private static long ToInteger(object value)
+    {
+        var number = ToNumber(value);
+        return number is long l ? l : (long)SqlValue.ToDouble(number);
+    }
+
+    /// <summary>Bitwise operators on 64-bit integers. A shift by 64 or more (or a negative shift) clears the value, or keeps its sign for &gt;&gt;.</summary>
+    private static object Bitwise(string op, long x, long y) => op switch
+    {
+        "&" => x & y,
+        "|" => x | y,
+        "^" => x ^ y,
+        "<<" => y < 0 || y >= 64 ? 0L : x << (int)y,
+        _ => y < 0 || y >= 64 ? (x < 0 ? -1L : 0L) : x >> (int)y,
+    };
 
     private static object? Arithmetic(string op, object? a, object? b)
     {
@@ -333,8 +393,21 @@ internal static class Evaluator
                 case "+": return lx + ly;
                 case "-": return lx - ly;
                 case "*": return lx * ly;
-                case "/": return ly == 0 ? DivideByZero() : lx / ly;
+                case "/":
+                    if (ly == 0)
+                    {
+                        return DivideByZero();
+                    }
+
+                    // MySQL and Oracle divide to a fraction; the other dialects truncate an integer quotient.
+                    if (Dialect.DivideReturnsFraction(DialectScope.Current))
+                    {
+                        return (double)lx / ly;
+                    }
+
+                    return lx / ly;
                 case "%": return ly == 0 ? DivideByZero() : lx % ly;
+                case "DIV": return ly == 0 ? DivideByZero() : lx / ly;
             }
         }
 
@@ -346,7 +419,8 @@ internal static class Evaluator
             "-" => dx - dy,
             "*" => dx * dy,
             "/" => dy == 0 ? DivideByZero() : dx / dy,
-            "%" => (object?)(dy == 0 ? DivideByZero() : (double)((long)dx % (long)dy)),
+            "%" => dy == 0 ? DivideByZero() : dx % dy,
+            "DIV" => dy == 0 ? DivideByZero() : (long)Math.Truncate(dx / dy),
             _ => throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotSupported, $"Unknown operator {op}."),
         };
     }
@@ -391,20 +465,67 @@ internal static class Evaluator
         return Bool(inExpr.Negated);
     }
 
+    /// <summary>BETWEEN is low &lt;= value AND value &lt;= high, with three-valued logic: FALSE if either bound is definitely violated.</summary>
     private static object? EvalBetween(Between between, EvalContext ctx)
     {
         var value = Eval(between.Operand, ctx);
         var low = Eval(between.Low, ctx);
         var high = Eval(between.High, ctx);
-        if (value is null || low is null || high is null)
+        var aboveLow = Compare3(">=", value, low);
+        var belowHigh = Compare3("<=", value, high);
+        bool? inside = aboveLow == false || belowHigh == false ? false
+            : aboveLow is null || belowHigh is null ? (bool?)null
+            : true;
+        if (inside is null)
         {
             return null;
         }
 
-        var inside = SqlValue.Compare(value, low) >= 0 && SqlValue.Compare(value, high) <= 0;
-        return Bool(between.Negated ? !inside : inside);
+        return Bool(between.Negated ? !inside.Value : inside.Value);
     }
 
+    /// <summary>IS [NOT] TRUE, FALSE or UNKNOWN: these tests never return NULL.</summary>
+    private static object? EvalTruth(TruthTest test, EvalContext ctx)
+    {
+        var truth = SqlValue.Truth(Eval(test.Operand, ctx));
+        var matches = truth == test.Value;
+        return Bool(test.Negated ? !matches : matches);
+    }
+
+    /// <summary>
+    /// <c>left op ANY (subquery)</c> is TRUE if any comparison is TRUE, FALSE if none is and none is NULL, otherwise NULL.
+    /// <c>left op ALL (subquery)</c> is the reverse: FALSE if any comparison is FALSE. An empty subquery gives FALSE for ANY and TRUE for ALL.
+    /// </summary>
+    private static object? EvalQuantified(Quantified quantified, EvalContext ctx)
+    {
+        var left = Eval(quantified.Left, ctx);
+        var sawNull = false;
+        foreach (var row in Run(quantified.Select, ctx).Rows)
+        {
+            var result = Compare3(quantified.Op, left, row[0]);
+            if (result is null)
+            {
+                sawNull = true;
+            }
+            else if (quantified.All && result == false)
+            {
+                return Bool(false);
+            }
+            else if (!quantified.All && result == true)
+            {
+                return Bool(true);
+            }
+        }
+
+        if (sawNull)
+        {
+            return null;
+        }
+
+        return Bool(quantified.All);
+    }
+
+    /// <summary>Evaluates a pattern operator. Matching is anchored to the whole value except for REGEXP, which searches.</summary>
     private static object? EvalLike(Like like, EvalContext ctx)
     {
         var value = Eval(like.Operand, ctx);
@@ -415,12 +536,23 @@ internal static class Evaluator
             return null;
         }
 
-        var matched = LikeRegex(Text(pattern), escape).IsMatch(Text(value));
+        var text = Text(pattern);
+        var regex = like.Kind switch
+        {
+            "LIKE" => LikeRegex(text, escape, Dialect.LikeIgnoresCase(DialectScope.Current)),
+            "ILIKE" => LikeRegex(text, escape, ignoreCase: true),
+            "SIMILAR" => SimilarRegex(text, escape),
+            "GLOB" => GlobRegex(text),
+            "REGEXP" => RegexFrom(text, RegexOptions.CultureInvariant),
+            _ => RegexFrom(text, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant),
+        };
+
+        var matched = regex.IsMatch(Text(value));
         return Bool(like.Negated ? !matched : matched);
     }
 
-    /// <summary>Translates a LIKE pattern. % matches any run, _ matches one character; matching is ASCII case-insensitive.</summary>
-    private static Regex LikeRegex(string pattern, string? escape)
+    /// <summary>Translates a LIKE or ILIKE pattern. % matches any run, _ matches one character; the escape character makes the next character literal.</summary>
+    private static Regex LikeRegex(string pattern, string? escape, bool ignoreCase)
     {
         var sb = new StringBuilder("^");
         for (var i = 0; i < pattern.Length; i++)
@@ -445,7 +577,84 @@ internal static class Evaluator
         }
 
         sb.Append('$');
-        return new Regex(sb.ToString(), RegexOptions.Singleline | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        var options = RegexOptions.Singleline | RegexOptions.CultureInvariant;
+        return RegexFrom(sb.ToString(), ignoreCase ? options | RegexOptions.IgnoreCase : options);
+    }
+
+    /// <summary>Translates a SQL:1999 SIMILAR TO pattern: LIKE wildcards plus the regular-expression operators | * + ? ( ) [ ] { }.</summary>
+    private static Regex SimilarRegex(string pattern, string? escape)
+    {
+        var sb = new StringBuilder("^(?:");
+        for (var i = 0; i < pattern.Length; i++)
+        {
+            var c = pattern[i];
+            if (escape is not null && escape.Length > 0 && c == escape[0] && i + 1 < pattern.Length)
+            {
+                sb.Append(Regex.Escape(pattern[++i].ToString()));
+            }
+            else if (c == '%')
+            {
+                sb.Append(".*");
+            }
+            else if (c == '_')
+            {
+                sb.Append('.');
+            }
+            else if ("|*+?(){}[]".Contains(c))
+            {
+                sb.Append(c);
+            }
+            else
+            {
+                sb.Append(Regex.Escape(c.ToString()));
+            }
+        }
+
+        sb.Append(")$");
+        return RegexFrom(sb.ToString(), RegexOptions.Singleline | RegexOptions.CultureInvariant);
+    }
+
+    /// <summary>Translates a SQLite GLOB pattern: * any run, ? one character, [...] a character class (case-sensitive).</summary>
+    private static Regex GlobRegex(string pattern)
+    {
+        var sb = new StringBuilder("^");
+        for (var i = 0; i < pattern.Length; i++)
+        {
+            var c = pattern[i];
+            if (c == '*')
+            {
+                sb.Append(".*");
+            }
+            else if (c == '?')
+            {
+                sb.Append('.');
+            }
+            else if (c == '[' && pattern.IndexOf(']', i + 1) is var close and > 0)
+            {
+                var body = pattern[(i + 1)..close].Replace(@"\", @"\\", StringComparison.Ordinal);
+                sb.Append('[').Append(body).Append(']');
+                i = close;
+            }
+            else
+            {
+                sb.Append(Regex.Escape(c.ToString()));
+            }
+        }
+
+        sb.Append('$');
+        return RegexFrom(sb.ToString(), RegexOptions.Singleline | RegexOptions.CultureInvariant);
+    }
+
+    private static Regex RegexFrom(string pattern, RegexOptions options)
+    {
+        try
+        {
+            return new Regex(pattern, options);
+        }
+        catch (ArgumentException e)
+        {
+            throw new RelationalInMemoryException(RelationalInMemoryErrorCode.InvalidValue, "Invalid pattern: " + e.Message);
+        }
     }
 
     private static object? EvalCase(CaseExpr caseExpr, EvalContext ctx)
