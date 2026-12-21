@@ -55,6 +55,7 @@ public sealed class RelationalInMemoryDatabaseCreator : RelationalDatabaseCreato
     /// <inheritdoc />
     public override bool EnsureCreated()
     {
+        RequireWritableForNewTables();
         Create();
         return _options.Database.CreateTables(TableDefinitions());
     }
@@ -67,7 +68,24 @@ public sealed class RelationalInMemoryDatabaseCreator : RelationalDatabaseCreato
     }
 
     /// <inheritdoc />
-    public override void CreateTables() => _options.Database.CreateTables(TableDefinitions());
+    public override void CreateTables()
+    {
+        RequireWritableForNewTables();
+        _options.Database.CreateTables(TableDefinitions());
+    }
+
+    /// <summary>
+    /// Creating tables is DDL, which a read-only database refuses. Tables that already exist are left alone, as EnsureCreated
+    /// does, so no error is raised for them.
+    /// </summary>
+    private void RequireWritableForNewTables()
+    {
+        if (_options.ReadOnly is not null && !_options.Database.HasTables()
+            && _options.ReadOnly.CheckWrite("CREATE TABLE", _options.Compatibility) is { } error)
+        {
+            throw error;
+        }
+    }
 
     /// <inheritdoc />
     public override Task CreateTablesAsync(CancellationToken cancellationToken = default)

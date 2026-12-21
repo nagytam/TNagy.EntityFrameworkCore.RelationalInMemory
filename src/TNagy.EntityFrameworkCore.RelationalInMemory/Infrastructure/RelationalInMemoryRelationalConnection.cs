@@ -32,5 +32,7 @@ public sealed class RelationalInMemoryRelationalConnection : RelationalConnectio
                 _options.StatementCheck,
                 _options.Clock,
                 _options.Faults,
-                _options.Recorder));
+                _options.Recorder,
+                _options.ReadOnly,
+                _options.ConnectionLimit));
 }

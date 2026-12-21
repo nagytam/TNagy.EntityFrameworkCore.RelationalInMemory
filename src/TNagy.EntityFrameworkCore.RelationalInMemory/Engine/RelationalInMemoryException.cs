@@ -50,6 +50,12 @@ public enum RelationalInMemoryErrorCode
 
     /// <summary>A statement did not finish within <see cref="System.Data.Common.DbCommand.CommandTimeout"/>.</summary>
     CommandTimeout = 15,
+
+    /// <summary>The database is read-only, so the write cannot run. Raised by <see cref="ReadOnlySimulation"/>.</summary>
+    ReadOnly = 16,
+
+    /// <summary>The server has no free connection for this client. Raised by <see cref="ConnectionLimit"/> when a connection opens.</summary>
+    TooManyConnections = 17,
 }
 
 /// <summary>An error raised by the in-memory engine. Derives from <see cref="DbException"/> so EF Core wraps it in <c>DbUpdateException</c>.</summary>

@@ -43,6 +43,8 @@ public sealed class RelationalInMemoryOptionsExtension : RelationalOptionsExtens
         Faults = copy.Faults;
         Recorder = copy.Recorder;
         RetryPolicy = copy.RetryPolicy;
+        ReadOnly = copy.ReadOnly;
+        ConnectionLimit = copy.ConnectionLimit;
     }
 
     /// <summary>The name of the in-memory database.</summary>
@@ -64,6 +66,28 @@ public sealed class RelationalInMemoryOptionsExtension : RelationalOptionsExtens
     {
         var copy = (RelationalInMemoryOptionsExtension)Clone();
         copy.BusyDatabase = simulation;
+        return copy;
+    }
+
+    /// <summary>The read-only simulation: writes fail while the database is read-only. Null when there is none.</summary>
+    public ReadOnlySimulation? ReadOnly { get; private set; }
+
+    /// <summary>Returns a copy of these options that uses the given read-only simulation. Pass null to remove it.</summary>
+    internal RelationalInMemoryOptionsExtension WithReadOnly(ReadOnlySimulation? simulation)
+    {
+        var copy = (RelationalInMemoryOptionsExtension)Clone();
+        copy.ReadOnly = simulation;
+        return copy;
+    }
+
+    /// <summary>The limit on open connections: opening beyond it fails. Null when there is no limit.</summary>
+    public ConnectionLimit? ConnectionLimit { get; private set; }
+
+    /// <summary>Returns a copy of these options that uses the given connection limit. Pass null to remove it.</summary>
+    internal RelationalInMemoryOptionsExtension WithConnectionLimit(ConnectionLimit? limit)
+    {
+        var copy = (RelationalInMemoryOptionsExtension)Clone();
+        copy.ConnectionLimit = limit;
         return copy;
     }
 
@@ -183,6 +207,8 @@ public sealed class RelationalInMemoryOptionsExtension : RelationalOptionsExtens
             debugInfo["RelationalInMemory:Compatibility"] = Extension.Compatibility.ToString();
             debugInfo["RelationalInMemory:BusyDatabase"] = Extension.BusyDatabase is null ? "off" : "on";
             debugInfo["RelationalInMemory:DiskFull"] = Extension.DiskFull is null ? "off" : "on";
+            debugInfo["RelationalInMemory:ReadOnly"] = Extension.ReadOnly is null ? "off" : "on";
+            debugInfo["RelationalInMemory:ConnectionLimit"] = Extension.ConnectionLimit is null ? "off" : "on";
             debugInfo["RelationalInMemory:StatementCheck"] = Extension.StatementCheck is null ? "off" : "on";
             debugInfo["RelationalInMemory:Clock"] = Extension.Clock is null ? "system" : "simulated";
             debugInfo["RelationalInMemory:Faults"] = Extension.Faults is null ? "off" : "on";

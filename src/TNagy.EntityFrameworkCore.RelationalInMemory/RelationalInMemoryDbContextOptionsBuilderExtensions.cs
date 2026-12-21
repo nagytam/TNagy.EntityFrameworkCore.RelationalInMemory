@@ -122,6 +122,74 @@ public static class RelationalInMemoryDbContextOptionsBuilderExtensions
         => (DbContextOptionsBuilder<TContext>)SimulateDiskFull((DbContextOptionsBuilder)optionsBuilder, writesBeforeFull, full);
 
     /// <summary>
+    /// Simulates a read-only database: every statement that writes, including DDL, fails with a
+    /// <see cref="RelationalInMemoryErrorCode.ReadOnly"/> error, and reads keep working.
+    /// Call it after <c>UseRelationalInMemory()</c>. The simulation is reachable afterwards as
+    /// <c>options.FindExtension&lt;RelationalInMemoryOptionsExtension&gt;().ReadOnly</c>, where <c>Enable()</c> and <c>Disable()</c> change the state.
+    /// </summary>
+    /// <param name="optionsBuilder">The options builder.</param>
+    /// <param name="readOnly">Whether the database starts read-only. Defaults to true.</param>
+    /// <exception cref="InvalidOperationException"><c>UseRelationalInMemory()</c> was not called first.</exception>
+    /// <seealso cref="ReadOnlySimulation"/>
+    public static DbContextOptionsBuilder SimulateReadOnly(
+        this DbContextOptionsBuilder optionsBuilder,
+        bool readOnly = true)
+    {
+        ArgumentNullException.ThrowIfNull(optionsBuilder);
+
+        var extension = optionsBuilder.Options.FindExtension<RelationalInMemoryOptionsExtension>()
+            ?? throw new InvalidOperationException("Call UseRelationalInMemory() before SimulateReadOnly().");
+        var simulation = new ReadOnlySimulation(readOnly);
+        ((IDbContextOptionsBuilderInfrastructure)optionsBuilder).AddOrUpdateExtension(extension.WithReadOnly(simulation));
+
+        return optionsBuilder;
+    }
+
+    /// <summary>
+    /// Generic overload of <see cref="SimulateReadOnly(DbContextOptionsBuilder, bool)"/>.
+    /// </summary>
+    public static DbContextOptionsBuilder<TContext> SimulateReadOnly<TContext>(
+        this DbContextOptionsBuilder<TContext> optionsBuilder,
+        bool readOnly = true)
+        where TContext : DbContext
+        => (DbContextOptionsBuilder<TContext>)SimulateReadOnly((DbContextOptionsBuilder)optionsBuilder, readOnly);
+
+    /// <summary>
+    /// Simulates a server that accepts only <paramref name="maxConnections"/> connections at once. Opening a connection
+    /// beyond the limit fails with a <see cref="RelationalInMemoryErrorCode.TooManyConnections"/> error. A connection
+    /// frees its place when it closes, or when it is lost.
+    /// Call it after <c>UseRelationalInMemory()</c>. The limit is reachable afterwards as
+    /// <c>options.FindExtension&lt;RelationalInMemoryOptionsExtension&gt;().ConnectionLimit</c>, which reports the open count.
+    /// </summary>
+    /// <param name="optionsBuilder">The options builder.</param>
+    /// <param name="maxConnections">How many connections may be open at once. Zero refuses every connection.</param>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="maxConnections"/> is negative.</exception>
+    /// <exception cref="InvalidOperationException"><c>UseRelationalInMemory()</c> was not called first.</exception>
+    /// <seealso cref="ConnectionLimit"/>
+    public static DbContextOptionsBuilder SimulateConnectionLimit(
+        this DbContextOptionsBuilder optionsBuilder,
+        int maxConnections)
+    {
+        ArgumentNullException.ThrowIfNull(optionsBuilder);
+
+        var extension = optionsBuilder.Options.FindExtension<RelationalInMemoryOptionsExtension>()
+            ?? throw new InvalidOperationException("Call UseRelationalInMemory() before SimulateConnectionLimit().");
+        var limit = new ConnectionLimit(maxConnections);
+        ((IDbContextOptionsBuilderInfrastructure)optionsBuilder).AddOrUpdateExtension(extension.WithConnectionLimit(limit));
+
+        return optionsBuilder;
+    }
+
+    /// <summary>
+    /// Generic overload of <see cref="SimulateConnectionLimit(DbContextOptionsBuilder, int)"/>.
+    /// </summary>
+    public static DbContextOptionsBuilder<TContext> SimulateConnectionLimit<TContext>(
+        this DbContextOptionsBuilder<TContext> optionsBuilder,
+        int maxConnections)
+        where TContext : DbContext
+        => (DbContextOptionsBuilder<TContext>)SimulateConnectionLimit((DbContextOptionsBuilder)optionsBuilder, maxConnections);
+
+    /// <summary>
     /// Checks the statements of the context for excessive database activity: too many statements in a time window,
     /// the same statement repeated (an N+1 query), too many rows from one statement, or a statement that takes too long.
     /// Call it after <c>UseRelationalInMemory()</c>. Calling it again replaces the earlier check. The check is reachable

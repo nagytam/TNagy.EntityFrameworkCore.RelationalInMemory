@@ -233,6 +233,8 @@ internal static class Dialect
                 RelationalInMemoryErrorCode.ConnectionLost => (10, "HY000"),
                 RelationalInMemoryErrorCode.CommandTimeout => (9, "HY008"),
                 RelationalInMemoryErrorCode.DiskFull => (13, "HY000"),
+                RelationalInMemoryErrorCode.ReadOnly => (8, "HY000"),
+                RelationalInMemoryErrorCode.TooManyConnections => (14, "HY000"),
                 _ => (1, "HY000"),
             },
             RelationalInMemoryCompatibility.SqlServer => code switch
@@ -251,6 +253,8 @@ internal static class Dialect
                 RelationalInMemoryErrorCode.ConnectionLost => (10054, "08S01"),
                 RelationalInMemoryErrorCode.CommandTimeout => (-2, "HYT00"),
                 RelationalInMemoryErrorCode.DiskFull => (1105, "HY000"),
+                RelationalInMemoryErrorCode.ReadOnly => (3906, "25006"),
+                RelationalInMemoryErrorCode.TooManyConnections => (10928, "08004"),
                 _ => (50000, "0A000"),
             },
             RelationalInMemoryCompatibility.PostgreSql => code switch
@@ -268,6 +272,8 @@ internal static class Dialect
                 RelationalInMemoryErrorCode.ConnectionLost => (0, "08006"),
                 RelationalInMemoryErrorCode.CommandTimeout => (57014, "57014"),
                 RelationalInMemoryErrorCode.DiskFull => (53100, "53100"),
+                RelationalInMemoryErrorCode.ReadOnly => (25006, "25006"),
+                RelationalInMemoryErrorCode.TooManyConnections => (53300, "53300"),
                 _ => (0, "0A000"),
             },
             RelationalInMemoryCompatibility.MySql or RelationalInMemoryCompatibility.MariaDb => code switch
@@ -285,6 +291,8 @@ internal static class Dialect
                 RelationalInMemoryErrorCode.ConnectionLost => (2013, "HY000"),
                 RelationalInMemoryErrorCode.CommandTimeout => (3024, "HY000"),
                 RelationalInMemoryErrorCode.DiskFull => (1021, "HY000"),
+                RelationalInMemoryErrorCode.ReadOnly => (1290, "HY000"),
+                RelationalInMemoryErrorCode.TooManyConnections => (1040, "08004"),
                 _ => (1235, "42000"),
             },
             RelationalInMemoryCompatibility.Oracle => code switch
@@ -302,6 +310,8 @@ internal static class Dialect
                 RelationalInMemoryErrorCode.ConnectionLost => (3113, "08003"),
                 RelationalInMemoryErrorCode.CommandTimeout => (3156, "HYT00"),
                 RelationalInMemoryErrorCode.DiskFull => (1653, "72000"),
+                RelationalInMemoryErrorCode.ReadOnly => (16000, "42000"),
+                RelationalInMemoryErrorCode.TooManyConnections => (18, "08004"),
                 _ => (3001, "0A000"),
             },
             _ => code switch
@@ -319,6 +329,8 @@ internal static class Dialect
                 RelationalInMemoryErrorCode.ConnectionLost => (-30081, "08001"),
                 RelationalInMemoryErrorCode.CommandTimeout => (-952, "57014"),
                 RelationalInMemoryErrorCode.DiskFull => (-289, "57011"),
+                RelationalInMemoryErrorCode.ReadOnly => (-920, "25006"),
+                RelationalInMemoryErrorCode.TooManyConnections => (-1040, "08004"),
                 _ => (-4471, "0A000"),
             },
         };
