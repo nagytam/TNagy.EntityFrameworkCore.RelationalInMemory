@@ -60,7 +60,7 @@ public class ForeignKeyCoverageTests : CoverageTestBase
     public void SelfReference_RejectsMissingManager()
     {
         using var context = CreateContext();
-        context.Employees.Add(new Employee { Name = "orphan", ManagerId = 999 });
+        context.Employees.Add(new StaffMember { Name = "orphan", ManagerId = 999 });
 
         var ex = Assert.ThrowsExactly<DbUpdateException>(() => context.SaveChanges());
 
@@ -71,11 +71,11 @@ public class ForeignKeyCoverageTests : CoverageTestBase
     public void SelfReference_AcceptsNullManager_AndExistingManager()
     {
         using var context = CreateContext();
-        var boss = new Employee { Name = "boss" };
+        var boss = new StaffMember { Name = "boss" };
         context.Employees.Add(boss);
         context.SaveChanges();
-        context.Employees.Add(new Employee { Name = "report", ManagerId = boss.Id });
-        context.Employees.Add(new Employee { Name = "top" });
+        context.Employees.Add(new StaffMember { Name = "report", ManagerId = boss.Id });
+        context.Employees.Add(new StaffMember { Name = "top" });
         context.SaveChanges();
 
         Assert.AreEqual(3, context.Employees.Count());
@@ -85,10 +85,10 @@ public class ForeignKeyCoverageTests : CoverageTestBase
     public void SelfReference_DeletingManager_SetsReportsToNull()
     {
         using var context = CreateContext();
-        var boss = new Employee { Name = "boss" };
+        var boss = new StaffMember { Name = "boss" };
         context.Employees.Add(boss);
         context.SaveChanges();
-        context.Employees.Add(new Employee { Name = "report", ManagerId = boss.Id });
+        context.Employees.Add(new StaffMember { Name = "report", ManagerId = boss.Id });
         context.SaveChanges();
 
         context.Employees.Remove(boss);

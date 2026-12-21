@@ -34,12 +34,12 @@ public class Grade
     public int Score { get; set; }
 }
 
-public class Employee
+public class StaffMember
 {
     public int Id { get; set; }
     public string Name { get; set; } = string.Empty;
     public int? ManagerId { get; set; }
-    public Employee? Manager { get; set; }
+    public StaffMember? Manager { get; set; }
 }
 
 public class Account
@@ -69,7 +69,7 @@ public class CoverageDbContext(DbContextOptions<CoverageDbContext> options) : Db
     public DbSet<Course> Courses => Set<Course>();
     public DbSet<Enrollment> Enrollments => Set<Enrollment>();
     public DbSet<Grade> Grades => Set<Grade>();
-    public DbSet<Employee> Employees => Set<Employee>();
+    public DbSet<StaffMember> Employees => Set<StaffMember>();
     public DbSet<Account> Accounts => Set<Account>();
     public DbSet<Invoice> Invoices => Set<Invoice>();
     public DbSet<Seat> Seats => Set<Seat>();
@@ -103,7 +103,7 @@ public class CoverageDbContext(DbContextOptions<CoverageDbContext> options) : Db
             e.ToTable(t => t.HasCheckConstraint("CK_Grades_Score", "\"Score\" BETWEEN 0 AND 100"));
         });
 
-        modelBuilder.Entity<Employee>(e =>
+        modelBuilder.Entity<StaffMember>(e =>
         {
             // Self-referencing foreign key.
             e.HasOne(x => x.Manager).WithMany().HasForeignKey(x => x.ManagerId).OnDelete(DeleteBehavior.SetNull);
