@@ -87,9 +87,12 @@ public class OperatorTests : RelationalInMemoryTestBase
     [DataRow(PostgreSql, 1.5)]
     [DataRow(MySql, 1.5)]
     [DataRow(Oracle, 1.5)]
-    [DataRow(Sqlite, 1.5)]
     public void Modulo_OfDoubles_KeepsTheFraction(RelationalInMemoryCompatibility compatibility, double expected) =>
         AssertValue(compatibility, "5.5 % 2", expected);
+
+    [TestMethod]
+    public void Modulo_InSqlite_TruncatesBothOperandsToIntegers() =>
+        AssertValue(Sqlite, "5.5 % 2", 1.0);
 
     [TestMethod]
     [DataRow(MySql, 3)]

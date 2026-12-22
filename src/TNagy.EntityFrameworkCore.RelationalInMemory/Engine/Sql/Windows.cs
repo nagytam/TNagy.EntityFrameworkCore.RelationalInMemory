@@ -230,28 +230,88 @@ internal sealed class WindowSet
         var frame = call.Frame;
         var rows = frame.Rows;
         long Offset(WindowFrameBound bound) => ArgumentLong(bound.Offset!, current, "window frame");
+        // A RANGE frame with an offset compares the ORDER BY value: in the sort direction, the rows at most that far before or after.
+        double Distance(WindowFrameBound bound) => rows ? 0 : RangeDistance(bound.Offset!, current);
         long Start(WindowFrameBound bound) => bound.Kind switch
         {
             "UNBOUNDED_PRECEDING" => 0,
-            "PRECEDING" => rows ? p - Offset(bound) : throw RangeOffset(),
+            "PRECEDING" => rows ? p - Offset(bound) : FirstAtLeast(part, call, p, -Distance(bound), current),
             "CURRENT" => rows ? p : part.PeerStart[p],
-            "FOLLOWING" => rows ? p + Offset(bound) : throw RangeOffset(),
+            "FOLLOWING" => rows ? p + Offset(bound) : FirstAtLeast(part, call, p, Distance(bound), current),
             _ => throw new RelationalInMemoryException(RelationalInMemoryErrorCode.SyntaxError, "A frame cannot start at UNBOUNDED FOLLOWING."),
         };
         long End(WindowFrameBound bound) => bound.Kind switch
         {
             "UNBOUNDED_FOLLOWING" => m - 1,
-            "FOLLOWING" => rows ? p + Offset(bound) : throw RangeOffset(),
+            "FOLLOWING" => rows ? p + Offset(bound) : LastAtMost(part, call, p, Distance(bound), current),
             "CURRENT" => rows ? p : part.PeerEnd[p],
-            "PRECEDING" => rows ? p - Offset(bound) : throw RangeOffset(),
+            "PRECEDING" => rows ? p - Offset(bound) : LastAtMost(part, call, p, -Distance(bound), current),
             _ => throw new RelationalInMemoryException(RelationalInMemoryErrorCode.SyntaxError, "A frame cannot end at UNBOUNDED PRECEDING."),
         };
 
         return (Math.Max(0, Start(frame.Start)), Math.Min(m - 1, End(frame.End)));
     }
 
-    private static RelationalInMemoryException RangeOffset() =>
-        new(RelationalInMemoryErrorCode.NotSupported, "A RANGE frame with an offset is not supported; use ROWS.");
+    private double RangeDistance(Expr offset, EvalContext current)
+    {
+        var value = Evaluator.Eval(offset, current);
+        if (value is null)
+        {
+            throw new RelationalInMemoryException(RelationalInMemoryErrorCode.InvalidValue, "A RANGE frame offset cannot be NULL.");
+        }
+
+        return SqlValue.ToDouble(Evaluator.ToNumber(value));
+    }
+
+    /// <summary>The ORDER BY value of row j of a partition, in the sort direction: descending values are negated, so the partition ascends. NULL sorts first, as SQLite does.</summary>
+    private double SortKey(Partition part, WindowCall call, long j, EvalContext current)
+    {
+        var order = call.OrderBy[0];
+        var value = Evaluator.Eval(order.Expr, Units[part.Units[(int)j]]);
+        if (value is null)
+        {
+            return order.Descending ? double.PositiveInfinity : double.NegativeInfinity;
+        }
+
+        var number = SqlValue.ToDouble(Evaluator.ToNumber(value));
+        return order.Descending ? -number : number;
+    }
+
+    private long FirstAtLeast(Partition part, WindowCall call, int p, double distance, EvalContext current)
+    {
+        if (call.OrderBy.Count != 1)
+        {
+            throw new RelationalInMemoryException(RelationalInMemoryErrorCode.SyntaxError, "A RANGE frame with an offset needs exactly one ORDER BY term.");
+        }
+
+        var target = SortKey(part, call, p, current) + distance;
+        long low = 0, high = part.Count;
+        while (low < high)
+        {
+            var middle = (low + high) / 2;
+            if (SortKey(part, call, middle, current) >= target) high = middle; else low = middle + 1;
+        }
+
+        return low;
+    }
+
+    private long LastAtMost(Partition part, WindowCall call, int p, double distance, EvalContext current)
+    {
+        if (call.OrderBy.Count != 1)
+        {
+            throw new RelationalInMemoryException(RelationalInMemoryErrorCode.SyntaxError, "A RANGE frame with an offset needs exactly one ORDER BY term.");
+        }
+
+        var target = SortKey(part, call, p, current) + distance;
+        long low = 0, high = part.Count;
+        while (low < high)
+        {
+            var middle = (low + high) / 2;
+            if (SortKey(part, call, middle, current) > target) high = middle; else low = middle + 1;
+        }
+
+        return low - 1;
+    }
 
     private long ArgumentLong(WindowCall call, int index, EvalContext context, string name) =>
         ArgumentLong(call.Function.Args[index], context, name);

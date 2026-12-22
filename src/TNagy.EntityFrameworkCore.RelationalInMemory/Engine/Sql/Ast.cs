@@ -89,7 +89,7 @@ internal abstract record Statement;
 internal abstract record QueryStmt : Statement;
 
 /// <summary>One item of a select list or RETURNING list. <see cref="Star"/> with a null table means *.</summary>
-internal sealed record SelectItem(Expr? Expr, string? Alias, bool Star, string? StarTable);
+internal sealed record SelectItem(Expr? Expr, string? Alias, bool Star, string? StarTable, string? Source = null);
 
 /// <summary>A table, a common table expression or a subquery in FROM or JOIN.</summary>
 internal sealed record FromSource(

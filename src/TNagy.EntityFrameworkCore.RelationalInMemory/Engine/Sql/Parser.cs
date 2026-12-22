@@ -19,6 +19,8 @@ internal sealed class Parser
     // True while the SET list of ON DUPLICATE KEY UPDATE is read, where VALUES(column) means the proposed row.
     private bool _duplicateKeyUpdate;
 
+    private bool IsSqliteSyntax => _compatibility == RelationalInMemoryCompatibility.Sqlite;
+
     private Parser(string sql, RelationalInMemoryCompatibility compatibility)
     {
         _sql = sql;
@@ -741,7 +743,10 @@ internal sealed class Parser
             return new SelectItem(null, null, Star: true, StarTable: table);
         }
 
+        var startToken = _index;
         var expr = Expression();
+        // The text of the expression as written: SQLite names an unaliased result column with it.
+        var source = _sql[_tokens[startToken].Start.._tokens[_index - 1].End];
         string? alias = null;
         if (AcceptWord("AS"))
         {
@@ -752,7 +757,7 @@ internal sealed class Parser
             alias = Identifier();
         }
 
-        return new SelectItem(expr, alias, Star: false, StarTable: null);
+        return new SelectItem(expr, alias, Star: false, StarTable: null, Source: source);
     }
 
     private FromSource Source(bool lateral = false)
@@ -2720,6 +2725,12 @@ internal sealed class Parser
         if (AcceptWord("FALSE")) return new TruthTest(left, false, negated);
         if (AcceptWord("UNKNOWN")) return new TruthTest(left, null, negated);
 
+        // SQLite: x IS y is a null-safe equality with any expression, and x IS NOT y its negation.
+        if (IsSqliteSyntax)
+        {
+            return new BinaryOp(negated ? "IS DISTINCT FROM" : "IS NOT DISTINCT FROM", left, Other());
+        }
+
         throw Error("Expected NULL, DISTINCT FROM, TRUE, FALSE or UNKNOWN after IS");
     }
 
@@ -3093,8 +3104,9 @@ internal sealed class Parser
     {
         // Inside ON DUPLICATE KEY UPDATE, VALUES(column) is a function call, though VALUES is otherwise a reserved word.
         // LEFT and RIGHT are join words, but followed by ( in an expression they are the string functions.
+        // SQLite's like(pattern, text) and glob(pattern, text) are functions with the names of the operators.
         var name = _duplicateKeyUpdate && IsWord("VALUES") && IsSymbol("(", 1) ? Advance().Text
-            : (IsWord("LEFT") || IsWord("RIGHT")) && IsSymbol("(", 1) ? Advance().Text
+            : (IsWord("LEFT") || IsWord("RIGHT") || (IsSqliteSyntax && (IsWord("LIKE") || IsWord("GLOB")))) && IsSymbol("(", 1) ? Advance().Text
             : Identifier();
         if (AcceptSymbol("("))
         {

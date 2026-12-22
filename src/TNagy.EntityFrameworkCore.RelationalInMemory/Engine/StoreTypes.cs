@@ -65,6 +65,12 @@ internal static class StoreTypes
     /// </summary>
     public static ColumnAffinity AffinityOf(string typeText)
     {
+        // SQLite decides the affinity from the words of the type name, and accepts any name.
+        if (DialectScope.Current == RelationalInMemoryCompatibility.Sqlite)
+        {
+            return SqliteAffinityOf(typeText);
+        }
+
         if (typeText.Length == 0)
         {
             return ColumnAffinity.Text;
@@ -113,12 +119,43 @@ internal static class StoreTypes
     }
 
     /// <summary>
+    /// SQLite's rules for the affinity of a declared type, in their order: a name with INT is INTEGER; with CHAR, CLOB or
+    /// TEXT it is TEXT; with BLOB, or no type, it has no affinity; with REAL, FLOA or DOUB it is REAL; any other name is NUMERIC.
+    /// </summary>
+    public static ColumnAffinity SqliteAffinityOf(string typeText)
+    {
+        var upper = typeText.ToUpperInvariant();
+        if (upper.Length == 0 || upper.Contains("BLOB", StringComparison.Ordinal))
+        {
+            return ColumnAffinity.None;
+        }
+
+        if (upper.Contains("INT", StringComparison.Ordinal))
+        {
+            return ColumnAffinity.Integer;
+        }
+
+        if (upper.Contains("CHAR", StringComparison.Ordinal) || upper.Contains("CLOB", StringComparison.Ordinal) || upper.Contains("TEXT", StringComparison.Ordinal))
+        {
+            return ColumnAffinity.Text;
+        }
+
+        if (upper.Contains("REAL", StringComparison.Ordinal) || upper.Contains("FLOA", StringComparison.Ordinal) || upper.Contains("DOUB", StringComparison.Ordinal))
+        {
+            return ColumnAffinity.Real;
+        }
+
+        return ColumnAffinity.Numeric;
+    }
+
+    /// <summary>
     /// True when the engine knows the type name of a dialect. An unknown name is rejected when a table is created,
     /// rather than being stored as text without notice.
     /// </summary>
     public static bool IsKnown(string typeText)
     {
-        if (typeText.Length == 0)
+        // SQLite accepts any type name; the affinity is taken from its words.
+        if (typeText.Length == 0 || DialectScope.Current == RelationalInMemoryCompatibility.Sqlite)
         {
             return true;
         }

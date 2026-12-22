@@ -1,4 +1,5 @@
 using System.Globalization;
+using TNagy.EntityFrameworkCore.RelationalInMemory.Engine.Sql;
 
 namespace TNagy.EntityFrameworkCore.RelationalInMemory.Engine;
 
@@ -18,6 +19,10 @@ internal static class SqlValue
         }
 
         var dialect = DialectScope.Current;
+        if (dialect == RelationalInMemoryCompatibility.Sqlite || affinity is ColumnAffinity.Numeric or ColumnAffinity.None)
+        {
+            return SqliteCoerce(value, affinity);
+        }
 
         try
         {
@@ -87,6 +92,67 @@ internal static class SqlValue
         throw new RelationalInMemoryException(RelationalInMemoryErrorCode.InvalidValue, $"Unknown affinity {affinity}.");
     }
 
+    /// <summary>
+    /// SQLite's conversion on storage. A value that the affinity cannot convert is stored as it is, and nothing is rejected.
+    /// </summary>
+    internal static object SqliteCoerce(object value, ColumnAffinity affinity)
+    {
+        if (value is bool flag)
+        {
+            value = flag ? 1L : 0L;
+        }
+
+        switch (affinity)
+        {
+            case ColumnAffinity.Text:
+                return value switch
+                {
+                    double d => Evaluator.SqliteRealText(d),
+                    long l => l.ToString(CultureInfo.InvariantCulture),
+                    _ => value,
+                };
+
+            case ColumnAffinity.Real:
+                return value switch
+                {
+                    long l => (double)l,
+                    string s when SqliteNumber(s) is { } number => SqliteToReal(number),
+                    _ => value,
+                };
+
+            case ColumnAffinity.None:
+                return value;
+
+            default:
+                // INTEGER and NUMERIC: a text that reads as a number becomes one, and a REAL that is a whole number becomes an INTEGER.
+                var numeric = value is string s2 ? SqliteNumber(s2) ?? value : value;
+                return numeric switch
+                {
+                    double d when d == Math.Floor(d) && Math.Abs(d) < 9.2e18 => (long)d,
+                    _ => numeric,
+                };
+        }
+    }
+
+    /// <summary>The number that a text reads as, if the whole text (ignoring spaces) is a number: an INTEGER when it has no point or exponent and fits, else a REAL.</summary>
+    private static object? SqliteNumber(string text)
+    {
+        var trimmed = text.Trim(' ', '\t', '\n', '\r');
+        if (!System.Text.RegularExpressions.Regex.IsMatch(trimmed, @"^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$"))
+        {
+            return null;
+        }
+
+        if (trimmed.IndexOfAny(['.', 'e', 'E']) < 0 && long.TryParse(trimmed, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var l))
+        {
+            return l;
+        }
+
+        return double.TryParse(trimmed, NumberStyles.Float, CultureInfo.InvariantCulture, out var d) ? d : null;
+    }
+
+    private static object SqliteToReal(object number) => number is long l ? (double)l : number;
+
     /// <summary>Orders two non-null values. Numbers compare by value, text ordinally, blobs bytewise. Different kinds order by kind.</summary>
     public static int Compare(object a, object b, bool? ignoreCase = null)
     {
@@ -95,6 +161,16 @@ internal static class SqlValue
             if (a is long la && b is long lb)
             {
                 return la.CompareTo(lb);
+            }
+
+            if (a is long xa && b is double xb)
+            {
+                return CompareLongToDouble(xa, xb);
+            }
+
+            if (a is double ya && b is long yb)
+            {
+                return -CompareLongToDouble(yb, ya);
             }
 
             return ToDouble(a).CompareTo(ToDouble(b));
@@ -113,6 +189,37 @@ internal static class SqlValue
         }
 
         return Rank(a).CompareTo(Rank(b));
+    }
+
+    /// <summary>
+    /// Compares an integer with a real exactly, as SQLite does: the integer is not rounded to a double first, so 2^53+1 is
+    /// greater than the REAL 2^53.
+    /// </summary>
+    private static int CompareLongToDouble(long l, double d)
+    {
+        if (double.IsNaN(d))
+        {
+            return 1;
+        }
+
+        if (d >= 9223372036854775808.0)
+        {
+            return -1;
+        }
+
+        if (d < -9223372036854775808.0)
+        {
+            return 1;
+        }
+
+        var floor = Math.Floor(d);
+        var whole = (long)floor;
+        if (l != whole)
+        {
+            return l.CompareTo(whole);
+        }
+
+        return d > floor ? -1 : 0;
     }
 
     /// <summary>Equality of two stored values, with NULL equal to NULL (used for index keys and grouping).</summary>

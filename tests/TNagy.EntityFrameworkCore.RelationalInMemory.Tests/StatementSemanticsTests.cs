@@ -138,13 +138,15 @@ public class StatementSemanticsTests : RelationalInMemoryTestBase
     }
 
     [TestMethod]
-    public void IntegerColumn_RejectsAFractionalValue_InsteadOfRoundingIt()
+    public void IntegerColumn_KeepsAFractionalValueAsReal_LikeSqlite()
     {
         using var context = RawSqlite();
         Exec(context, "CREATE TABLE n (id INTEGER PRIMARY KEY, v INTEGER)");
 
-        Assert.AreEqual(RelationalInMemoryErrorCode.InvalidValue, FailureOf(context, "INSERT INTO n (id, v) VALUES (1, 1.7)"));
-        Assert.AreEqual(0L, Convert.ToInt64(Scalar(context, "SELECT COUNT(*) FROM n")));
+        // INTEGER affinity stores a value that is not a whole number as REAL; nothing is rounded or rejected.
+        Exec(context, "INSERT INTO n (id, v) VALUES (1, 1.7), (2, 3.0), (3, '42'), (4, 'abc')");
+        Assert.AreEqual("real|integer|integer|text", Scalar(context, "SELECT typeof(v) FROM n WHERE id = 1") + "|" + Scalar(context, "SELECT typeof(v) FROM n WHERE id = 2") + "|" + Scalar(context, "SELECT typeof(v) FROM n WHERE id = 3") + "|" + Scalar(context, "SELECT typeof(v) FROM n WHERE id = 4"));
+        Assert.AreEqual(3L, Convert.ToInt64(Scalar(context, "SELECT v FROM n WHERE id = 2")));
     }
 
     [TestMethod]
