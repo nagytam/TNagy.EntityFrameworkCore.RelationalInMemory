@@ -470,6 +470,28 @@ internal static class Evaluator
         _ => y < 0 || y >= 64 ? (x < 0 ? -1L : 0L) : x >> (int)y,
     };
 
+    private static object IntegerOrReal(string op, long x, long y)
+    {
+        try
+        {
+            return op switch
+            {
+                "+" => checked(x + y),
+                "-" => checked(x - y),
+                _ => checked(x * y),
+            };
+        }
+        catch (OverflowException)
+        {
+            return op switch
+            {
+                "+" => (double)x + y,
+                "-" => (double)x - y,
+                _ => (double)x * y,
+            };
+        }
+    }
+
     private static object? Arithmetic(string op, object? a, object? b)
     {
         if (a is null || b is null)
@@ -483,6 +505,9 @@ internal static class Evaluator
         {
             switch (op)
             {
+                case "+" or "-" or "*" when DialectScope.Current == RelationalInMemoryCompatibility.Sqlite:
+                    // SQLite turns an integer result that does not fit into a REAL instead of wrapping around.
+                    return IntegerOrReal(op, lx, ly);
                 case "+": return lx + ly;
                 case "-": return lx - ly;
                 case "*": return lx * ly;
@@ -1296,6 +1321,11 @@ internal static class Evaluator
         }
         if (upper.Contains("INT", StringComparison.Ordinal))
         {
+            if (value is string text && DialectScope.Current == RelationalInMemoryCompatibility.Sqlite)
+            {
+                return SqliteIntegerPrefix(text);
+            }
+
             return (long)SqlValue.ToDouble(ToNumber(value));
         }
 
@@ -1328,6 +1358,11 @@ internal static class Evaluator
 
     private static object ParseNumber(string s)
     {
+        if (DialectScope.Current == RelationalInMemoryCompatibility.Sqlite)
+        {
+            return SqlitePrefixNumber(s);
+        }
+
         var trimmed = s.Trim();
         if (long.TryParse(trimmed, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var l))
         {
@@ -1335,6 +1370,48 @@ internal static class Evaluator
         }
 
         return double.TryParse(trimmed, NumberStyles.Float, CultureInfo.InvariantCulture, out var d) ? d : 0L;
+    }
+
+    /// <summary>
+    /// CAST of SQLite text to an integer keeps only the whole digits at the start: '1e3z' is 1 and '3.9kg' is 3. A value
+    /// beyond the 64-bit range is clamped to it.
+    /// </summary>
+    private static long SqliteIntegerPrefix(string s)
+    {
+        var match = Regex.Match(s, @"^\s*[+-]?\d+");
+        if (!match.Success)
+        {
+            return 0L;
+        }
+
+        var text = match.Value.TrimStart();
+        if (long.TryParse(text, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var l))
+        {
+            return l;
+        }
+
+        return text.StartsWith('-') ? long.MinValue : long.MaxValue;
+    }
+
+    /// <summary>
+    /// SQLite reads the longest number at the start of a text, after leading spaces, and ignores the rest: '12abc' is 12
+    /// and 'x12' is 0. A number with a point or an exponent is a REAL, and anything else an INTEGER.
+    /// </summary>
+    private static object SqlitePrefixNumber(string s)
+    {
+        var match = Regex.Match(s, @"^\s*[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?");
+        if (!match.Success)
+        {
+            return 0L;
+        }
+
+        var text = match.Value.TrimStart();
+        if (text.IndexOfAny(['.', 'e', 'E']) < 0 && long.TryParse(text, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var l))
+        {
+            return l;
+        }
+
+        return double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var d) ? d : 0L;
     }
 
     private static string Text(object value) => value switch
