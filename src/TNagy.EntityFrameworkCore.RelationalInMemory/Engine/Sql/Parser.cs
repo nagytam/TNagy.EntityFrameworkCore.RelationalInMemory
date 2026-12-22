@@ -310,7 +310,41 @@ internal sealed class Parser
             return With();
         }
 
+        if (IsWord("VALUES") && IsSymbol("(", 1) && TableConstructorDialect())
+        {
+            return TableConstructor();
+        }
+
         return SelectCore();
+    }
+
+    /// <summary>
+    /// Dialects that accept a bare VALUES (a, b) list as a query: SQLite and PostgreSQL. MySQL and MariaDB spell a row as ROW(...),
+    /// so they keep rejecting this form.
+    /// </summary>
+    private bool TableConstructorDialect() =>
+        _compatibility is RelationalInMemoryCompatibility.Sqlite or RelationalInMemoryCompatibility.PostgreSql;
+
+    /// <summary>
+    /// VALUES (a, b), (c, d) as a query: one SELECT without FROM for each row, joined by UNION ALL. The columns are named
+    /// column1, column2, ... as SQLite names them.
+    /// </summary>
+    private QueryStmt TableConstructor()
+    {
+        ExpectWord("VALUES");
+        QueryStmt? query = null;
+        do
+        {
+            ExpectSymbol("(");
+            var values = ExpressionList();
+            ExpectSymbol(")");
+            var items = values.Select((value, i) => new SelectItem(value, $"column{i + 1}", false, null)).ToList();
+            var row = new SelectStmt(false, items, null, [], null, [], null, [], null, null);
+            query = query is null ? row : new SetOpStmt(query, "UNION", true, row, [], null, null);
+        }
+        while (AcceptSymbol(","));
+
+        return query!;
     }
 
     /// <summary>WITH [RECURSIVE] name [(columns)] AS (query), ...: the common table expressions and whether RECURSIVE was given.</summary>
@@ -789,7 +823,14 @@ internal sealed class Parser
         {
             var subquery = Query();
             ExpectSymbol(")");
-            AcceptWord("AS");
+            var hasAs = AcceptWord("AS");
+            var startsAlias = Peek().Kind == TokenKind.QuotedIdentifier || Peek().Kind == TokenKind.Word && !ClauseWords.Contains(Peek().Text);
+            // SQLite accepts a derived table without an alias. Its columns are then reached without a table name only.
+            if (!hasAs && !startsAlias && _compatibility == RelationalInMemoryCompatibility.Sqlite)
+            {
+                return new FromSource(null, subquery, string.Empty, lateral);
+            }
+
             return new FromSource(null, subquery, Identifier(), lateral);
         }
 

@@ -661,7 +661,7 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
         var units = new List<EvalContext>();
         if (aggregate)
         {
-            foreach (var (group, ungrouped) in Groups(s, rows, baseContext))
+            foreach (var (group, ungrouped) in Groups(s, GroupKeys(s.GroupBy, items, scope), rows, baseContext))
             {
                 var representative = group.Count > 0 ? group[0] : new object?[scope.Columns.Count];
                 var groupContext = new EvalContext(scope, representative, _parameters, this, outer, group, windows, units.Count, ungrouped);
@@ -758,16 +758,16 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
     /// The groups of an aggregate query, each with the grouped columns its grouping set leaves out. Without GROUP BY there is
     /// one group, even when there are no rows. A grouping set that is empty (the grand total) is one group too.
     /// </summary>
-    private IEnumerable<(List<object?[]> Rows, IReadOnlySet<Expr>? Ungrouped)> Groups(SelectStmt s, List<object?[]> rows, EvalContext baseContext)
+    private IEnumerable<(List<object?[]> Rows, IReadOnlySet<Expr>? Ungrouped)> Groups(SelectStmt s, IReadOnlyList<Expr> keys, List<object?[]> rows, EvalContext baseContext)
     {
         if (s.GroupingSets is null)
         {
-            if (s.GroupBy.Count == 0)
+            if (keys.Count == 0)
             {
                 return new List<(List<object?[]>, IReadOnlySet<Expr>?)> { (rows, null) };
             }
 
-            return GroupRows(s.GroupBy, rows, baseContext).Select(group => (group, (IReadOnlySet<Expr>?)null));
+            return GroupRows(keys, rows, baseContext).Select(group => (group, (IReadOnlySet<Expr>?)null));
         }
 
         var result = new List<(List<object?[]>, IReadOnlySet<Expr>?)>();
@@ -780,6 +780,30 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
         }
 
         return result;
+    }
+
+    /// <summary>
+    /// The GROUP BY keys with each select-item alias replaced by its expression. A name that an input column has is still
+    /// that column. Only the dialects that accept an alias in GROUP BY (SQLite, PostgreSQL, MySQL and MariaDB) change it.
+    /// </summary>
+    private static IReadOnlyList<Expr> GroupKeys(IReadOnlyList<Expr> groupBy, List<Projection> items, Scope scope)
+    {
+        if (groupBy.Count == 0 || DialectScope.Current is not (RelationalInMemoryCompatibility.Sqlite or RelationalInMemoryCompatibility.PostgreSql
+            or RelationalInMemoryCompatibility.MySql or RelationalInMemoryCompatibility.MariaDb))
+        {
+            return groupBy;
+        }
+
+        return groupBy.Select(key =>
+        {
+            if (key is not ColumnRef { Table: null } column || scope.Resolve(null, column.Column) >= 0)
+            {
+                return key;
+            }
+
+            var item = items.FirstOrDefault(i => string.Equals(i.Alias, column.Column, StringComparison.OrdinalIgnoreCase));
+            return item is null ? key : item.Expr;
+        }).ToList();
     }
 
     private static List<List<object?[]>> GroupRows(IReadOnlyList<Expr> keys, List<object?[]> rows, EvalContext baseContext)
