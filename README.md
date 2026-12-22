@@ -620,6 +620,34 @@ var inserts = recorder.Where("INSERT INTO");   // SQL containing the text, witho
 Each `RecordedStatement` has the SQL text, the parameters with their CLR values, the row count, and the error if the
 statement failed. Statements that a fault injection or a command timeout refuses are recorded with their error.
 
+### Transfer meter
+
+`MeasureTransfer()` counts the bytes a context sends to the database and receives from it, and the current speed:
+
+```csharp
+var meter = new TransferMeter(TimeSpan.FromSeconds(1));   // window for the current speed; default one second
+var options = new DbContextOptionsBuilder<AppDbContext>()
+    .UseRelationalInMemory("tests")
+    .MeasureTransfer(meter)
+    .Options;
+
+meter.BytesSent;                     // outgoing bytes, total
+meter.BytesReceived;                 // incoming bytes, total
+meter.OutgoingMegabytesPerSecond;    // outgoing speed over the window
+meter.IncomingMegabytesPerSecond;    // incoming speed over the window
+meter.TotalMegabytesPerSecond;       // combined: outgoing + incoming
+meter.Reset();                       // zero the totals and the window
+```
+
+- Outgoing bytes are the UTF-8 size of the SQL text plus the size of each parameter value. Incoming bytes are the size of
+  each value in the returned rows.
+- A failed statement counts its outgoing bytes and no incoming bytes. A statement refused before it runs by an
+  excessive-statement check counts nothing.
+- A megabyte is 1,000,000 bytes. The speed is the bytes transferred in the last window divided by the window length, so
+  it falls to zero when the context is idle.
+- The window is read from `timeProvider`, which defaults to the system clock. Pass a manual clock to control the speed in a test.
+- Protocol overhead, such as column names, is not counted.
+
 ### Fault injection
 
 `InjectFaults` makes chosen statements or commits fail with a chosen error:

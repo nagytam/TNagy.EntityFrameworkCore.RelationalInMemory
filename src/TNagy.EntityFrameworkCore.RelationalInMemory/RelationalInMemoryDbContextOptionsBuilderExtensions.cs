@@ -327,6 +327,32 @@ public static class RelationalInMemoryDbContextOptionsBuilderExtensions
         => (DbContextOptionsBuilder<TContext>)RecordStatements((DbContextOptionsBuilder)optionsBuilder, recorder);
 
     /// <summary>
+    /// Measures the bytes the context sends to and receives from the database, and the current speed in megabytes per
+    /// second, in a <see cref="TransferMeter"/>. Call it after <c>UseRelationalInMemory()</c>. The meter is reachable
+    /// afterwards as <c>options.FindExtension&lt;RelationalInMemoryOptionsExtension&gt;().Meter</c>.
+    /// </summary>
+    /// <param name="optionsBuilder">The options builder.</param>
+    /// <param name="meter">The meter to add to. A meter with a one-second window is created when omitted.</param>
+    /// <exception cref="InvalidOperationException"><c>UseRelationalInMemory()</c> was not called first.</exception>
+    public static DbContextOptionsBuilder MeasureTransfer(this DbContextOptionsBuilder optionsBuilder, TransferMeter? meter = null)
+    {
+        ArgumentNullException.ThrowIfNull(optionsBuilder);
+
+        var extension = optionsBuilder.Options.FindExtension<RelationalInMemoryOptionsExtension>()
+            ?? throw new InvalidOperationException("Call UseRelationalInMemory() before MeasureTransfer().");
+        ((IDbContextOptionsBuilderInfrastructure)optionsBuilder).AddOrUpdateExtension(extension.WithMeter(meter ?? new TransferMeter()));
+
+        return optionsBuilder;
+    }
+
+    /// <summary>
+    /// Generic overload of <see cref="MeasureTransfer(DbContextOptionsBuilder, TransferMeter?)"/>.
+    /// </summary>
+    public static DbContextOptionsBuilder<TContext> MeasureTransfer<TContext>(this DbContextOptionsBuilder<TContext> optionsBuilder, TransferMeter? meter = null)
+        where TContext : DbContext
+        => (DbContextOptionsBuilder<TContext>)MeasureTransfer((DbContextOptionsBuilder)optionsBuilder, meter);
+
+    /// <summary>
     /// Retries transient failures (deadlocks, lost connections and write conflicts) of <c>SaveChanges</c> and of the
     /// context's operations, as <c>EnableRetryOnFailure</c> does for the SQL Server provider. Call it after
     /// <c>UseRelationalInMemory()</c>. Other errors are raised at once.
