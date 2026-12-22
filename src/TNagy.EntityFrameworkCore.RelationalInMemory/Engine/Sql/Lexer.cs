@@ -92,7 +92,8 @@ internal sealed class Lexer
         }
 
         // SQL Server accepts double-quoted identifiers as well as [brackets] (QUOTED_IDENTIFIER is on by default).
-        if (c == '"' || c == IdentifierQuote)
+        // SQLite also quotes an identifier in [brackets].
+        if (c == '"' || c == IdentifierQuote || (c == '[' && _compatibility == RelationalInMemoryCompatibility.Sqlite))
         {
             var text = ReadIdentifier(c);
             return new Token(TokenKind.QuotedIdentifier, text, null, start, _pos);
@@ -105,7 +106,7 @@ internal sealed class Lexer
             return new Token(TokenKind.Blob, hex, Convert.FromHexString(hex), start, _pos);
         }
 
-        // 0x... hexadecimal binary literal, as in SQL Server and MySQL.
+        // 0x... hexadecimal binary literal, as in SQL Server and MySQL. SQLite reads it as an INTEGER.
         if (c == '0' && _pos + 2 < _sql.Length && (_sql[_pos + 1] == 'x' || _sql[_pos + 1] == 'X') && Uri.IsHexDigit(_sql[_pos + 2]))
         {
             _pos += 2;
@@ -116,6 +117,11 @@ internal sealed class Lexer
             }
 
             var hex = _sql[hexStart.._pos];
+            if (_compatibility == RelationalInMemoryCompatibility.Sqlite)
+            {
+                return new Token(TokenKind.Number, hex, unchecked((long)ulong.Parse(hex, System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture)), start, _pos);
+            }
+
             return new Token(TokenKind.Blob, hex, Convert.FromHexString(hex.Length % 2 == 0 ? hex : "0" + hex), start, _pos);
         }
 

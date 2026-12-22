@@ -16,6 +16,15 @@ internal enum ColumnAffinity
 
     /// <summary>Binary data, stored as <see cref="byte"/> arrays.</summary>
     Blob,
+
+    /// <summary>
+    /// SQLite's NUMERIC affinity: text that reads as a number is stored as a number, and a whole REAL as an INTEGER. Used
+    /// by the SQLite dialect only.
+    /// </summary>
+    Numeric,
+
+    /// <summary>SQLite's no affinity (a BLOB or untyped column): every value is stored as it is. Used by the SQLite dialect only.</summary>
+    None,
 }
 
 /// <summary>What a foreign key does to dependent rows when its principal is deleted or its key changes.</summary>

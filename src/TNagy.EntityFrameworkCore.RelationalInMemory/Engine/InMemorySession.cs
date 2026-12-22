@@ -63,10 +63,10 @@ internal sealed class InMemorySession : IDisposable
 
             case QueryStmt query when LockingOf(query) is { } locking:
                 LockRows(locking);
-                return new Executor(ReadCatalog(), parameters, ForeignKeys).Run(statement);
+                return new Executor(ReadCatalog(), parameters, ForeignKeys) { ConnectionState = _sqliteState }.Run(statement);
 
             case QueryStmt or PragmaStmt:
-                return new Executor(ReadCatalog(), parameters, ForeignKeys).Run(statement);
+                return new Executor(ReadCatalog(), parameters, ForeignKeys) { ConnectionState = _sqliteState }.Run(statement);
 
             default:
                 return Write(statement, parameters);
@@ -109,6 +109,8 @@ internal sealed class InMemorySession : IDisposable
         EnsureWriter(transaction);
     }
 
+    private readonly SqliteConnectionState _sqliteState = new();
+
     public void Begin(IsolationLevel level)
     {
         if (_transaction is not null)
@@ -149,6 +151,13 @@ internal sealed class InMemorySession : IDisposable
 
     public void Savepoint(string name)
     {
+        // Outside a transaction, SAVEPOINT starts one, which the release of the outermost savepoint commits (as in SQLite).
+        if (_transaction is null)
+        {
+            Begin(IsolationLevel.Serializable);
+            _transaction!.StartedBySavepoint = true;
+        }
+
         var transaction = RequireTransaction();
         EnsureWriter(transaction);
         transaction.Savepoints.Add((name, transaction.Working!));
@@ -168,6 +177,10 @@ internal sealed class InMemorySession : IDisposable
         var transaction = RequireTransaction();
         var index = FindSavepoint(transaction, name);
         transaction.Savepoints.RemoveRange(index, transaction.Savepoints.Count - index);
+        if (index == 0 && transaction.StartedBySavepoint)
+        {
+            Commit();
+        }
     }
 
     public void Dispose() => Rollback();
@@ -176,21 +189,23 @@ internal sealed class InMemorySession : IDisposable
     internal bool HasTable(string name) => ReadCatalog().Contains(name);
 
     /// <summary>The tables and indexes as DDL, tables first. Reflects this session's transaction, if any.</summary>
-    internal IReadOnlyList<SchemaObject> SchemaObjects()
+    internal IReadOnlyList<SchemaObject> SchemaObjects() => SchemaObjectsOf(ReadCatalog(), _compatibility);
+
+    /// <summary>The schema of a catalog, as the objects that sqlite_master lists them.</summary>
+    internal static IReadOnlyList<SchemaObject> SchemaObjectsOf(Catalog catalog, RelationalInMemoryCompatibility compatibility)
     {
-        var catalog = ReadCatalog();
         var tables = catalog.Tables.OrderBy(t => t.Def.Name, StringComparer.OrdinalIgnoreCase).ToList();
         var objects = new List<SchemaObject>();
         foreach (var table in tables)
         {
-            objects.Add(new SchemaObject("table", table.Def.Name, Ddl.CreateTable(table.Def, _compatibility)));
+            objects.Add(new SchemaObject("table", table.Def.Name, Ddl.CreateTable(table.Def, compatibility), table.Def.Name));
         }
 
         foreach (var table in tables)
         {
             foreach (var index in table.Def.Indexes)
             {
-                objects.Add(new SchemaObject("index", index.Name, Ddl.CreateIndex(table.Def.Name, index, _compatibility)));
+                objects.Add(new SchemaObject("index", index.Name, Ddl.CreateIndex(table.Def.Name, index, compatibility), table.Def.Name));
             }
         }
 
@@ -262,7 +277,7 @@ internal sealed class InMemorySession : IDisposable
     }
 
     /// <summary>One table or index of the schema, with the DDL that creates it.</summary>
-    internal sealed record SchemaObject(string Type, string Name, string Sql);
+    internal sealed record SchemaObject(string Type, string Name, string Sql, string? Table = null);
 
     private QueryResult RunTransactionStatement(TransactionStmt statement)
     {
@@ -303,7 +318,8 @@ internal sealed class InMemorySession : IDisposable
         {
             EnsureWriter(transaction);
             var working = transaction.Working!.Clone();
-            var result = new Executor(working, parameters, ForeignKeys).Run(statement);
+            var result = new Executor(working, parameters, ForeignKeys) { ConnectionState = _sqliteState }.Run(statement);
+            RecordChanges(statement, result);
             transaction.Working = working;
             _database.ActiveWorking = working;
             return result;
@@ -315,13 +331,24 @@ internal sealed class InMemorySession : IDisposable
         {
             var baseCatalog = _database.Committed;
             var working = baseCatalog.Clone();
-            var result = new Executor(working, parameters, ForeignKeys).Run(statement);
+            var result = new Executor(working, parameters, ForeignKeys) { ConnectionState = _sqliteState }.Run(statement);
+            RecordChanges(statement, result);
             _database.Publish(baseCatalog, working);
             return result;
         }
         finally
         {
             _database.WriterLock.Release();
+        }
+    }
+
+    /// <summary>The rows a write changed, for SQLite's changes() and total_changes().</summary>
+    private void RecordChanges(Statement statement, QueryResult result)
+    {
+        if (statement is InsertStmt or UpdateStmt or DeleteStmt or MergeStmt or WithWriteStmt)
+        {
+            _sqliteState.Changes = result.RowsAffected;
+            _sqliteState.TotalChanges += result.RowsAffected;
         }
     }
 
@@ -456,5 +483,8 @@ internal sealed class InMemorySession : IDisposable
         public bool HoldsLock { get; set; }
 
         public List<(string Name, Catalog State)> Savepoints { get; } = [];
+
+        /// <summary>True when a SAVEPOINT outside a transaction began this one.</summary>
+        public bool StartedBySavepoint { get; set; }
     }
 }

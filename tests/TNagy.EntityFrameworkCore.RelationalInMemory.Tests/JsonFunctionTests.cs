@@ -54,7 +54,8 @@ public class JsonFunctionTests : SqlFeatureTestBase
     public void JsonExtract_ReturnsJsonText()
     {
         using var context = OpenEngine();
-        Assert.AreEqual("\"x\"", Scalar(context, "JSON_EXTRACT('{\"a\":\"x\"}', '$.a')"));
+        // SQLite returns the SQL value of a scalar: the text itself, without the JSON quotes.
+        Assert.AreEqual("x", Scalar(context, "JSON_EXTRACT('{\"a\":\"x\"}', '$.a')"));
         Assert.AreEqual("[1,\"x\"]", Scalar(context, "JSON_EXTRACT('{\"a\":1,\"b\":\"x\"}', '$.a', '$.b')"));
     }
 

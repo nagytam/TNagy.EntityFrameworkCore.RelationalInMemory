@@ -9,7 +9,8 @@ namespace TNagy.EntityFrameworkCore.RelationalInMemory.Engine.Sql;
 /// A column a row exposes. A hidden column is reachable only by its qualified name: it is left out of * and of
 /// unqualified references, as the right side of a USING join and the excluded row of an upsert are.
 /// </summary>
-internal sealed record ScopeColumn(string Table, string Column, string? Collation = null, bool Hidden = false);
+/// <summary>A column of a scope. <see cref="RowId"/> marks SQLite's rowid, which is found by name but is not part of *.</summary>
+internal sealed record ScopeColumn(string Table, string Column, string? Collation = null, bool Hidden = false, bool RowId = false);
 
 /// <summary>The columns a row exposes, in row order.</summary>
 internal sealed class Scope
@@ -144,7 +145,7 @@ internal static class Evaluator
     public static bool IsAggregateName(string name) => AggregateNames.Contains(name);
 
     public static bool IsAggregate(Call call) =>
-        AggregateNames.Contains(call.Name) && (call.Name is not ("MIN" or "MAX") || call.Args.Count <= 1);
+        AggregateNames.Contains(call.Name) && (!(string.Equals(call.Name, "MIN", StringComparison.OrdinalIgnoreCase) || string.Equals(call.Name, "MAX", StringComparison.OrdinalIgnoreCase)) || call.Args.Count <= 1);
 
     /// <summary>True when the expression contains an aggregate call that is not inside a subquery.</summary>
     public static bool ContainsAggregate(Expr expr) => expr switch
@@ -303,6 +304,8 @@ internal static class Evaluator
                 return operand switch
                 {
                     null => null,
+                    long l when DialectScope.Current == RelationalInMemoryCompatibility.Sqlite && l == long.MinValue =>
+                        throw new RelationalInMemoryException(RelationalInMemoryErrorCode.InvalidValue, "integer overflow"),
                     long l => -l,
                     double d => -d,
                     _ => Negate(ToNumber(operand)),
@@ -461,14 +464,30 @@ internal static class Evaluator
     }
 
     /// <summary>Bitwise operators on 64-bit integers. A shift by 64 or more (or a negative shift) clears the value, or keeps its sign for &gt;&gt;.</summary>
-    private static object Bitwise(string op, long x, long y) => op switch
+    private static object Bitwise(string op, long x, long y)
     {
-        "&" => x & y,
-        "|" => x | y,
-        "^" => x ^ y,
-        "<<" => y < 0 || y >= 64 ? 0L : x << (int)y,
-        _ => y < 0 || y >= 64 ? (x < 0 ? -1L : 0L) : x >> (int)y,
-    };
+        if (DialectScope.Current == RelationalInMemoryCompatibility.Sqlite && op is "<<" or ">>")
+        {
+            // SQLite shifts the other way for a negative count, and a count of 64 or more gives 0, or -1 for a negative value shifted right.
+            var left = (op == "<<") == (y >= 0);
+            var count = y == long.MinValue ? 64 : Math.Abs(y);
+            if (count >= 64)
+            {
+                return left || x >= 0 ? 0L : -1L;
+            }
+
+            return left ? x << (int)count : x >> (int)count;
+        }
+
+        return op switch
+        {
+            "&" => x & y,
+            "|" => x | y,
+            "^" => x ^ y,
+            "<<" => y < 0 || y >= 64 ? 0L : x << (int)y,
+            _ => y < 0 || y >= 64 ? (x < 0 ? -1L : 0L) : x >> (int)y,
+        };
+    }
 
     private static object IntegerOrReal(string op, long x, long y)
     {
@@ -501,6 +520,15 @@ internal static class Evaluator
 
         var x = ToNumber(a);
         var y = ToNumber(b);
+        if (op == "%" && DialectScope.Current == RelationalInMemoryCompatibility.Sqlite)
+        {
+            // SQLite's remainder works on integers: both operands are truncated first. A REAL operand makes the result a REAL.
+            var ix = ToInteger(x);
+            var iy = ToInteger(y);
+            object? remainder = iy == 0 ? null : iy == -1 ? 0L : ix % iy;
+            return remainder is long r && (x is double || y is double) ? (double)r : remainder;
+        }
+
         if (x is long lx && y is long ly)
         {
             switch (op)
@@ -545,6 +573,12 @@ internal static class Evaluator
 
     private static object? EvalIn(InExpr inExpr, EvalContext ctx)
     {
+        // SQLite: an empty list holds no value, so the test is false even for a NULL operand.
+        if (inExpr.Subquery is null && inExpr.Items is { Count: 0 } && DialectScope.Current == RelationalInMemoryCompatibility.Sqlite)
+        {
+            return Bool(inExpr.Negated);
+        }
+
         var operand = Eval(inExpr.Operand, ctx);
         if (operand is null)
         {
@@ -689,7 +723,7 @@ internal static class Evaluator
     }
 
     /// <summary>Translates a LIKE or ILIKE pattern. % matches any run, _ matches one character; the escape character makes the next character literal.</summary>
-    private static Regex LikeRegex(string pattern, string? escape, bool ignoreCase)
+    internal static Regex LikeRegex(string pattern, string? escape, bool ignoreCase)
     {
         var sb = new StringBuilder("^");
         for (var i = 0; i < pattern.Length; i++)
@@ -752,7 +786,7 @@ internal static class Evaluator
     }
 
     /// <summary>Translates a SQLite GLOB pattern: * any run, ? one character, [...] a character class (case-sensitive).</summary>
-    private static Regex GlobRegex(string pattern)
+    internal static Regex GlobRegex(string pattern)
     {
         var sb = new StringBuilder("^");
         for (var i = 0; i < pattern.Length; i++)
@@ -968,6 +1002,11 @@ internal static class Evaluator
         switch (call.Name.ToUpperInvariant())
         {
             case "COALESCE":
+                if (args.Length < 2 && DialectScope.Current == RelationalInMemoryCompatibility.Sqlite)
+                {
+                    throw new RelationalInMemoryException(RelationalInMemoryErrorCode.SyntaxError, "wrong number of arguments to function coalesce()");
+                }
+
                 return args.FirstOrDefault(a => a is not null);
 
             case "IFNULL":
@@ -986,10 +1025,10 @@ internal static class Evaluator
                 };
 
             case "UPPER":
-                return args[0] is null ? null : Text(args[0]!).ToUpperInvariant();
+                return args[0] is null ? null : CaseMapped(Text(args[0]!), upper: true);
 
             case "LOWER":
-                return args[0] is null ? null : Text(args[0]!).ToLowerInvariant();
+                return args[0] is null ? null : CaseMapped(Text(args[0]!), upper: false);
 
             case "TRIM":
                 return Trim(args, (text, chars) => text.Trim(chars));
@@ -1007,7 +1046,7 @@ internal static class Evaluator
                 return args.Any(a => a is null) ? null : (object)(long)(Text(args[0]!).IndexOf(Text(args[1]!), StringComparison.Ordinal) + 1);
 
             case "REPLACE":
-                return args.Any(a => a is null) ? null : Text(args[0]!).Replace(Text(args[1]!), Text(args[2]!), StringComparison.Ordinal);
+                return args.Any(a => a is null) ? null : ReplaceText(Text(args[0]!), Text(args[1]!), Text(args[2]!));
 
             case "SUBSTR":
             case "SUBSTRING":
@@ -1017,12 +1056,15 @@ internal static class Evaluator
                 return args[0] switch
                 {
                     null => null,
+                    long l when DialectScope.Current == RelationalInMemoryCompatibility.Sqlite && l == long.MinValue =>
+                        throw new RelationalInMemoryException(RelationalInMemoryErrorCode.InvalidValue, "integer overflow"),
                     long l => Math.Abs(l),
+                    double d when DialectScope.Current == RelationalInMemoryCompatibility.Sqlite => d < 0 ? -d : d,
                     _ => Math.Abs(SqlValue.ToDouble(ToNumber(args[0]!))),
                 };
 
             case "ROUND":
-                return args[0] is null ? null : Math.Round(SqlValue.ToDouble(ToNumber(args[0]!)), args.Length > 1 && args[1] is not null ? (int)ToNumber(args[1]!) : 0, MidpointRounding.AwayFromZero);
+                return args[0] is null ? null : Math.Round(SqlValue.ToDouble(ToNumber(args[0]!)), args.Length > 1 && args[1] is not null ? Math.Clamp(Convert.ToInt32(ToNumber(args[1]!), CultureInfo.InvariantCulture), 0, 15) : 0, MidpointRounding.AwayFromZero);
 
             case "MIN" when args.Length > 1:
                 return args.Any(a => a is null) ? null : args.OrderBy(a => a, Comparer<object?>.Create((x, y) => SqlValue.Compare(x!, y!))).First();
@@ -1039,6 +1081,11 @@ internal static class Evaluator
             }
 
             default:
+                if (DialectScope.Current == RelationalInMemoryCompatibility.Sqlite && SqliteFunctions.TryInvoke(call.Name, args, (ctx.Runner as Executor)?.ConnectionState, call.Args, out var sqliteValue))
+                {
+                    return sqliteValue;
+                }
+
                 if (ScalarFunctions.TryInvoke(call.Name, args, DialectScope.Current, out var scalar))
                 {
                     return scalar;
@@ -1319,6 +1366,20 @@ internal static class Evaluator
         {
             return JsonValues.Normalize(value);
         }
+        if (DialectScope.Current == RelationalInMemoryCompatibility.Sqlite)
+        {
+            if (upper == "BLOB")
+            {
+                return value as byte[] ?? Encoding.UTF8.GetBytes(Text(value));
+            }
+
+            // NUMERIC keeps a value that is a whole number as an INTEGER, and any other number as a REAL.
+            if (upper == "NUMERIC" && ToNumber(value) is var number)
+            {
+                return number is double d && d == Math.Floor(d) && Math.Abs(d) < 9.2e18 ? (object)(long)d : number;
+            }
+        }
+
         if (upper.Contains("INT", StringComparison.Ordinal))
         {
             if (value is string text && DialectScope.Current == RelationalInMemoryCompatibility.Sqlite)
@@ -1345,6 +1406,10 @@ internal static class Evaluator
         _ => number,
     };
 
+    /// <summary>True when the whole text is a number, ignoring surrounding spaces.</summary>
+    internal static bool IsNumericText(string text) =>
+        Regex.IsMatch(text.Trim(' ', '\t', '\n', '\r'), @"^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$");
+
     public static object ToNumber(object value)
     {
         return value switch
@@ -1352,6 +1417,8 @@ internal static class Evaluator
             long or double => value,
             bool b => b ? 1L : 0L,
             string s => ParseNumber(s),
+            // SQLite reads a blob's bytes as text when it converts it to a number.
+            byte[] bytes when DialectScope.Current == RelationalInMemoryCompatibility.Sqlite => ParseNumber(Encoding.UTF8.GetString(bytes)),
             _ => 0L,
         };
     }
@@ -1414,13 +1481,120 @@ internal static class Evaluator
         return double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var d) ? d : 0L;
     }
 
+    /// <summary>The text of a value, as a conversion or a string function reads it.</summary>
+    internal static string TextOf(object value) => Text(value);
+
     private static string Text(object value) => value switch
     {
         string s => s,
+        // SQLite converts a REAL to text with 15 significant digits, and reads a BLOB's bytes as text.
+        double d when DialectScope.Current == RelationalInMemoryCompatibility.Sqlite => SqliteRealText(d),
         double d => d.ToString("R", CultureInfo.InvariantCulture),
+        byte[] bytes when DialectScope.Current == RelationalInMemoryCompatibility.Sqlite => Encoding.UTF8.GetString(bytes),
         byte[] bytes => Convert.ToHexString(bytes),
         _ => Convert.ToString(value, CultureInfo.InvariantCulture) ?? string.Empty,
     };
+
+    /// <summary>
+    /// The text of a REAL as SQLite prints it. The digits are the 15 significant ones when they read back as the same
+    /// REAL, and otherwise 17. The notation is fixed for exponents from -4 up to 16, and an exponent form (1.0e+17) beyond
+    /// that. A whole number keeps a digit after the point (1000000000000000.0). Infinities are Inf and -Inf.
+    /// </summary>
+    internal static string SqliteRealText(double d)
+    {
+        if (double.IsPositiveInfinity(d)) return "Inf";
+        if (double.IsNegativeInfinity(d)) return "-Inf";
+        if (d == 0) return "0.0";
+
+        // 17 significant digits, rounding the exact binary value half away from zero (SQLite rounds a tie upward).
+        string RoundedDigits17()
+        {
+            const int digits = 17;
+            var exact = Math.Abs(d).ToString("E40", CultureInfo.InvariantCulture);
+            var at = exact.IndexOf('E');
+            var mantissa = exact[..at].Replace(".", string.Empty, StringComparison.Ordinal).ToCharArray();
+            var exponent = int.Parse(exact[(at + 1)..], NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture);
+            var kept = mantissa[..digits];
+            if (mantissa[digits] >= '5')
+            {
+                var i = digits - 1;
+                while (i >= 0 && kept[i] == '9')
+                {
+                    kept[i--] = '0';
+                }
+
+                if (i >= 0)
+                {
+                    kept[i]++;
+                }
+                else
+                {
+                    kept = ("1" + new string(kept))[..digits].ToCharArray();
+                    exponent++;
+                }
+            }
+
+            return (d < 0 ? "-" : string.Empty) + kept[0] + "." + new string(kept[1..]) + "E" + (exponent < 0 ? "-" : "+") + Math.Abs(exponent).ToString("000", CultureInfo.InvariantCulture);
+        }
+
+        var scientific = d.ToString("E14", CultureInfo.InvariantCulture);
+        if (double.Parse(scientific, CultureInfo.InvariantCulture) != d)
+        {
+            scientific = RoundedDigits17();
+        }
+
+        var e = scientific.IndexOf('E');
+        var exponent = int.Parse(scientific[(e + 1)..], NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture);
+        var digits = scientific[..e].Replace(".", string.Empty, StringComparison.Ordinal).TrimStart('-').TrimEnd('0');
+        var sign = d < 0 ? "-" : string.Empty;
+        if (digits.Length == 0)
+        {
+            digits = "0";
+        }
+
+        if (exponent < -4 || exponent >= 17)
+        {
+            var mantissa = digits.Length > 1 ? digits[..1] + "." + digits[1..] : digits + ".0";
+            return sign + mantissa + "e" + (exponent < 0 ? "-" : "+") + Math.Abs(exponent).ToString("00", CultureInfo.InvariantCulture);
+        }
+
+        string fixedText;
+        if (exponent >= 0)
+        {
+            var integerDigits = digits.PadRight(exponent + 1, '0');
+            var integerPart = integerDigits[..(exponent + 1)];
+            var fraction = integerDigits[(exponent + 1)..];
+            fixedText = integerPart + "." + (fraction.Length == 0 ? "0" : fraction);
+        }
+        else
+        {
+            fixedText = "0." + new string('0', -exponent - 1) + digits;
+        }
+
+        return sign + fixedText;
+    }
+
+    /// <summary>REPLACE: an empty search text leaves the string unchanged, as in SQLite, PostgreSQL and MySQL.</summary>
+    private static string ReplaceText(string text, string search, string replacement) =>
+        search.Length == 0 ? text : text.Replace(search, replacement, StringComparison.Ordinal);
+
+    /// <summary>UPPER and LOWER. SQLite maps only ASCII letters; the other dialects map every letter.</summary>
+    private static string CaseMapped(string text, bool upper)
+    {
+        if (DialectScope.Current != RelationalInMemoryCompatibility.Sqlite)
+        {
+            return upper ? text.ToUpperInvariant() : text.ToLowerInvariant();
+        }
+
+        return string.Create(text.Length, text, (span, source) =>
+        {
+            for (var i = 0; i < source.Length; i++)
+            {
+                var c = source[i];
+                span[i] = upper ? (c is >= 'a' and <= 'z' ? (char)(c - 32) : c) : (c is >= 'A' and <= 'Z' ? (char)(c + 32) : c);
+            }
+        });
+    }
 
     private static object Bool(bool value) => value ? 1L : 0L;
 }

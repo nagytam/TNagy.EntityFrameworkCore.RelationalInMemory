@@ -67,6 +67,9 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
     /// <summary>How deep this executor sits inside procedure and trigger bodies. Zero for a statement from the client.</summary>
     internal int NestingDepth { get; init; }
 
+    /// <summary>The connection state of the SQLite change functions. Null outside a session.</summary>
+    internal SqliteConnectionState? ConnectionState { get; init; }
+
     /// <summary>Views may use views. A cycle (a view that ends up using itself) is refused.</summary>
     private const int MaxViewDepth = 32;
 
@@ -211,7 +214,7 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
             throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotSupported, "Procedures and triggers are nested too deeply.");
         }
 
-        var inner = new Executor(_catalog, bound, _foreignKeys) { NestingDepth = NestingDepth + 1 };
+        var inner = new Executor(_catalog, bound, _foreignKeys) { NestingDepth = NestingDepth + 1, ConnectionState = ConnectionState };
         QueryResult? resultSet = null;
         long affected = 0;
         foreach (var statement in procedure.Body)
@@ -283,7 +286,7 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
             if (trigger.Condition is { } condition)
             {
                 var probe = BindRowReferences("SELECT 1 WHERE " + condition, trigger, table.Def, oldRow, newRow, bound);
-                var matched = new Executor(_catalog, bound, _foreignKeys) { NestingDepth = NestingDepth + 1 }
+                var matched = new Executor(_catalog, bound, _foreignKeys) { NestingDepth = NestingDepth + 1, ConnectionState = ConnectionState }
                     .Run(Parser.ParseStatement(probe, trigger.Compatibility));
                 if (matched.Rows.Count == 0)
                 {
@@ -291,7 +294,7 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
                 }
             }
 
-            var inner = new Executor(_catalog, bound, _foreignKeys) { NestingDepth = NestingDepth + 1 };
+            var inner = new Executor(_catalog, bound, _foreignKeys) { NestingDepth = NestingDepth + 1, ConnectionState = ConnectionState };
             foreach (var body in trigger.Body)
             {
                 var text = BindRowReferences(body, trigger, table.Def, oldRow, newRow, bound);
@@ -796,6 +799,12 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
 
         return groupBy.Select(key =>
         {
+            // A whole number names the select item at that position.
+            if (key is Literal { Value: long position } && position >= 1 && position <= items.Count)
+            {
+                return items[(int)position - 1].Expr;
+            }
+
             if (key is not ColumnRef { Table: null } column || scope.Resolve(null, column.Column) >= 0)
             {
                 return key;
@@ -837,7 +846,7 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
                 foreach (var column in scope.Columns)
                 {
                     // A column hidden by a USING join is not part of *.
-                    if (!column.Hidden && (item.StarTable is null || string.Equals(column.Table, item.StarTable, StringComparison.OrdinalIgnoreCase)))
+                    if (!column.Hidden && !column.RowId && (item.StarTable is null || string.Equals(column.Table, item.StarTable, StringComparison.OrdinalIgnoreCase)))
                     {
                         result.Add(new Projection(new ColumnRef(column.Table, column.Column), column.Column, null));
                     }
@@ -847,7 +856,10 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
             }
 
             var expr = item.Expr!;
-            result.Add(new Projection(expr, item.Alias ?? NameOf(expr), item.Alias));
+            var name = item.Alias ?? (DialectScope.Current == RelationalInMemoryCompatibility.Sqlite && expr is not ColumnRef && item.Source is not null
+                ? item.Source
+                : NameOf(expr));
+            result.Add(new Projection(expr, name, item.Alias));
         }
 
         return result;
@@ -1125,7 +1137,7 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
         }
 
         var names = join.Using ?? left.Columns
-            .Where(c => !c.Hidden)
+            .Where(c => !c.Hidden && !c.RowId)
             .Select(c => c.Column)
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .Where(name => right.Columns.Any(c => string.Equals(c.Column, name, StringComparison.OrdinalIgnoreCase)))
@@ -1206,9 +1218,20 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
             }
         }
 
+        // SQLite's catalog: sqlite_master (and its alias sqlite_schema) lists the schema objects with their DDL.
+        if (DialectScope.Current == RelationalInMemoryCompatibility.Sqlite
+            && (string.Equals(source.Table, "sqlite_master", StringComparison.OrdinalIgnoreCase) || string.Equals(source.Table, "sqlite_schema", StringComparison.OrdinalIgnoreCase)))
+        {
+            var catalogColumns = new[] { "type", "name", "tbl_name", "rootpage", "sql" };
+            var catalogRows = InMemorySession.SchemaObjectsOf(_catalog, RelationalInMemoryCompatibility.Sqlite)
+                .Select(o => (object?[])[o.Type, o.Name, o.Table ?? o.Name, 0L, o.Sql])
+                .ToList();
+            return (new Scope(catalogColumns.Select(c => new ScopeColumn(source.Alias, c)).ToList()), catalogRows);
+        }
+
         var table = _catalog.Get(source.Table!);
-        var scope = new Scope(table.Def.Columns.Select(c => new ScopeColumn(source.Alias, c.Name, c.Collation)).ToList());
-        var rows = table.Rows.OrderBy(kv => kv.Key).Select(kv => kv.Value).ToList();
+        var scope = RowEvaluator.RowIdScope(table.Def, source.Alias);
+        var rows = table.Rows.OrderBy(kv => kv.Key).Select(kv => RowEvaluator.WithRowId(table.Def, kv.Value, kv.Key)).ToList();
         return (scope, rows);
     }
 
@@ -1379,14 +1402,14 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
             return UpdateFrom(s, table, s.From);
         }
 
-        var scope = RowEvaluator.ScopeOf(def, s.Alias);
+        var scope = RowEvaluator.RowIdScope(def, s.Alias);
         var setColumns = s.Sets.Select(set => WritableColumnIndex(def, set.Column)).ToArray();
 
         var updated = new List<object?[]>();
         foreach (var rowId in MatchingRowIds(table, s.Where, s.Alias))
         {
             var old = table.Rows[rowId];
-            var context = new EvalContext(scope, old, _parameters, this);
+            var context = new EvalContext(scope, RowEvaluator.WithRowId(def, old, rowId), _parameters, this);
             var row = (object?[])old.Clone();
             for (var k = 0; k < s.Sets.Count; k++)
             {
@@ -1644,10 +1667,10 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
 
     private List<long> MatchingRowIds(TableData table, Expr? where, string? alias)
     {
-        var scope = RowEvaluator.ScopeOf(table.Def, alias);
+        var scope = RowEvaluator.RowIdScope(table.Def, alias);
         return table.Rows
             .OrderBy(kv => kv.Key)
-            .Where(kv => where is null || Evaluator.Predicate(where, new EvalContext(scope, kv.Value, _parameters, this)) == true)
+            .Where(kv => where is null || Evaluator.Predicate(where, new EvalContext(scope, RowEvaluator.WithRowId(table.Def, kv.Value, kv.Key), _parameters, this)) == true)
             .Select(kv => kv.Key)
             .ToList();
     }
@@ -1674,7 +1697,14 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
     private void WriteInsert(TableData table, object?[] row)
     {
         FireTriggers(table, "INSERT", before: true, oldRow: null, row);
-        table.Insert(row);
+        var rowId = table.Insert(row);
+        if (ConnectionState is { } state)
+        {
+            // last_insert_rowid() is the rowid of the row, which is its integer primary key when it has one.
+            var stored = RowEvaluator.WithRowId(table.Def, table.Rows[rowId], rowId);
+            state.LastInsertRowId = stored[^1] is long last ? last : rowId;
+        }
+
         FireTriggers(table, "INSERT", before: false, oldRow: null, row);
     }
 

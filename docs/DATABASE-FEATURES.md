@@ -121,7 +121,7 @@ Foreign keys and the NOT NULL and CHECK constraints are checked when the stateme
 constraints: a row may reference a row the same statement writes, and a `NO ACTION` key may be deleted together with its
 dependents. `RESTRICT` and cascade or set-null actions are applied at the row that causes them.
 
-Integer columns reject a fractional value (`InvalidValue`) instead of rounding it. Backups read every table in one
+Integer columns reject a fractional value (`InvalidValue`) instead of rounding it, except in `Sqlite` mode, where a fractional value is stored as a REAL, as SQLite does. Backups read every table in one
 snapshot-isolation transaction.
 | A failed statement leaves nothing behind, and a transaction's DDL rolls back | Definitions are validated before the table is added | `CreateTable_DuplicateName_IsRejected_AndLeavesTheExistingTable`, `Schema_Failures_RollBackWithTheTransaction` |
 
@@ -210,7 +210,7 @@ expression is an array operator; EF Core mapping of array and JSON properties; c
 | `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `PERCENT_RANK`, `CUME_DIST`, `NTILE` with `OVER (...)` | Computed per `PARTITION BY` group in the window's `ORDER BY`; peers share a rank. Usable in the select list and in ORDER BY, over the rows or over the groups of an aggregate query | `RowNumber_NumbersTheRows`, `RowNumber_RestartsInEachPartition`, `Rank_AndDenseRank_ShareARankForPeers`, `PercentRank_AndCumeDist`, `Ntile_SplitsIntoBuckets`, `Window_CanBeUsedInOrderBy`, `Window_OverAGroupedQuery_RanksTheGroups`, `Window_OnEmptyTable_ReturnsNoRows` |
 | Aggregates over a window: `SUM`, `AVG`, `MIN`, `MAX`, `COUNT`, `TOTAL`, `GROUP_CONCAT`, `STRING_AGG`, `COUNT(*) OVER ()` | Folded over the frame. Without ORDER BY the frame is the whole partition; with ORDER BY it runs from the partition start to the last peer of the current row | `RunningSum_WithRowsFrame`, `DefaultFrame_WithOrderBy_IncludesPeers`, `DefaultFrame_WithoutOrderBy_IsWholePartition`, `SlidingFrame_ReadsNeighbours`, `Window_WithDistinctAggregate` |
 | `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, `NTH_VALUE` | Offsets and defaults as in SQLite; a frame that does not reach a row gives NULL | `Lag_AndLead_WithOffsetAndDefault`, `FirstValue_AndLastValue_OverWholePartition`, `NthValue_ReadsTheNamedRowOfTheFrame` |
-| Window frames `ROWS BETWEEN ... AND ...` | Any bounds; `RANGE` frames with an offset are `NotSupported` | `SlidingFrame_ReadsNeighbours`, `Unsupported_Syntax_IsRejectedWithAnError` |
+| Window frames `ROWS BETWEEN ... AND ...` and `RANGE BETWEEN n PRECEDING ...` | Any bounds. A `RANGE` frame with an offset needs exactly one `ORDER BY` term (`SyntaxError` otherwise) | `SlidingFrame_ReadsNeighbours`, `Unsupported_Syntax_IsRejectedWithAnError` |
 | A window function in WHERE, or a named window (`OVER w`) | `NotSupported` | `Unsupported_Syntax_IsRejectedWithAnError`, `Window_WithAnUnknownFunction_IsNotSupported` |
 
 ## Inserts and upserts
@@ -246,8 +246,7 @@ expression is an array operator; EF Core mapping of array and JSON properties; c
 | `MERGE INTO t USING s ON ...` with `WHEN [NOT] MATCHED [AND cond] THEN UPDATE SET ... \| DELETE \| INSERT [(cols)] VALUES (...)` | Each source row is matched against the target rows. A matched target row takes the first MATCHED clause that applies; an unmatched source row takes the first NOT MATCHED clause that applies. A target row matched by two source rows is `InvalidValue`, and the statement is atomic, so nothing is written | `Merge_UpdatesDeletesAndInserts`, `Merge_WithOnlyNotMatched_InsertsTheMissingRows`, `Merge_MatchingOneTargetRowTwice_IsAnError` |
 | `WITH ... INSERT`, `UPDATE`, `DELETE` | The common table expressions are bound before the write and can be read by it; they are not visible to later statements | `WithBeforeInsert_CanReadTheCommonTable`, `WithBeforeUpdate_CanReadTheCommonTable`, `WithBeforeDelete_CanReadTheCommonTable`, `WithRecursiveBeforeInsert_GeneratesTheRows`, `WithBeforeWrite_DoesNotLeakTheCommonTableToLaterStatements` |
 
-Not supported, and rejected with an error: `WHEN NOT MATCHED BY SOURCE` (`SyntaxError`), named windows `OVER w`
-and `RANGE` frames with an offset (`NotSupported`).
+Not supported, and rejected with an error: `WHEN NOT MATCHED BY SOURCE` (`SyntaxError`), named windows `OVER w` (`NotSupported`).
 
 ## Backup and restore
 
