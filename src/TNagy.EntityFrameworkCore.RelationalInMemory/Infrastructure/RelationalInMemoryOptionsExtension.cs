@@ -42,6 +42,7 @@ public sealed class RelationalInMemoryOptionsExtension : RelationalOptionsExtens
         Clock = copy.Clock;
         Faults = copy.Faults;
         Recorder = copy.Recorder;
+        Meter = copy.Meter;
         RetryPolicy = copy.RetryPolicy;
         ReadOnly = copy.ReadOnly;
         ConnectionLimit = copy.ConnectionLimit;
@@ -146,6 +147,17 @@ public sealed class RelationalInMemoryOptionsExtension : RelationalOptionsExtens
         return copy;
     }
 
+    /// <summary>The meter that counts the bytes sent and received, and the current speed. Null when transfers are not measured.</summary>
+    public TransferMeter? Meter { get; private set; }
+
+    /// <summary>Returns a copy of these options that measures transfers in the given meter. Pass null to stop measuring.</summary>
+    internal RelationalInMemoryOptionsExtension WithMeter(TransferMeter? meter)
+    {
+        var copy = (RelationalInMemoryOptionsExtension)Clone();
+        copy.Meter = meter;
+        return copy;
+    }
+
     /// <summary>How many times, and how long, a transient failure is retried. Null when transient failures are not retried.</summary>
     public RetryPolicy? RetryPolicy { get; private set; }
 
@@ -213,6 +225,7 @@ public sealed class RelationalInMemoryOptionsExtension : RelationalOptionsExtens
             debugInfo["RelationalInMemory:Clock"] = Extension.Clock is null ? "system" : "simulated";
             debugInfo["RelationalInMemory:Faults"] = Extension.Faults is null ? "off" : "on";
             debugInfo["RelationalInMemory:Recorder"] = Extension.Recorder is null ? "off" : "on";
+            debugInfo["RelationalInMemory:TransferMeter"] = Extension.Meter is null ? "off" : "on";
             debugInfo["RelationalInMemory:RetryPolicy"] = Extension.RetryPolicy is null ? "off" : "on";
         }
     }

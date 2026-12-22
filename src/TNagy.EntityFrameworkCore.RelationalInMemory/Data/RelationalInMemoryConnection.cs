@@ -13,6 +13,7 @@ namespace TNagy.EntityFrameworkCore.RelationalInMemory.Data;
 /// <param name="Recorder">The statement recorder, or null.</param>
 /// <param name="ReadOnly">The read-only simulation, or null.</param>
 /// <param name="ConnectionLimit">The limit on open connections, or null.</param>
+/// <param name="Meter">The transfer meter that counts the bytes sent and received, or null.</param>
 internal sealed record ConnectionSettings(
     BusyDatabaseSimulation? BusyDatabase = null,
     DiskFullSimulation? DiskFull = null,
@@ -21,7 +22,8 @@ internal sealed record ConnectionSettings(
     FaultInjector? Faults = null,
     StatementRecorder? Recorder = null,
     ReadOnlySimulation? ReadOnly = null,
-    ConnectionLimit? ConnectionLimit = null);
+    ConnectionLimit? ConnectionLimit = null,
+    TransferMeter? Meter = null);
 
 /// <summary>An ADO.NET connection to a named or unnamed in-memory database.</summary>
 public sealed class RelationalInMemoryConnection : DbConnection
@@ -63,6 +65,9 @@ public sealed class RelationalInMemoryConnection : DbConnection
 
     /// <summary>The recorder that keeps each statement this connection runs, or null.</summary>
     internal StatementRecorder? Recorder => _settings.Recorder;
+
+    /// <summary>The meter that counts the bytes this connection sends and receives, or null.</summary>
+    internal TransferMeter? Meter => _settings.Meter;
 
     /// <summary>The clock that the SQL time functions read.</summary>
     internal TimeProvider Clock => _settings.Clock ?? TimeProvider.System;

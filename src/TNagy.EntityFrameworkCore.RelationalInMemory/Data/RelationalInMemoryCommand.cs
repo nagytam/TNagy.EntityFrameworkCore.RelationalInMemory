@@ -1,6 +1,7 @@
 using System.Collections;
 using System.Data;
 using System.Data.Common;
+using System.Text;
 using TNagy.EntityFrameworkCore.RelationalInMemory.Engine;
 
 namespace TNagy.EntityFrameworkCore.RelationalInMemory.Data;
@@ -203,6 +204,13 @@ public sealed class RelationalInMemoryCommand : DbCommand
 
     private void Record(QueryResult? result, RelationalInMemoryErrorCode? error)
     {
+        if (_connection?.Meter is { } meter)
+        {
+            var sent = Encoding.UTF8.GetByteCount(CommandText) + _parameters.Cast<DbParameter>().Sum(p => TransferMeter.SizeOf(p.Value));
+            var received = result is null ? 0 : TransferMeter.SizeOfRows(result.Rows);
+            meter.Add(sent, received);
+        }
+
         if (_connection?.Recorder is not { } recorder)
         {
             return;

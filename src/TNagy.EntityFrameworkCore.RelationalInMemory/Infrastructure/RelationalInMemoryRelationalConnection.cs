@@ -34,5 +34,6 @@ public sealed class RelationalInMemoryRelationalConnection : RelationalConnectio
                 _options.Faults,
                 _options.Recorder,
                 _options.ReadOnly,
-                _options.ConnectionLimit));
+                _options.ConnectionLimit,
+                _options.Meter));
 }
