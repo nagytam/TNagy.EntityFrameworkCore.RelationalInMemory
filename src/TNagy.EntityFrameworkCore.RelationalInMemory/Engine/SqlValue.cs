@@ -178,7 +178,13 @@ internal static class SqlValue
 
         if (a is string sa && b is string sb)
         {
-            return (ignoreCase ?? Dialect.CaseInsensitiveText(DialectScope.Current))
+            var ignore = ignoreCase ?? Dialect.CaseInsensitiveText(DialectScope.Current);
+            if (Dialect.PadsTrailingSpaces(DialectScope.Current))
+            {
+                return ComparePadded(sa, sb, ignore);
+            }
+
+            return ignore
                 ? string.Compare(sa, sb, StringComparison.OrdinalIgnoreCase)
                 : string.CompareOrdinal(sa, sb);
         }
@@ -189,6 +195,32 @@ internal static class SqlValue
         }
 
         return Rank(a).CompareTo(Rank(b));
+    }
+
+    /// <summary>
+    /// Compares two strings with blank padding: the shorter one is extended with spaces first, so 'abc' and 'abc ' are equal.
+    /// This is the comparison of SQL Server, the MySQL family, Oracle and Db2.
+    /// </summary>
+    private static int ComparePadded(string a, string b, bool ignoreCase)
+    {
+        var length = Math.Max(a.Length, b.Length);
+        for (var i = 0; i < length; i++)
+        {
+            var x = i < a.Length ? a[i] : ' ';
+            var y = i < b.Length ? b[i] : ' ';
+            if (ignoreCase)
+            {
+                x = char.ToUpperInvariant(x);
+                y = char.ToUpperInvariant(y);
+            }
+
+            if (x != y)
+            {
+                return x < y ? -1 : 1;
+            }
+        }
+
+        return 0;
     }
 
     /// <summary>

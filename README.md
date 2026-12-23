@@ -743,8 +743,8 @@ or dropping a column is refused while a check, a filtered index or a foreign key
 
 - The engine implements the SQL that EF Core generates for these dialects plus a common subset of SQL. It is not a
   complete SQL database. Statements outside that subset fail with a `NotSupported` or `SyntaxError` error code.
-- **Not emulated.** `WITHOUT OVERLAPS` temporal keys and `NOT ENFORCED` constraints; system-versioned tables cannot be backed up (`BackupToXml` refuses them), `TRUNCATE` and `SYSTEM_VERSIONING = OFF` are refused, and the history table is written by the engine only; ledger tables; JSON relational duality views; `JSON_OBJECTAGG`; property graph queries; change event streaming; approximate vector indexes; `INSTEAD OF` triggers; statement-level triggers (the `inserted` and `deleted` tables); procedure `OUTPUT` parameters and `DECLARE`, `IF` and `WHILE` in procedure bodies (a body is a list of statements); triggers cannot change the row they fire on; views cannot be the target of `INSERT`, `UPDATE` or `DELETE`; fuzzy matching is ordinal and case-sensitive, and the similarity values follow the formulas rather than SQL Server's collation; sequence bounds (`MINVALUE`, `MAXVALUE`, `CYCLE`); `TRUNCATE … CASCADE`; vector values are text, so there are no vector indexes and no `<->`-style operators; collations beyond their case rule (accent and locale rules are ignored); trailing-space comparison
-  rules (`CHAR` padding); `TOP` and `ROWNUM`; `MERGE_ACTION()`; `TABLESAMPLE`; `FOR UPDATE SKIP LOCKED` and `OF` row locks (the lock is database-wide); `OUTPUT INSERTED.` (SQL Server) and the `INSERT … SELECT FROM NEW TABLE`
+- **Not emulated.** `WITHOUT OVERLAPS` temporal keys and `NOT ENFORCED` constraints; system-versioned tables cannot be backed up (`BackupToXml` refuses them), `TRUNCATE` and `SYSTEM_VERSIONING = OFF` are refused, and the history table is written by the engine only; ledger tables; JSON relational duality views; `JSON_OBJECTAGG`; property graph queries; change event streaming; approximate vector indexes; `INSTEAD OF` triggers; statement-level triggers (the `inserted` and `deleted` tables); procedure `OUTPUT` parameters and `DECLARE`, `IF` and `WHILE` in procedure bodies (a body is a list of statements); triggers cannot change the row they fire on; views cannot be the target of `INSERT`, `UPDATE` or `DELETE`; fuzzy matching is ordinal and case-sensitive, and the similarity values follow the formulas rather than SQL Server's collation; sequence bounds (`MINVALUE`, `MAXVALUE`, `CYCLE`); `TRUNCATE … CASCADE`; vector values are text, so there are no vector indexes and no `<->`-style operators; collations beyond their case rule (accent and locale rules are ignored); `CHAR` storage padding (text
+  comparison pads, but a stored `CHAR` value is not padded); `ROWNUM`; `MERGE_ACTION()`; `TABLESAMPLE`; `FOR UPDATE SKIP LOCKED` and `OF` row locks (the lock is database-wide); `OUTPUT INSERTED.` (SQL Server) and the `INSERT … SELECT FROM NEW TABLE`
   form (Db2) for generated keys; named windows (`OVER w`); `FILTER` and `WITHIN GROUP` with `OVER`;
   date functions read and write UTC, and `DATEPART(weekday)` assumes Sunday is day 1 (`DATEFIRST` 7);
   regular expressions use .NET syntax with POSIX bracket classes translated;
@@ -792,6 +792,19 @@ correction of an earlier bug.
 - **Backup files.** The format version is still 1. A backup holds the DDL of the dialect that wrote it. Files written
   by earlier releases hold SQLite-style DDL. Restore them with `compatibility: RelationalInMemoryCompatibility.Sqlite`;
   if that fails, recreate them from the database. This version has not been tested against those older files.
+- **Value rules per dialect.** Each emulated database now applies its own rules for these, where it previously used SQLite's
+  or PostgreSQL's:
+  - Text comparison pads with spaces in SQL Server, the MySQL family, Oracle and Db2, so `'abc' = 'abc '` is true there.
+  - `CAST` of a fraction to an integer rounds in PostgreSQL, the MySQL family and Oracle, and truncates in the others.
+  - Text that is not a number raises `InvalidValue` in arithmetic and casts, except in the MySQL family and SQLite, which read
+    the number at the start of the text.
+  - `SQRT` and `LN` outside their domain return NULL in the MySQL family and SQLite, and raise an error elsewhere.
+  - `||` treats NULL as an empty string in Oracle. `CONCAT` returns NULL on any NULL argument in Db2 and the MySQL family.
+  - `AVG` of integers is an integer, truncated, in SQL Server.
+  - `SUBSTRING` from position 0 is empty in the MySQL family, and starts at 1 in Oracle.
+  - `FROM DUAL` and `FROM SYSIBM.SYSDUMMY1` are one-row sources, and `TOP n [WITH TIES]`, `DECODE` and `VALUES` tables
+    (with `ROW(...)` in the MySQL family) are accepted. These forms are accepted in every dialect, as the engine accepts
+    the other dialects' syntax.
 
 ## Why use this provider instead of the EF Core InMemory provider?
 

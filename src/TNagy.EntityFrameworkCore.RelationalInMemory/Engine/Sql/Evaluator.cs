@@ -406,6 +406,12 @@ internal static class Evaluator
                     return ConcatArrays(binary.Left, a, binary.Right, b);
                 }
 
+                if (Dialect.ConcatenationTreatsNullAsEmpty(DialectScope.Current))
+                {
+                    // Oracle has no empty string (it is NULL), and || skips a NULL operand. Two NULLs still give NULL.
+                    return a is null && b is null ? null : (a is null ? string.Empty : Text(a)) + (b is null ? string.Empty : Text(b));
+                }
+
                 return a is null || b is null ? null : Text(a) + Text(b);
 
             case "+" when DialectScope.Current == RelationalInMemoryCompatibility.SqlServer && a is string && b is string:
@@ -518,8 +524,8 @@ internal static class Evaluator
             return null;
         }
 
-        var x = ToNumber(a);
-        var y = ToNumber(b);
+        var x = OperandNumber(a);
+        var y = OperandNumber(b);
         if (op == "%" && DialectScope.Current == RelationalInMemoryCompatibility.Sqlite)
         {
             // SQLite's remainder works on integers: both operands are truncated first. A REAL operand makes the result a REAL.
@@ -1117,6 +1123,19 @@ internal static class Evaluator
         var text = Text(args[0]!);
         var length = text.Length;
         var start = (long)ToNumber(args[1]!);
+        if (start == 0)
+        {
+            if (Dialect.SubstringFromZeroIsEmpty(DialectScope.Current))
+            {
+                return string.Empty;
+            }
+
+            if (Dialect.SubstringFromZeroIsFirst(DialectScope.Current))
+            {
+                start = 1;
+            }
+        }
+
         // Positions are one-based. Zero is the position before the first character, so it shortens a length
         // argument by one; a negative start counts from the end. The window is then clipped to the text.
         var index = start > 0 ? start - 1 : start == 0 ? -1 : length + start;
@@ -1301,7 +1320,18 @@ internal static class Evaluator
                 return values.Sum(v => SqlValue.ToDouble(ToNumber(v)));
 
             case "AVG":
-                return values.Count == 0 ? null : values.Sum(v => SqlValue.ToDouble(ToNumber(v))) / values.Count;
+                if (values.Count == 0)
+                {
+                    return null;
+                }
+
+                // SQL Server averages integers as an integer, truncated toward zero. The other dialects return the exact average.
+                if (Dialect.AverageOfIntegersIsInteger(DialectScope.Current) && values.All(v => ToNumber(v) is long))
+                {
+                    return values.Sum(v => (long)ToNumber(v)) / values.Count;
+                }
+
+                return values.Sum(v => SqlValue.ToDouble(ToNumber(v))) / values.Count;
 
             case "MIN":
                 return values.Count == 0 ? null : values.Aggregate((a, b) => SqlValue.Compare(b, a) < 0 ? b : a);
@@ -1387,15 +1417,36 @@ internal static class Evaluator
                 return SqliteIntegerPrefix(text);
             }
 
-            return (long)SqlValue.ToDouble(ToNumber(value));
+            var number = CastOperand(value);
+            if (number is long whole)
+            {
+                return whole;
+            }
+
+            // PostgreSQL, Oracle and the MySQL family round a fraction to the nearest integer; the others truncate it.
+            var fraction = SqlValue.ToDouble(number);
+            return Dialect.CastRoundsToInteger(DialectScope.Current)
+                ? (long)Math.Round(fraction, MidpointRounding.AwayFromZero)
+                : (long)fraction;
         }
 
         if (upper is "REAL" or "DOUBLE" or "FLOAT" or "NUMERIC" or "DECIMAL")
         {
-            return SqlValue.ToDouble(ToNumber(value));
+            return SqlValue.ToDouble(CastOperand(value));
         }
 
         return Text(value);
+    }
+
+    /// <summary>The number a value is cast to. A text that is not a number is an error, except in SQLite and the MySQL family.</summary>
+    private static object CastOperand(object value)
+    {
+        if (value is string text && !Dialect.ReadsNumericPrefix(DialectScope.Current) && !IsNumericText(text))
+        {
+            throw new RelationalInMemoryException(RelationalInMemoryErrorCode.InvalidValue, $"Cannot cast '{text}' to a number.");
+        }
+
+        return ToNumber(value);
     }
 
     /// <summary>Numeric value of a stored value. Text that does not start with a number counts as zero.</summary>
@@ -1423,9 +1474,23 @@ internal static class Evaluator
         };
     }
 
+    /// <summary>
+    /// An operand of an arithmetic operator. The strict dialects accept only text that is a whole number, and raise an error for
+    /// any other text; SQLite and the MySQL family read the number at the start of the text.
+    /// </summary>
+    private static object OperandNumber(object value)
+    {
+        if (value is string text && !Dialect.ReadsNumericPrefix(DialectScope.Current) && !IsNumericText(text))
+        {
+            throw new RelationalInMemoryException(RelationalInMemoryErrorCode.InvalidValue, $"Invalid number '{text}'.");
+        }
+
+        return ToNumber(value);
+    }
+
     private static object ParseNumber(string s)
     {
-        if (DialectScope.Current == RelationalInMemoryCompatibility.Sqlite)
+        if (Dialect.ReadsNumericPrefix(DialectScope.Current))
         {
             return SqlitePrefixNumber(s);
         }

@@ -15,6 +15,9 @@ internal sealed class Parser
     private readonly List<Token> _tokens;
     private readonly string _sql;
     private readonly RelationalInMemoryCompatibility _compatibility;
+
+    // The TOP clause of each SELECT that has one, keyed by the SELECT itself. Query() applies it after the ORDER BY.
+    private readonly Dictionary<SelectStmt, (Expr Count, bool WithTies)> _tops = new(ReferenceEqualityComparer.Instance);
     private int _index;
     // True while the SET list of ON DUPLICATE KEY UPDATE is read, where VALUES(column) means the proposed row.
     private bool _duplicateKeyUpdate;
@@ -278,6 +281,17 @@ internal sealed class Parser
         }
 
         var (orderBy, limit, offset, withTies) = OrderAndLimit();
+        if (query is SelectStmt single && _tops.TryGetValue(single, out var top))
+        {
+            if (limit is not null || offset is not null)
+            {
+                throw NotSupported("TOP cannot be combined with LIMIT or OFFSET in the same SELECT.");
+            }
+
+            limit = top.Count;
+            withTies |= top.WithTies;
+        }
+
         var locking = LockingClause();
         if (orderBy.Count == 0 && limit is null && offset is null && !withTies && locking is null)
         {
@@ -312,7 +326,7 @@ internal sealed class Parser
             return With();
         }
 
-        if (IsWord("VALUES") && IsSymbol("(", 1) && TableConstructorDialect())
+        if (StartsTableConstructor())
         {
             return TableConstructor();
         }
@@ -321,11 +335,12 @@ internal sealed class Parser
     }
 
     /// <summary>
-    /// Dialects that accept a bare VALUES (a, b) list as a query: SQLite and PostgreSQL. MySQL and MariaDB spell a row as ROW(...),
-    /// so they keep rejecting this form.
+    /// VALUES (a, b) or VALUES ROW(a, b) starts a table constructor. The bare form is refused by MySQL and MariaDB, which spell a
+    /// row as ROW(...); every dialect accepts the ROW form. A bare list is a query in the other dialects.
     /// </summary>
-    private bool TableConstructorDialect() =>
-        _compatibility is RelationalInMemoryCompatibility.Sqlite or RelationalInMemoryCompatibility.PostgreSql;
+    private bool StartsTableConstructor() =>
+        IsWord("VALUES") && ((IsSymbol("(", 1) && _compatibility is not (RelationalInMemoryCompatibility.MySql or RelationalInMemoryCompatibility.MariaDb))
+            || (IsWord("ROW", 1) && IsSymbol("(", 2)));
 
     /// <summary>
     /// VALUES (a, b), (c, d) as a query: one SELECT without FROM for each row, joined by UNION ALL. The columns are named
@@ -337,6 +352,7 @@ internal sealed class Parser
         QueryStmt? query = null;
         do
         {
+            AcceptWord("ROW");
             ExpectSymbol("(");
             var values = ExpressionList();
             ExpectSymbol(")");
@@ -390,6 +406,27 @@ internal sealed class Parser
 
     private bool IsWriteStart() => IsWord("INSERT") || IsWord("UPDATE") || IsWord("DELETE") || IsWord("MERGE") || IsWord("REPLACE");
 
+    /// <summary>
+    /// The one-row source of a SELECT with no table: DUAL (Oracle) or SYSIBM.SYSDUMMY1 (Db2). It is read when the FROM clause is
+    /// that source alone, and then the query has no FROM.
+    /// </summary>
+    private bool AcceptDualSource()
+    {
+        if (IsWord("DUAL") && !IsSymbol(".", 1) && !IsSymbol("(", 1) && (Peek(1).Kind == TokenKind.End || Peek(1).Kind == TokenKind.Symbol || ClauseWords.Contains(Peek(1).Text)))
+        {
+            _index++;
+            return true;
+        }
+
+        if (IsWord("SYSIBM") && IsSymbol(".", 1) && IsWord("SYSDUMMY1", 2))
+        {
+            _index += 3;
+            return true;
+        }
+
+        return false;
+    }
+
     /// <summary>SELECT through HAVING. The ORDER BY, LIMIT and OFFSET of a query are read by <see cref="Query"/>.</summary>
     private SelectStmt SelectCore()
     {
@@ -409,6 +446,25 @@ internal sealed class Parser
             AcceptWord("ALL");
         }
 
+        // SQL Server's TOP (n) or TOP n, with WITH TIES. It limits the rows after the ORDER BY, so Query() applies it.
+        Expr? top = null;
+        var topWithTies = false;
+        if (IsWord("TOP") && (Peek(1).Kind == TokenKind.Number || Peek(1).Kind == TokenKind.Parameter || IsSymbol("(", 1)))
+        {
+            _index++;
+            top = Expression();
+            if (IsWord("PERCENT"))
+            {
+                throw NotSupported("TOP n PERCENT is not supported.");
+            }
+
+            if (AcceptWord("WITH"))
+            {
+                ExpectWord("TIES");
+                topWithTies = true;
+            }
+        }
+
         var items = new List<SelectItem> { SelectItem() };
         while (AcceptSymbol(","))
         {
@@ -417,7 +473,7 @@ internal sealed class Parser
 
         FromSource? from = null;
         var joins = new List<JoinClause>();
-        if (AcceptWord("FROM"))
+        if (AcceptWord("FROM") && !AcceptDualSource())
         {
             (from, joins) = FromAndJoins();
         }
@@ -475,7 +531,13 @@ internal sealed class Parser
 
         Expr? having = AcceptWord("HAVING") ? Expression() : null;
 
-        return new SelectStmt(distinct, items, from, joins, where, groupBy, having, [], null, null, distinctOn, groupingSets);
+        var stmt = new SelectStmt(distinct, items, from, joins, where, groupBy, having, [], null, null, distinctOn, groupingSets);
+        if (top is not null)
+        {
+            _tops[stmt] = (top, topWithTies);
+        }
+
+        return stmt;
     }
 
     private List<Expr> ExpressionList()

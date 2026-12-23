@@ -56,6 +56,11 @@ internal static class ScalarFunctions
 
                 if (D(args[0]!) < 0)
                 {
+                    if (Dialect.DomainErrorIsNull(dialect))
+                    {
+                        return true;
+                    }
+
                     throw Invalid("cannot take square root of a negative number");
                 }
 
@@ -76,6 +81,11 @@ internal static class ScalarFunctions
 
                 if (D(args[0]!) <= 0)
                 {
+                    if (Dialect.DomainErrorIsNull(dialect))
+                    {
+                        return true;
+                    }
+
                     throw Invalid("cannot take logarithm of a non-positive number");
                 }
 
@@ -110,13 +120,30 @@ internal static class ScalarFunctions
 
             // ---- string ----
             case "CONCAT":
-                // MySQL returns NULL when any argument is NULL; the other dialects skip NULL arguments.
-                if (dialect is RelationalInMemoryCompatibility.MySql or RelationalInMemoryCompatibility.MariaDb && args.Any(a => a is null))
+                // MySQL and Db2 return NULL when any argument is NULL; the other dialects skip NULL arguments.
+                if (Dialect.ConcatReturnsNullOnNull(dialect) && args.Any(a => a is null))
                 {
                     return true;
                 }
 
                 result = string.Concat(args.Where(a => a is not null).Select(S));
+                return true;
+
+            case "DECODE":
+                // Oracle's DECODE(expr, search, result, ..., [default]): the first search that equals expr gives its result. NULL matches NULL.
+                Arity(name, args, 3, int.MaxValue);
+                for (var i = 1; i + 1 < args.Length; i += 2)
+                {
+                    var (search, value) = (args[0], args[i]);
+                    if (search is null ? value is null : value is not null && SqlValue.Compare(search, value) == 0)
+                    {
+                        result = args[i + 1];
+                        return true;
+                    }
+                }
+
+                // With an odd number of arguments after expr, the last one is the default.
+                result = args.Length % 2 == 0 ? args[^1] : null;
                 return true;
 
             case "CONCAT_WS":
