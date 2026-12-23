@@ -62,9 +62,21 @@ Failures are reported as `RelationalInMemoryException`, whose `Code` is one of t
 | Descending key column | `CREATE INDEX … (col DESC)`, or EF Core `IsDescending`. The order is stored in the schema and survives backup and restore; a unique descending index is enforced like any unique index | `IndexSupportTests` (`CreateIndex_DescendingColumn_IsStoredWithItsOrder`, `DescendingIndex_SurvivesBackupAndRestore`, `EntityFrameworkModel_DescendingIndex_IsCreatedDescending`, `MigrationOperations_DescendingIndex_IsGeneratedWithDesc`) |
 | Index rename | `ALTER INDEX name RENAME TO new`, the MySQL form `ALTER TABLE t RENAME INDEX a TO b`, and EF Core `RenameIndexOperation`. The index keeps its columns, filter and uniqueness. The new name must be free | `IndexSupportTests` (`AlterIndexRenameTo_ChangesTheNameAndKeepsTheUniqueRule`, `AlterTableRenameIndex_MySqlForm_ChangesTheName`, `AlterIndexRenameTo_ExistingName_IsRejected_AndLeavesBothIndexes`, `MigrationOperations_RenameIndex_IsGeneratedAndRuns`) |
 | Indexes survive backup and restore | The index definition, including its filter, is stored with the schema | `Backup_IncludesIndicesAndTheirDefinitions`, `Backup_KeepsFilteredUniqueIndex_AndItsEnforcementAfterRestore` |
+| MySQL index forms | `INDEX`/`KEY [name] (cols)` and `UNIQUE KEY [name] (cols)` inside `CREATE TABLE`; `ALTER TABLE t ADD INDEX`/`ADD KEY`/`ADD UNIQUE KEY`; `ALTER TABLE t DROP INDEX`/`DROP KEY`. A name is optional; the default is `IX_t_cols` or `UQ_t_cols`. A unique index is checked against the existing rows | `IndexSupportTests` (`CreateTable_InlineIndexAndUniqueKey_AreDeclaredWithTheTable`, `CreateTable_KeyWithoutName_GetsADefaultNameAndIsNotUnique`, `AlterTableAddIndex_IsNotUnique_AndDuplicatesAreAllowed`, `AlterTableAddUniqueKey_ChecksExistingRows`, `AlterTableDropIndex_RemovesPlainAndUniqueIndexes`, `AlterTableDropIndex_MissingIndex_IsNotFound_UnlessIfExists`) |
+| `INCLUDE` columns | `CREATE INDEX … (key) INCLUDE (cols)`. Included columns are stored and must exist, but they do not order or constrain the index. They are kept by backup and by column rename, and a column they use cannot be dropped | `IndexSupportTests` (`CreateIndex_IncludeColumns_AreStoredAsNonKeyColumns`, `CreateIndex_IncludeOfMissingColumn_IsNotFound`, `IncludeColumn_IsKeptByRenameAndProtectedFromDrop`, `IncludeColumns_SurviveBackupAndRestore`) |
+| `USING` method and `CONCURRENTLY` | `CREATE INDEX CONCURRENTLY … USING btree (…)` (PostgreSQL) and `… (…) USING BTREE` (MySQL) are accepted. The method is read and not stored, because it does not change what the index enforces | `IndexSupportTests` (`CreateIndex_UsingMethodAndConcurrently_AreAccepted`) |
+| Index introspection | `PRAGMA index_info(name)` lists the key columns in order (`seqno`, `cid`, `name`). `PRAGMA index_xinfo(name)` adds `desc`, `coll` and `key`, and lists the INCLUDE columns with `key` 0. An unknown index gives no rows, as in SQLite | `IndexSupportTests` (`IndexInfo_ListsKeyColumnsInOrder_WithTheirSortOrder`, `IndexInfo_UnknownIndex_ReturnsNoRows`) |
 
-Lookups do not use indexes: a query scans its table. Unique indexes are enforced on every write, so uniqueness
-does not depend on a scan. `EXPLAIN` is not supported.
+Equality lookups use indexes. For `WHERE col = value` (ANDed with other conditions), where the columns of the primary key
+or of an unfiltered index all have such a condition, the engine reads only the rows with that key, in row order. The
+WHERE clause is still applied to them, so the result is the same as a scan. A lookup is not used when the constant is
+NULL, the constant's type is not the column's storage type, or the column has a COLLATE clause; a filtered index is not
+used for lookups. Every other query scans its table. `EXPLAIN` is not supported.
+
+| Lookup | Tests |
+|--------|-------|
+| Primary key, non-unique, composite, and ANDed lookups; NULL, contradictory and aliased columns; joins and correlated subqueries | `IndexLookupTests` |
+| Lookups stay correct across updates, deletes, rollback, truncate, DROP INDEX, column rename and restore | `IndexLookupTests` |
 
 ## Other constraints
 

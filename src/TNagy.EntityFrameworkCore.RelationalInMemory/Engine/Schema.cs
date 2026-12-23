@@ -143,8 +143,14 @@ internal sealed record IndexDef(string Name, string[] Columns, bool Unique, stri
     /// <summary>The parsed filter. Set by the parser when <see cref="FilterSql"/> is not null.</summary>
     internal Expr? Filter { get; init; }
 
+    /// <summary>Non-key columns from an INCLUDE clause. They are stored and checked for existence, but do not order or constrain the index.</summary>
+    internal string[]? IncludeColumns { get; init; }
+
     /// <summary>True when the column at this position sorts in descending order.</summary>
     public bool IsDescendingColumn(int position) => Descending is { } flags && position < flags.Length && flags[position];
+
+    /// <summary>Every column the index refers to: its key columns, then its INCLUDE columns.</summary>
+    internal IEnumerable<string> ReferencedColumns => IncludeColumns is null ? Columns : Columns.Concat(IncludeColumns);
 }
 
 /// <summary>The definition of a table.</summary>

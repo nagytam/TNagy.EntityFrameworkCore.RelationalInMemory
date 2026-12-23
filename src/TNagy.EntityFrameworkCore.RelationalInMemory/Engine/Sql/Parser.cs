@@ -1646,11 +1646,23 @@ internal sealed class Parser
 
     private CreateIndexStmt CreateIndex(bool unique)
     {
+        // PostgreSQL: CREATE INDEX CONCURRENTLY name ... Building without locking changes nothing in this engine.
+        AcceptWord("CONCURRENTLY");
         var ifNotExists = AcceptIfNotExists();
         var name = Identifier();
         ExpectWord("ON");
         var table = Identifier();
+
+        // PostgreSQL puts the method before the columns, MySQL after them. Both are accepted; the engine has one structure.
+        AcceptIndexMethod();
         var columns = IndexColumnList(out var descending);
+        AcceptIndexMethod();
+        string[]? include = null;
+        if (AcceptWord("INCLUDE"))
+        {
+            include = IdentifierList();
+        }
+
         string? filterSql = null;
         Expr? filter = null;
         if (AcceptWord("WHERE"))
@@ -1661,9 +1673,45 @@ internal sealed class Parser
         }
 
         return new CreateIndexStmt(
-            new IndexDef(name, columns, unique, filterSql, descending.Any(d => d) ? descending : null) { Filter = filter },
+            new IndexDef(name, columns, unique, filterSql, descending.Any(d => d) ? descending : null)
+            {
+                Filter = filter,
+                IncludeColumns = include,
+            },
             table,
             ifNotExists);
+    }
+
+    /// <summary>USING method (BTREE, HASH, ...). The method does not change what the index enforces, so it is read and dropped.</summary>
+    private void AcceptIndexMethod()
+    {
+        if (AcceptWord("USING"))
+        {
+            Identifier();
+        }
+    }
+
+    /// <summary>The INDEX or KEY keyword of a MySQL index definition. KEY is a synonym for INDEX.</summary>
+    private bool AcceptIndexKeyword() => AcceptWord("INDEX") || AcceptWord("KEY");
+
+    /// <summary>The optional name before the column list of a MySQL index definition, which is absent when the next token is the list.</summary>
+    private string? OptionalIndexName() => IsSymbol("(") || IsWord("USING") ? null : Identifier();
+
+    /// <summary>
+    /// The rest of a MySQL index definition, after INDEX or KEY (and after UNIQUE): an optional name, the key columns with
+    /// their order, and an optional USING method. The default name is built from the table and the columns.
+    /// </summary>
+    private IndexDef KeyedIndex(string table, bool unique)
+    {
+        var name = OptionalIndexName();
+        var columns = IndexColumnList(out var descending);
+        AcceptIndexMethod();
+        return new IndexDef(
+            name ?? (unique ? "UQ_" : "IX_") + table + "_" + string.Join("_", columns),
+            columns,
+            unique,
+            null,
+            descending.Any(d => d) ? descending : null);
     }
 
     /// <summary>
@@ -1738,7 +1786,14 @@ internal sealed class Parser
             }
             else if (AcceptWord("UNIQUE"))
             {
-                parts.Indexes.Add(new IndexDef(constraintName ?? UniqueName(parts), IdentifierList(), true, null));
+                // MySQL: UNIQUE [KEY | INDEX] [name] (columns). A name after the keyword is the index name.
+                var keyName = AcceptIndexKeyword() ? OptionalIndexName() : null;
+                parts.Indexes.Add(new IndexDef(constraintName ?? keyName ?? UniqueName(parts), IdentifierList(), true, null));
+            }
+            else if (AcceptIndexKeyword())
+            {
+                // MySQL: INDEX | KEY [name] (columns), a plain index declared with the table.
+                parts.Indexes.Add(KeyedIndex(parts.Name, unique: false));
             }
             else if (IsWord("PERIOD") && IsWord("FOR", 1))
             {
@@ -2357,6 +2412,13 @@ internal sealed class Parser
                 return;
             }
 
+            // MySQL: ADD INDEX | KEY [name] (columns).
+            if (AcceptIndexKeyword())
+            {
+                actions.Add(new AddIndexAction(KeyedIndex(table, unique: false)));
+                return;
+            }
+
             AcceptWord("COLUMN");
             var ifNotExists = AcceptIfNotExists();
             var parts = new TableParts(table);
@@ -2381,6 +2443,14 @@ internal sealed class Parser
                 actions.Add(new DropConstraintAction(Identifier(), ifConstraintExists));
                 AcceptWord("CASCADE");
                 AcceptWord("RESTRICT");
+                return;
+            }
+
+            // MySQL: DROP INDEX | KEY name. Drops a plain or a unique index.
+            if (AcceptIndexKeyword())
+            {
+                var ifIndexExists = AcceptIfExists();
+                actions.Add(new DropIndexAction(Identifier(), ifIndexExists));
                 return;
             }
 
@@ -2534,8 +2604,10 @@ internal sealed class Parser
 
         if (AcceptWord("UNIQUE"))
         {
+            // MySQL: UNIQUE [KEY | INDEX] [index_name] (columns).
+            var keyName = AcceptIndexKeyword() ? OptionalIndexName() : null;
             var columns = IdentifierList();
-            return new AddUniqueAction(new IndexDef(name ?? $"UQ_{table}_{string.Join("_", columns)}", columns, true, null));
+            return new AddUniqueAction(new IndexDef(name ?? keyName ?? $"UQ_{table}_{string.Join("_", columns)}", columns, true, null));
         }
 
         if (AcceptWord("CHECK"))
