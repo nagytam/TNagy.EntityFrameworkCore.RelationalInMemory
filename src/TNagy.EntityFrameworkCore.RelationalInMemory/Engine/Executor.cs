@@ -1236,7 +1236,7 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
 
         var table = _catalog.Get(source.Table!);
         var scope = RowEvaluator.RowIdScope(table.Def, source.Alias);
-        var rowIds = IndexedRowIds(table, where, source.Alias) ?? table.Rows.Keys.OrderBy(id => id).ToList();
+        var rowIds = IndexedRowIds(table, where, source.Alias) ?? table.Rows.Keys.ToList();
         var rows = rowIds.Select(id => RowEvaluator.WithRowId(table.Def, table.Rows[id], id)).ToList();
         return (scope, rows);
     }
@@ -1471,7 +1471,7 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
         var setColumns = s.Sets.Select(set => WritableColumnIndex(def, set.Column)).ToArray();
 
         var updated = new List<object?[]>();
-        foreach (var rowId in table.Rows.Keys.OrderBy(k => k).ToList())
+        foreach (var rowId in table.Rows.Keys.ToList())
         {
             var old = table.Rows[rowId];
             foreach (var fromRow in fromRows)
@@ -1511,7 +1511,7 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
 
         var removed = new List<object?[]>();
         long affected = 0;
-        foreach (var rowId in table.Rows.Keys.OrderBy(k => k).ToList())
+        foreach (var rowId in table.Rows.Keys.ToList())
         {
             if (!table.Rows.TryGetValue(rowId, out var old))
             {
@@ -1555,7 +1555,7 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
         var touched = new HashSet<long>();
         var returned = new List<object?[]>();
         // The target rows that existed before the merge began. Rows the merge inserts are not candidates for NOT MATCHED BY SOURCE.
-        var existing = table.Rows.Keys.OrderBy(k => k).ToList();
+        var existing = table.Rows.Keys.ToList();
         long affected = 0;
 
         // Applies an UPDATE or DELETE clause to a target row, and records the row for RETURNING.
@@ -1589,7 +1589,7 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
         foreach (var sourceRow in sourceRows)
         {
             var matched = false;
-            foreach (var rowId in table.Rows.Keys.OrderBy(k => k).ToList())
+            foreach (var rowId in table.Rows.Keys.ToList())
             {
                 if (!table.Rows.TryGetValue(rowId, out var old))
                 {
@@ -1674,7 +1674,7 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
     private List<long> MatchingRowIds(TableData table, Expr? where, string? alias)
     {
         var scope = RowEvaluator.RowIdScope(table.Def, alias);
-        var rowIds = IndexedRowIds(table, where, alias) ?? table.Rows.Keys.OrderBy(id => id).ToList();
+        var rowIds = IndexedRowIds(table, where, alias) ?? table.Rows.Keys.ToList();
         return rowIds
             .Where(id => where is null || Evaluator.Predicate(where, new EvalContext(scope, RowEvaluator.WithRowId(table.Def, table.Rows[id], id), _parameters, this)) == true)
             .ToList();
@@ -1872,7 +1872,7 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
         var startIndex = table.Def.ColumnIndex(versioning.StartColumn);
         var endIndex = table.Def.ColumnIndex(versioning.EndColumn);
 
-        var versions = table.Rows.OrderBy(kv => kv.Key).Select(kv => kv.Value)
+        var versions = table.Rows.Select(kv => kv.Value)
             .Concat(_catalog.Get(versioning.HistoryTable).Rows.OrderBy(kv => kv.Key).Select(kv => kv.Value));
         var rows = versions
             .Where(row => Visible(spec.Kind, PeriodTime(row[startIndex]), PeriodTime(row[endIndex]), from, to))
@@ -1921,7 +1921,7 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
         var top = Convert.ToInt64(Evaluator.ToNumber(Evaluator.Eval(spec.TopN, constant)!), CultureInfo.InvariantCulture);
 
         var scored = new List<(object?[] Row, double Distance)>();
-        foreach (var row in table.Rows.OrderBy(kv => kv.Key).Select(kv => kv.Value))
+        foreach (var row in table.Rows.Select(kv => kv.Value))
         {
             if (row[column] is not string stored)
             {
@@ -2578,7 +2578,7 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
             foreach (var fk in table.Def.ForeignKeys)
             {
                 var columns = fk.Columns.Select(c => ColumnIndex(table.Def, c)).ToArray();
-                foreach (var (rowId, row) in table.Rows.OrderBy(kv => kv.Key))
+                foreach (var (rowId, row) in table.Rows)
                 {
                     var key = columns.Select(c => row[c]).ToArray();
                     if (key.Any(k => k is null) || HasPrincipal(fk, key))
