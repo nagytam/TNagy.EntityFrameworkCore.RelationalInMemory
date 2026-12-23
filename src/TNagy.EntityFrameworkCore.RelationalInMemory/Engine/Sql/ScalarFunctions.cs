@@ -18,7 +18,9 @@ internal static class ScalarFunctions
     private const string DateFormat = "yyyy-MM-dd";
     private const string TimeFormat = "HH:mm:ss.fffffff";
 
+    /// <summary>Compiled patterns. Patterns come from SQL text, so the cache is bounded: it is emptied when it grows past the limit.</summary>
     private static readonly ConcurrentDictionary<(string Pattern, RegexOptions Options), Regex> RegexCache = new();
+    private const int MaxCachedRegexes = 256;
 
     /// <summary>
     /// Evaluates a scalar function. Returns false when the name is not one of them, so the caller can report it as
@@ -939,6 +941,11 @@ internal static class ScalarFunctions
             .Replace("[:upper:]", "A-Z", StringComparison.Ordinal)
             .Replace("[:lower:]", "a-z", StringComparison.Ordinal)
             .Replace("[:space:]", "\\s", StringComparison.Ordinal);
+
+        if (RegexCache.Count >= MaxCachedRegexes && !RegexCache.ContainsKey((translated, options)))
+        {
+            RegexCache.Clear();
+        }
 
         return RegexCache.GetOrAdd((translated, options), key =>
         {
