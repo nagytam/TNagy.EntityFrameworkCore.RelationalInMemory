@@ -186,7 +186,8 @@ public sealed class RelationalInMemoryDatabaseCreator : RelationalDatabaseCreato
 
         foreach (var index in table.Indexes)
         {
-            indexes.Add(new IndexDef(index.Name!, index.Columns.Select(c => c.Name).ToArray(), index.IsUnique, index.Filter)
+            var descending = index.IsDescending is { } flags && flags.Any(d => d) ? flags.ToArray() : null;
+            indexes.Add(new IndexDef(index.Name!, index.Columns.Select(c => c.Name).ToArray(), index.IsUnique, index.Filter, descending)
             {
                 Filter = index.Filter is null ? null : Parser.ParseExpression(index.Filter, compatibility),
             });

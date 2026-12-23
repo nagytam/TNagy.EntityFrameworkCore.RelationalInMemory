@@ -733,10 +733,10 @@ operations that migrations generate are supported:
   converts the existing values to the new type.
 - Constraints: foreign keys, unique and check constraints, added and dropped by name. Adding a constraint checks the
   existing rows, and fails if any of them breaks it.
-- Indexes: `CreateIndex` and `DropIndex`.
+- Indexes: `CreateIndex` (including descending key columns), `DropIndex` and `RenameIndex`.
 - Data and SQL: `InsertData`, `UpdateData`, `DeleteData` and `Sql`.
 
-Not supported: dropping a primary key, renaming an index, and generated or identity columns added by a migration. Renaming
+Not supported: dropping a primary key, and generated or identity columns added by a migration. Renaming
 or dropping a column is refused while a check, a filtered index or a foreign key of another table still uses it.
 
 ## Limitations
@@ -879,7 +879,7 @@ push and pull request in CI.
 |------|-------------------|--------------|
 | Primary keys | Generated integer keys are unique and assigned. Duplicate integer, string and composite keys are rejected by the database. A NULL string key is rejected. The key columns appear in the schema. | `PrimaryKeyCoverageTests` |
 | Foreign keys | Single, composite and self-referencing keys. Keys to an alternate key (a unique column that is not the primary key). Cascade, restrict and set-null deletes. A referenced key cannot be changed while dependents exist. Enforcement can be switched off. `PRAGMA foreign_key_check` reports orphans. | `ForeignKeyCoverageTests`, `ForeignKeyTests`, `AdvancedForeignKeyTests` |
-| Indices | Unique, composite unique and non-unique indices, and the index on a foreign key column, are created in the schema. Duplicate values are rejected. A nullable unique index allows several NULLs. The query plan uses the unique index. Each index is recreated with the schema. | `IndexCoverageTests`, `ConstraintTests` |
+| Indices | Unique, composite unique, non-unique and filtered indices, and the index on a foreign key column, are created in the schema. Key columns can sort descending, and indices can be renamed (`ALTER INDEX … RENAME TO`, `ALTER TABLE … RENAME INDEX`, EF Core `RenameIndexOperation`). Duplicate values are rejected. A nullable unique index allows several NULLs. The query plan uses the unique index. Each index is recreated with the schema. | `IndexCoverageTests`, `ConstraintTests`, `IndexSupportTests` |
 | Check constraints | Range checks are enforced on insert and update, and a violation rolls back the surrounding transaction. | `ConstraintTests`, `ForeignKeyCoverageTests`, `TransactionCoverageTests` |
 | NOT NULL | Required columns are enforced by the database, including raw SQL writes. | `ConstraintTests`, `NotNullConstraintTests` |
 | Transactions | Commit and rollback. Uncommitted transactions roll back on dispose. Savepoints, including nested ones. Serializable isolation. A failing `SaveChanges` is atomic. Raw SQL and EF writes share one transaction. Rolled-back deletes restore cascaded children. | `TransactionTests`, `AdvancedTransactionTests`, `TransactionCoverageTests` |

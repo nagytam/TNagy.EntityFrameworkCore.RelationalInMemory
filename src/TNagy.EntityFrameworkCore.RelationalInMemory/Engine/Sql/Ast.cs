@@ -239,6 +239,9 @@ internal sealed record DropTableStmt(string Table, bool IfExists) : Statement;
 /// <summary>DROP INDEX [IF EXISTS] name.</summary>
 internal sealed record DropIndexStmt(string Name, bool IfExists) : Statement;
 
+/// <summary>ALTER INDEX name RENAME TO new_name. The index keeps its table, columns and rules.</summary>
+internal sealed record RenameIndexStmt(string Name, string NewName) : Statement;
+
 /// <summary>ALTER TABLE name action [, action ...]. The actions run in order, and the statement fails as a whole if one fails.</summary>
 internal sealed record AlterTableStmt(string Table, IReadOnlyList<AlterAction> Actions) : Statement;
 
@@ -256,6 +259,9 @@ internal sealed record RenameColumnAction(string From, string To) : AlterAction;
 
 /// <summary>RENAME TO name.</summary>
 internal sealed record RenameTableAction(string To) : AlterAction;
+
+/// <summary>RENAME INDEX from TO to (MySQL and MariaDB form of an index rename inside ALTER TABLE).</summary>
+internal sealed record RenameIndexAction(string From, string To) : AlterAction;
 
 /// <summary>ALTER COLUMN column SET NOT NULL, or DROP NOT NULL when <see cref="NotNull"/> is false.</summary>
 internal sealed record SetNotNullAction(string Column, bool NotNull) : AlterAction;

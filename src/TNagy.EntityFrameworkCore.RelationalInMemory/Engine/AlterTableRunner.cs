@@ -43,6 +43,7 @@ internal sealed class AlterTableRunner
                 case SetTypeAction setType: SetType(table, setType); break;
                 case AddForeignKeyAction foreignKey: AddForeignKey(table, foreignKey.Key); break;
                 case AddUniqueAction unique: AddUnique(table, unique.Index); break;
+                case RenameIndexAction rename: RenameIndex(table, rename); break;
                 case AddCheckAction check: AddCheck(table, check.Check); break;
                 case AddPrimaryKeyAction primaryKey: AddPrimaryKey(table, primaryKey.Columns); break;
                 case DropConstraintAction drop: DropConstraint(table, drop); break;
@@ -284,6 +285,21 @@ internal sealed class AlterTableRunner
         }
 
         Install(current.WithDefinition(Define(def, foreignKeys: def.ForeignKeys.Append(resolved).ToList())));
+    }
+
+    /// <summary>Renames an index. Its table, columns, filter and uniqueness are kept; only the name changes.</summary>
+    private void RenameIndex(string table, RenameIndexAction action)
+    {
+        var current = _catalog.Get(table);
+        var index = current.Def.Indexes.FirstOrDefault(i => Named(i.Name, action.From))
+            ?? throw NotFound($"No such index: {action.From}.");
+        if (IndexNameTaken(action.To))
+        {
+            throw NotSupported($"Index {action.To} already exists.");
+        }
+
+        var indexes = current.Def.Indexes.Select(i => ReferenceEquals(i, index) ? i with { Name = action.To } : i).ToList();
+        Install(current.WithDefinition(Define(current.Def, indexes: indexes)));
     }
 
     private void AddUnique(string table, IndexDef index)

@@ -134,11 +134,17 @@ internal sealed record CheckDef(string Name, string Sql)
     internal Expr? Expression { get; init; }
 }
 
-/// <summary>An index. A unique index enforces its columns; <see cref="FilterSql"/> limits the rows it covers.</summary>
-internal sealed record IndexDef(string Name, string[] Columns, bool Unique, string? FilterSql)
+/// <summary>
+/// An index. A unique index enforces its columns; <see cref="FilterSql"/> limits the rows it covers.
+/// <see cref="Descending"/> marks the key columns that sort in descending order, one flag per column; null means all ascending.
+/// </summary>
+internal sealed record IndexDef(string Name, string[] Columns, bool Unique, string? FilterSql, bool[]? Descending = null)
 {
     /// <summary>The parsed filter. Set by the parser when <see cref="FilterSql"/> is not null.</summary>
     internal Expr? Filter { get; init; }
+
+    /// <summary>True when the column at this position sorts in descending order.</summary>
+    public bool IsDescendingColumn(int position) => Descending is { } flags && position < flags.Length && flags[position];
 }
 
 /// <summary>The definition of a table.</summary>

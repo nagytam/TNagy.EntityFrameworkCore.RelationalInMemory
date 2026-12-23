@@ -54,6 +54,7 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
         CreateIndexStmt index => CreateIndex(index),
         DropTableStmt drop => DropTable(drop),
         DropIndexStmt dropIndex => DropIndex(dropIndex),
+        RenameIndexStmt renameIndex => RenameIndex(renameIndex),
         AlterTableStmt alter => AlterTable(alter),
         PragmaStmt pragma => Pragma(pragma),
         _ => throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotSupported, "Statement not supported here."),
@@ -2191,6 +2192,19 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
     private QueryResult AlterTable(AlterTableStmt s)
     {
         new AlterTableRunner(_catalog, _foreignKeys).Run(s);
+        return QueryResult.Empty();
+    }
+
+    private QueryResult RenameIndex(RenameIndexStmt s)
+    {
+        var owner = _catalog.Tables.FirstOrDefault(t => t.Def.Indexes.Any(i => string.Equals(i.Name, s.Name, StringComparison.OrdinalIgnoreCase)));
+        if (owner is null)
+        {
+            throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotFound, $"No such index: {s.Name}.");
+        }
+
+        new AlterTableRunner(_catalog, _foreignKeys).Run(
+            new AlterTableStmt(owner.Def.Name, [new RenameIndexAction(s.Name, s.NewName)]));
         return QueryResult.Empty();
     }
 

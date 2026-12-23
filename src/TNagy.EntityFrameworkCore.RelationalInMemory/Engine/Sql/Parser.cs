@@ -1650,7 +1650,7 @@ internal sealed class Parser
         var name = Identifier();
         ExpectWord("ON");
         var table = Identifier();
-        var columns = IdentifierList();
+        var columns = IndexColumnList(out var descending);
         string? filterSql = null;
         Expr? filter = null;
         if (AcceptWord("WHERE"))
@@ -1660,7 +1660,35 @@ internal sealed class Parser
             filterSql = SourceSince(start);
         }
 
-        return new CreateIndexStmt(new IndexDef(name, columns, unique, filterSql) { Filter = filter }, table, ifNotExists);
+        return new CreateIndexStmt(
+            new IndexDef(name, columns, unique, filterSql, descending.Any(d => d) ? descending : null) { Filter = filter },
+            table,
+            ifNotExists);
+    }
+
+    /// <summary>
+    /// The key columns of a CREATE INDEX, each optionally followed by ASC or DESC. Returns the names, and one flag per
+    /// name that is true for DESC.
+    /// </summary>
+    private string[] IndexColumnList(out bool[] descending)
+    {
+        ExpectSymbol("(");
+        var names = new List<string>();
+        var flags = new List<bool>();
+        do
+        {
+            names.Add(Identifier());
+            flags.Add(AcceptWord("DESC"));
+            if (!flags[^1])
+            {
+                AcceptWord("ASC");
+            }
+        }
+        while (AcceptSymbol(","));
+
+        ExpectSymbol(")");
+        descending = flags.ToArray();
+        return names.ToArray();
     }
 
     /// <summary>The clauses of a CREATE TABLE statement, collected while they are read.</summary>
@@ -2290,6 +2318,15 @@ internal sealed class Parser
     private Statement Alter()
     {
         ExpectWord("ALTER");
+        if (AcceptWord("INDEX"))
+        {
+            // PostgreSQL and Oracle form: ALTER INDEX name RENAME TO new_name.
+            var indexName = Identifier();
+            ExpectWord("RENAME");
+            ExpectWord("TO");
+            return new RenameIndexStmt(indexName, Identifier());
+        }
+
         ExpectWord("TABLE");
         var table = Identifier();
         var actions = new List<AlterAction>();
@@ -2361,6 +2398,15 @@ internal sealed class Parser
             if (AcceptWord("TO"))
             {
                 actions.Add(new RenameTableAction(Identifier()));
+                return;
+            }
+
+            // MySQL and MariaDB form: RENAME INDEX from TO to (KEY is a synonym).
+            if (AcceptWord("INDEX") || AcceptWord("KEY"))
+            {
+                var indexFrom = Identifier();
+                ExpectWord("TO");
+                actions.Add(new RenameIndexAction(indexFrom, Identifier()));
                 return;
             }
 
