@@ -42,7 +42,9 @@ internal sealed class AlterTableRunner
                 case SetDefaultAction setDefault: SetDefault(table, setDefault); break;
                 case SetTypeAction setType: SetType(table, setType); break;
                 case AddForeignKeyAction foreignKey: AddForeignKey(table, foreignKey.Key); break;
-                case AddUniqueAction unique: AddUnique(table, unique.Index); break;
+                case AddUniqueAction unique: AddIndex(table, unique.Index); break;
+                case AddIndexAction add: AddIndex(table, add.Index); break;
+                case DropIndexAction drop: DropIndex(table, drop); break;
                 case RenameIndexAction rename: RenameIndex(table, rename); break;
                 case AddCheckAction check: AddCheck(table, check.Check); break;
                 case AddPrimaryKeyAction primaryKey: AddPrimaryKey(table, primaryKey.Columns); break;
@@ -130,7 +132,11 @@ internal sealed class AlterTableRunner
 
         var columns = def.Columns.Select((c, i) => i == index ? c with { Name = action.To } : c).ToList();
         var primaryKey = def.PrimaryKey is null ? null : Replace(def.PrimaryKey, from, action.To);
-        var indexes = def.Indexes.Select(i => i with { Columns = Replace(i.Columns, from, action.To) }).ToList();
+        var indexes = def.Indexes.Select(i => i with
+        {
+            Columns = Replace(i.Columns, from, action.To),
+            IncludeColumns = i.IncludeColumns is null ? null : Replace(i.IncludeColumns, from, action.To),
+        }).ToList();
         var foreignKeys = def.ForeignKeys.Select(fk => fk with
         {
             Columns = Replace(fk.Columns, from, action.To),
@@ -302,16 +308,35 @@ internal sealed class AlterTableRunner
         Install(current.WithDefinition(Define(current.Def, indexes: indexes)));
     }
 
-    private void AddUnique(string table, IndexDef index)
+    /// <summary>Adds an index, unique or not. A unique index is checked against the existing rows.</summary>
+    private void AddIndex(string table, IndexDef index)
     {
         var current = _catalog.Get(table);
-        RequireColumns(current.Def, index.Columns);
+        RequireColumns(current.Def, index.ReferencedColumns);
         if (IndexNameTaken(index.Name))
         {
             throw NotSupported($"Index {index.Name} already exists.");
         }
 
         Install(current.WithDefinition(Define(current.Def, indexes: current.Def.Indexes.Append(index).ToList())));
+    }
+
+    /// <summary>Drops an index by name, unique or not. Unlike DROP CONSTRAINT, it does not need the index to be a constraint.</summary>
+    private void DropIndex(string table, DropIndexAction action)
+    {
+        var current = _catalog.Get(table);
+        var index = current.Def.Indexes.FirstOrDefault(i => Named(i.Name, action.Name));
+        if (index is null)
+        {
+            if (action.IfExists)
+            {
+                return;
+            }
+
+            throw NotFound($"No such index: {action.Name}.");
+        }
+
+        Install(current.WithDefinition(Define(current.Def, indexes: current.Def.Indexes.Where(i => !ReferenceEquals(i, index)).ToList())));
     }
 
     private void AddCheck(string table, CheckDef check)
@@ -390,7 +415,7 @@ internal sealed class AlterTableRunner
         var def = _catalog.Get(table).Def;
         var reason = (def.PrimaryKey?.Any(c => Same(c, column)) ?? false) ? "the primary key"
             : def.ForeignKeys.Any(fk => fk.Columns.Any(c => Same(c, column))) ? "a foreign key"
-            : def.Indexes.Any(i => i.Columns.Any(c => Same(c, column)) || (i.FilterSql is not null && Mentions(i.FilterSql, column))) ? "an index"
+            : def.Indexes.Any(i => i.ReferencedColumns.Any(c => Same(c, column)) || (i.FilterSql is not null && Mentions(i.FilterSql, column))) ? "an index"
             : def.Checks.Any(c => Mentions(c.Sql, column)) ? "a check constraint"
             : def.Columns.Any(c => c.GeneratedSql is not null && Mentions(c.GeneratedSql, column)) ? "a generated column"
             : OtherTablesReferencing(table).Any(t => t.Def.ForeignKeys.Any(fk =>

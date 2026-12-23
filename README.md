@@ -733,7 +733,7 @@ operations that migrations generate are supported:
   converts the existing values to the new type.
 - Constraints: foreign keys, unique and check constraints, added and dropped by name. Adding a constraint checks the
   existing rows, and fails if any of them breaks it.
-- Indexes: `CreateIndex` (including descending key columns), `DropIndex` and `RenameIndex`.
+- Indexes: `CreateIndex` (including descending key columns and INCLUDE columns), `DropIndex` and `RenameIndex`, and the MySQL `ADD INDEX`, `ADD UNIQUE KEY` and `DROP INDEX` forms of ALTER TABLE.
 - Data and SQL: `InsertData`, `UpdateData`, `DeleteData` and `Sql`.
 
 Not supported: dropping a primary key, and generated or identity columns added by a migration. Renaming
@@ -751,8 +751,9 @@ or dropping a column is refused while a check, a filtered index or a foreign key
   PL/SQL and procedural blocks; stored functions; full-text
   and spatial types; XML schema validation; time zones and `DATETIMEOFFSET`; the dialects' number formatting and
   integer overflow errors; locking hints; `EXPLAIN`.
-- Query plans are not computed: lookups scan the table. Unique indexes are still enforced, so uniqueness
-  is checked on every write, but queries do not use non-unique or filtered indexes for speed.
+- Query plans are not computed. An equality lookup on the key of the primary key or of an unfiltered index (`WHERE col = value`,
+  ANDed with other conditions) reads only the matching rows; every other query scans the table. Filtered indexes are not used
+  for lookups, and a lookup is skipped when the column has a COLLATE or the constant is not the column's storage type.
 - Data lives in process memory only.
 - A writer waits for the database's writer lock for 30 seconds by default, then fails with
   `RelationalInMemoryErrorCode.LockTimeout`. Use `SetLockTimeout` to change the wait. Give each parallel test
@@ -879,7 +880,7 @@ push and pull request in CI.
 |------|-------------------|--------------|
 | Primary keys | Generated integer keys are unique and assigned. Duplicate integer, string and composite keys are rejected by the database. A NULL string key is rejected. The key columns appear in the schema. | `PrimaryKeyCoverageTests` |
 | Foreign keys | Single, composite and self-referencing keys. Keys to an alternate key (a unique column that is not the primary key). Cascade, restrict and set-null deletes. A referenced key cannot be changed while dependents exist. Enforcement can be switched off. `PRAGMA foreign_key_check` reports orphans. | `ForeignKeyCoverageTests`, `ForeignKeyTests`, `AdvancedForeignKeyTests` |
-| Indices | Unique, composite unique, non-unique and filtered indices, and the index on a foreign key column, are created in the schema. Key columns can sort descending, and indices can be renamed (`ALTER INDEX … RENAME TO`, `ALTER TABLE … RENAME INDEX`, EF Core `RenameIndexOperation`). Duplicate values are rejected. A nullable unique index allows several NULLs. The query plan uses the unique index. Each index is recreated with the schema. | `IndexCoverageTests`, `ConstraintTests`, `IndexSupportTests` |
+| Indices | Unique, composite unique, non-unique and filtered indices, and the index on a foreign key column, are created in the schema. Key columns can sort descending, INCLUDE columns are stored, MySQL `INDEX`/`KEY` clauses and `PRAGMA index_info`/`index_xinfo` are supported, and indices can be renamed (`ALTER INDEX … RENAME TO`, `ALTER TABLE … RENAME INDEX`, EF Core `RenameIndexOperation`). Duplicate values are rejected. A nullable unique index allows several NULLs. The query plan uses the unique index. Each index is recreated with the schema. | `IndexCoverageTests`, `ConstraintTests`, `IndexSupportTests` |
 | Check constraints | Range checks are enforced on insert and update, and a violation rolls back the surrounding transaction. | `ConstraintTests`, `ForeignKeyCoverageTests`, `TransactionCoverageTests` |
 | NOT NULL | Required columns are enforced by the database, including raw SQL writes. | `ConstraintTests`, `NotNullConstraintTests` |
 | Transactions | Commit and rollback. Uncommitted transactions roll back on dispose. Savepoints, including nested ones. Serializable isolation. A failing `SaveChanges` is atomic. Raw SQL and EF writes share one transaction. Rolled-back deletes restore cascaded children. | `TransactionTests`, `AdvancedTransactionTests`, `TransactionCoverageTests` |

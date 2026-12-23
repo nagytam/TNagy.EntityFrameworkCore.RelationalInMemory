@@ -20,13 +20,15 @@ internal sealed class TableData
         Dictionary<long, object?[]> rows,
         long nextRowId,
         long sequence,
-        Dictionary<string, Dictionary<object?[], long>> keys)
+        Dictionary<string, Dictionary<object?[], long>> keys,
+        Dictionary<string, Dictionary<object?[], List<long>>> lookups)
     {
         Def = def;
         Rows = rows;
         NextRowId = nextRowId;
         Sequence = sequence;
         Keys = keys;
+        Lookups = lookups;
     }
 
     public TableData(TableDef def)
@@ -36,6 +38,7 @@ internal sealed class TableData
         NextRowId = 1;
         Sequence = 0;
         Keys = new Dictionary<string, Dictionary<object?[], long>>(StringComparer.OrdinalIgnoreCase);
+        Lookups = new Dictionary<string, Dictionary<object?[], List<long>>>(StringComparer.OrdinalIgnoreCase);
 
         if (def.PrimaryKey is not null)
         {
@@ -48,6 +51,11 @@ internal sealed class TableData
             {
                 Keys[index.Name] = new Dictionary<object?[], long>(KeyComparer.Instance);
             }
+        }
+
+        foreach (var (name, _) in LookupIndexes())
+        {
+            Lookups[name] = new Dictionary<object?[], List<long>>(KeyComparer.Instance);
         }
     }
 
@@ -64,6 +72,12 @@ internal sealed class TableData
     /// <summary>Unique maps by index name: key values to the row id that holds them.</summary>
     public Dictionary<string, Dictionary<object?[], long>> Keys { get; }
 
+    /// <summary>
+    /// Row ids by key, for the primary key and every index without a filter. Unlike <see cref="Keys"/>, a key may
+    /// hold several rows. Equality lookups use these maps to find candidate rows without scanning the table.
+    /// </summary>
+    public Dictionary<string, Dictionary<object?[], List<long>>> Lookups { get; }
+
     public TableData Clone()
     {
         var keys = new Dictionary<string, Dictionary<object?[], long>>(StringComparer.OrdinalIgnoreCase);
@@ -72,7 +86,13 @@ internal sealed class TableData
             keys[name] = new Dictionary<object?[], long>(map, KeyComparer.Instance);
         }
 
-        return new TableData(Def, new Dictionary<long, object?[]>(Rows), NextRowId, Sequence, keys);
+        var lookups = new Dictionary<string, Dictionary<object?[], List<long>>>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (name, map) in Lookups)
+        {
+            lookups[name] = map.ToDictionary(kv => kv.Key, kv => new List<long>(kv.Value), KeyComparer.Instance);
+        }
+
+        return new TableData(Def, new Dictionary<long, object?[]>(Rows), NextRowId, Sequence, keys, lookups);
     }
 
     /// <summary>Adds a row. The values must already be coerced to the column types.</summary>
@@ -82,6 +102,7 @@ internal sealed class TableData
         AssignSequence(row);
         var rowId = NextRowId++;
         AddKeys(rowId, row);
+        AddLookups(rowId, row);
         Rows[rowId] = row;
         return rowId;
     }
@@ -91,8 +112,10 @@ internal sealed class TableData
     {
         var old = Rows[rowId];
         RemoveKeys(rowId, old);
+        RemoveLookups(rowId, old);
         AssignSequence(row);
         AddKeys(rowId, row);
+        AddLookups(rowId, row);
         Rows[rowId] = row;
     }
 
@@ -101,6 +124,11 @@ internal sealed class TableData
     {
         Rows.Clear();
         foreach (var map in Keys.Values)
+        {
+            map.Clear();
+        }
+
+        foreach (var map in Lookups.Values)
         {
             map.Clear();
         }
@@ -114,6 +142,7 @@ internal sealed class TableData
     public void Delete(long rowId)
     {
         RemoveKeys(rowId, Rows[rowId]);
+        RemoveLookups(rowId, Rows[rowId]);
         Rows.Remove(rowId);
     }
 
@@ -136,6 +165,7 @@ internal sealed class TableData
         foreach (var (rowId, row) in Rows.OrderBy(r => r.Key))
         {
             copy.AddKeys(rowId, row);
+            copy.AddLookups(rowId, row);
             copy.Rows[rowId] = row;
         }
 
@@ -181,6 +211,74 @@ internal sealed class TableData
             }
 
             map[key] = rowId;
+        }
+    }
+
+    /// <summary>The lookups a point query can use: the primary key, and every index without a filter, with its columns in key order.</summary>
+    internal IEnumerable<(string Name, string[] Columns)> LookupIndexes()
+    {
+        if (Def.PrimaryKey is not null)
+        {
+            yield return (PrimaryKeyMap, Def.PrimaryKey);
+        }
+
+        foreach (var index in Def.Indexes)
+        {
+            if (index.Filter is null && index.FilterSql is null)
+            {
+                yield return (index.Name, index.Columns);
+            }
+        }
+    }
+
+    /// <summary>The row ids that hold exactly this key on a lookup, in row id order. Empty when none do.</summary>
+    internal List<long> RowIdsWhere(string lookup, object?[] key)
+    {
+        if (!Lookups.TryGetValue(lookup, out var map) || !map.TryGetValue(key, out var ids))
+        {
+            return [];
+        }
+
+        return ids.OrderBy(id => id).ToList();
+    }
+
+    private void AddLookups(long rowId, object?[] row)
+    {
+        foreach (var (name, columns) in LookupIndexes())
+        {
+            var key = KeyOf(columns, row);
+            if (key is null)
+            {
+                // A NULL part never matches an equality, so the row is left out of the lookup.
+                continue;
+            }
+
+            var map = Lookups[name];
+            if (!map.TryGetValue(key, out var ids))
+            {
+                ids = [];
+                map[key] = ids;
+            }
+
+            ids.Add(rowId);
+        }
+    }
+
+    private void RemoveLookups(long rowId, object?[] row)
+    {
+        foreach (var (name, columns) in LookupIndexes())
+        {
+            var key = KeyOf(columns, row);
+            if (key is null || !Lookups[name].TryGetValue(key, out var ids))
+            {
+                continue;
+            }
+
+            ids.Remove(rowId);
+            if (ids.Count == 0)
+            {
+                Lookups[name].Remove(key);
+            }
         }
     }
 

@@ -225,6 +225,206 @@ public class IndexSupportTests : DdlTestBase
         CollectionAssert.AreEqual(new[] { "IX_Items_Renamed" }, names);
     }
 
+    // ---- MySQL index forms ----
+
+    [TestMethod]
+    public void CreateTable_InlineIndexAndUniqueKey_AreDeclaredWithTheTable()
+    {
+        using var context = EmptyContext();
+        context.Database.ExecuteSqlRaw("CREATE TABLE Items (Id INTEGER PRIMARY KEY, Code TEXT, Score INTEGER, INDEX IX_Score (Score DESC), UNIQUE KEY UX_Code (Code))");
+
+        var indexes = PragmaRows(context, "index_list", "Items");
+        CollectionAssert.AreEqual(new[] { "IX_Score", "UX_Code" }, indexes.Select(r => (string)r["name"]!).ToArray());
+        Assert.AreEqual(0L, indexes[0]["unique"]);
+        Assert.AreEqual(1L, indexes[1]["unique"]);
+        StringAssert.Contains(IndexSql(context, "IX_Score"), "\"Score\" DESC");
+
+        context.Database.ExecuteSqlRaw("INSERT INTO Items (Code, Score) VALUES ('a', 1), ('b', 1)");
+        Assert.AreEqual(RelationalInMemoryErrorCode.UniqueViolation, FailureOf(context, "INSERT INTO Items (Code, Score) VALUES ('a', 2)"));
+    }
+
+    [TestMethod]
+    public void CreateTable_KeyWithoutName_GetsADefaultNameAndIsNotUnique()
+    {
+        using var context = EmptyContext();
+        context.Database.ExecuteSqlRaw("CREATE TABLE Items (Id INTEGER PRIMARY KEY, Code TEXT, KEY (Code))");
+
+        Assert.AreEqual("IX_Items_Code", PragmaRows(context, "index_list", "Items").Single()["name"]);
+        context.Database.ExecuteSqlRaw("INSERT INTO Items (Code) VALUES ('a'), ('a')");
+        Assert.AreEqual(2L, Count(context, "Items"));
+    }
+
+    [TestMethod]
+    public void AlterTableAddIndex_IsNotUnique_AndDuplicatesAreAllowed()
+    {
+        using var context = EmptyContext();
+        context.Database.ExecuteSqlRaw("CREATE TABLE Items (Id INTEGER PRIMARY KEY, Code TEXT)");
+        context.Database.ExecuteSqlRaw("INSERT INTO Items (Code) VALUES ('a'), ('a')");
+
+        context.Database.ExecuteSqlRaw("ALTER TABLE Items ADD INDEX IX_Items_Code (Code)");
+        context.Database.ExecuteSqlRaw("ALTER TABLE Items ADD KEY IX_Items_Id (Id DESC)");
+
+        var indexes = PragmaRows(context, "index_list", "Items");
+        CollectionAssert.AreEqual(new[] { "IX_Items_Code", "IX_Items_Id" }, indexes.Select(r => (string)r["name"]!).ToArray());
+        Assert.AreEqual(0L, indexes[0]["unique"]);
+        Assert.AreEqual(2L, Count(context, "Items"));
+    }
+
+    [TestMethod]
+    public void AlterTableAddUniqueKey_ChecksExistingRows()
+    {
+        using var context = EmptyContext();
+        context.Database.ExecuteSqlRaw("CREATE TABLE Items (Id INTEGER PRIMARY KEY, Code TEXT)");
+        context.Database.ExecuteSqlRaw("INSERT INTO Items (Code) VALUES ('a'), ('a')");
+
+        Assert.AreEqual(RelationalInMemoryErrorCode.UniqueViolation, FailureOf(context, "ALTER TABLE Items ADD UNIQUE KEY UX_Items_Code (Code)"));
+        Assert.AreEqual(0, PragmaRows(context, "index_list", "Items").Count);
+
+        context.Database.ExecuteSqlRaw("DELETE FROM Items WHERE Id = 2");
+        context.Database.ExecuteSqlRaw("ALTER TABLE Items ADD UNIQUE KEY UX_Items_Code (Code)");
+        var index = PragmaRows(context, "index_list", "Items").Single();
+        Assert.AreEqual("UX_Items_Code", index["name"]);
+        Assert.AreEqual(1L, index["unique"]);
+    }
+
+    [TestMethod]
+    public void AlterTableDropIndex_RemovesPlainAndUniqueIndexes()
+    {
+        using var context = EmptyContext();
+        context.Database.ExecuteSqlRaw("CREATE TABLE Items (Id INTEGER PRIMARY KEY, Code TEXT, Score INTEGER)");
+        context.Database.ExecuteSqlRaw("CREATE INDEX IX_Items_Score ON Items (Score)");
+        context.Database.ExecuteSqlRaw("CREATE UNIQUE INDEX UX_Items_Code ON Items (Code)");
+        context.Database.ExecuteSqlRaw("INSERT INTO Items (Code, Score) VALUES ('a', 1)");
+
+        context.Database.ExecuteSqlRaw("ALTER TABLE Items DROP INDEX IX_Items_Score");
+        context.Database.ExecuteSqlRaw("ALTER TABLE Items DROP KEY UX_Items_Code");
+
+        Assert.AreEqual(0, PragmaRows(context, "index_list", "Items").Count);
+        Assert.IsNull(FailureOf(context, "INSERT INTO Items (Code, Score) VALUES ('a', 1)"));
+    }
+
+    [TestMethod]
+    public void AlterTableDropIndex_MissingIndex_IsNotFound_UnlessIfExists()
+    {
+        using var context = EmptyContext();
+        context.Database.ExecuteSqlRaw("CREATE TABLE Items (Id INTEGER PRIMARY KEY, Code TEXT)");
+
+        Assert.AreEqual(RelationalInMemoryErrorCode.NotFound, FailureOf(context, "ALTER TABLE Items DROP INDEX IX_Missing"));
+        context.Database.ExecuteSqlRaw("ALTER TABLE Items DROP INDEX IF EXISTS IX_Missing");
+    }
+
+    // ---- PostgreSQL and SQL Server index clauses ----
+
+    [TestMethod]
+    public void CreateIndex_UsingMethodAndConcurrently_AreAccepted()
+    {
+        using var context = EmptyContext();
+        context.Database.ExecuteSqlRaw("CREATE TABLE Items (Id INTEGER PRIMARY KEY, Code TEXT, Score INTEGER)");
+
+        context.Database.ExecuteSqlRaw("CREATE INDEX CONCURRENTLY IF NOT EXISTS IX_Items_Code ON Items USING btree (Code)");
+        context.Database.ExecuteSqlRaw("CREATE INDEX IX_Items_Score ON Items (Score) USING BTREE");
+
+        CollectionAssert.AreEqual(
+            new[] { "IX_Items_Code", "IX_Items_Score" },
+            PragmaRows(context, "index_list", "Items").Select(r => (string)r["name"]!).ToArray());
+    }
+
+    [TestMethod]
+    public void CreateIndex_IncludeColumns_AreStoredAsNonKeyColumns()
+    {
+        using var context = EmptyContext();
+        context.Database.ExecuteSqlRaw("CREATE TABLE Items (Id INTEGER PRIMARY KEY, Code TEXT, Score INTEGER, Note TEXT)");
+        context.Database.ExecuteSqlRaw("CREATE UNIQUE INDEX UX_Items_Code ON Items (Code) INCLUDE (Score, Note) WHERE Score IS NOT NULL");
+
+        StringAssert.Contains(IndexSql(context, "UX_Items_Code"), "INCLUDE (\"Score\", \"Note\")");
+        var columns = PragmaRows(context, "index_xinfo", "UX_Items_Code");
+        CollectionAssert.AreEqual(new[] { "Code", "Score", "Note" }, columns.Select(r => (string)r["name"]!).ToArray());
+        CollectionAssert.AreEqual(new[] { 1L, 0L, 0L }, columns.Select(r => (long)r["key"]!).ToArray());
+
+        // INCLUDE columns do not take part in uniqueness.
+        context.Database.ExecuteSqlRaw("INSERT INTO Items (Code, Score, Note) VALUES ('a', 1, 'x')");
+        Assert.AreEqual(RelationalInMemoryErrorCode.UniqueViolation, FailureOf(context, "INSERT INTO Items (Code, Score, Note) VALUES ('a', 2, 'y')"));
+    }
+
+    [TestMethod]
+    public void CreateIndex_IncludeOfMissingColumn_IsNotFound()
+    {
+        using var context = EmptyContext();
+        context.Database.ExecuteSqlRaw("CREATE TABLE Items (Id INTEGER PRIMARY KEY, Code TEXT)");
+
+        Assert.AreEqual(RelationalInMemoryErrorCode.NotFound, FailureOf(context, "CREATE INDEX IX_Items_Code ON Items (Code) INCLUDE (Missing)"));
+    }
+
+    [TestMethod]
+    public void IncludeColumn_IsKeptByRenameAndProtectedFromDrop()
+    {
+        using var context = EmptyContext();
+        context.Database.ExecuteSqlRaw("CREATE TABLE Items (Id INTEGER PRIMARY KEY, Code TEXT, Note TEXT)");
+        context.Database.ExecuteSqlRaw("CREATE INDEX IX_Items_Code ON Items (Code) INCLUDE (Note)");
+
+        Assert.AreEqual(RelationalInMemoryErrorCode.NotSupported, FailureOf(context, "ALTER TABLE Items DROP COLUMN Note"));
+        context.Database.ExecuteSqlRaw("ALTER TABLE Items RENAME COLUMN Note TO Memo");
+
+        var included = PragmaRows(context, "index_xinfo", "IX_Items_Code").Single(r => (long)r["key"]! == 0L);
+        Assert.AreEqual("Memo", included["name"]);
+        StringAssert.Contains(IndexSql(context, "IX_Items_Code"), "INCLUDE (\"Memo\")");
+    }
+
+    [TestMethod]
+    public void IncludeColumns_SurviveBackupAndRestore()
+    {
+        using (var source = EmptyContext())
+        {
+            source.Database.ExecuteSqlRaw("CREATE TABLE Items (Id INTEGER PRIMARY KEY, Code TEXT, Note TEXT)");
+            source.Database.ExecuteSqlRaw("CREATE INDEX IX_Items_Code ON Items (Code DESC) INCLUDE (Note)");
+            source.Database.BackupToXml(_file);
+        }
+
+        var targetName = $"{DatabaseName}-include-restored";
+        try
+        {
+            using var target = new TestDbContext(SqliteOptionsFor(targetName));
+            target.Database.EnsureCreated();
+            target.Database.RestoreFromXml(_file);
+
+            var columns = PragmaRows(target, "index_xinfo", "IX_Items_Code");
+            CollectionAssert.AreEqual(new[] { "Code", "Note" }, columns.Select(r => (string)r["name"]!).ToArray());
+            Assert.AreEqual(1L, columns[0]["desc"]);
+        }
+        finally
+        {
+            RelationalInMemoryDatabase.Drop(targetName);
+        }
+    }
+
+    // ---- index introspection ----
+
+    [TestMethod]
+    public void IndexInfo_ListsKeyColumnsInOrder_WithTheirSortOrder()
+    {
+        using var context = EmptyContext();
+        context.Database.ExecuteSqlRaw("CREATE TABLE Items (Id INTEGER PRIMARY KEY, Code TEXT, Score INTEGER)");
+        context.Database.ExecuteSqlRaw("CREATE INDEX IX_Items_Rank ON Items (Score DESC, Code)");
+
+        var keys = PragmaRows(context, "index_info", "IX_Items_Rank");
+        CollectionAssert.AreEqual(new[] { "Score", "Code" }, keys.Select(r => (string)r["name"]!).ToArray());
+        CollectionAssert.AreEqual(new[] { 0L, 1L }, keys.Select(r => (long)r["seqno"]!).ToArray());
+        CollectionAssert.AreEqual(new[] { 2L, 1L }, keys.Select(r => (long)r["cid"]!).ToArray());
+
+        var extended = PragmaRows(context, "index_xinfo", "IX_Items_Rank");
+        CollectionAssert.AreEqual(new[] { 1L, 0L }, extended.Select(r => (long)r["desc"]!).ToArray());
+        Assert.IsTrue(extended.All(r => (long)r["key"]! == 1L));
+    }
+
+    [TestMethod]
+    public void IndexInfo_UnknownIndex_ReturnsNoRows()
+    {
+        using var context = EmptyContext();
+        context.Database.ExecuteSqlRaw("CREATE TABLE Items (Id INTEGER PRIMARY KEY, Code TEXT)");
+
+        Assert.AreEqual(0, PragmaRows(context, "index_info", "IX_Missing").Count);
+    }
+
     // ---- EF Core model ----
 
     private static DbContextOptions<DescendingContext> DescendingOptions() =>

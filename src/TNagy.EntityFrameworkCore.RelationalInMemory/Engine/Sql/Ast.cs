@@ -281,6 +281,12 @@ internal sealed record AddForeignKeyAction(ForeignKeyDef Key) : AlterAction;
 /// <summary>ADD [CONSTRAINT name] UNIQUE (columns). The unique index is named after the constraint.</summary>
 internal sealed record AddUniqueAction(IndexDef Index) : AlterAction;
 
+/// <summary>ADD INDEX | KEY name (columns) (MySQL and MariaDB). The index may be unique, as in ADD UNIQUE KEY.</summary>
+internal sealed record AddIndexAction(IndexDef Index) : AlterAction;
+
+/// <summary>DROP INDEX | KEY name (MySQL and MariaDB). Drops a plain index or a unique one, and fails if it is missing unless <see cref="IfExists"/>.</summary>
+internal sealed record DropIndexAction(string Name, bool IfExists) : AlterAction;
+
 /// <summary>ADD [CONSTRAINT name] CHECK (expr).</summary>
 internal sealed record AddCheckAction(CheckDef Check) : AlterAction;
 

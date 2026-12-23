@@ -645,7 +645,7 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
 
     private QueryResult Select(SelectStmt s, EvalContext? outer)
     {
-        var (scope, rows) = Source(s.From, s.Joins);
+        var (scope, rows) = Source(s.From, s.Joins, s.Where);
         var items = ExpandItems(s.Items, scope);
         var baseContext = new EvalContext(scope, EvalContext.NoRow, _parameters, this, outer);
 
@@ -916,14 +916,18 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
         return keys;
     }
 
-    private (Scope Scope, List<object?[]> Rows) Source(FromSource? from, IReadOnlyList<JoinClause> joins)
+    /// <summary>
+    /// The rows of the FROM clause. With no joins, the WHERE clause may narrow the table through an index; the caller
+    /// still applies the WHERE clause to the rows that come back.
+    /// </summary>
+    private (Scope Scope, List<object?[]> Rows) Source(FromSource? from, IReadOnlyList<JoinClause> joins, Expr? where = null)
     {
         if (from is null)
         {
             return (new Scope([]), [EvalContext.NoRow]);
         }
 
-        var (scope, rows) = Load(from);
+        var (scope, rows) = Load(from, joins.Count == 0 ? where : null);
         foreach (var join in joins)
         {
             if (join.Source.Lateral)
@@ -1168,7 +1172,7 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
         return (on, shared);
     }
 
-    private (Scope Scope, List<object?[]> Rows) Load(FromSource source)
+    private (Scope Scope, List<object?[]> Rows) Load(FromSource source, Expr? where = null)
     {
         if (source.JsonTable is { } jsonTable)
         {
@@ -1232,7 +1236,8 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
 
         var table = _catalog.Get(source.Table!);
         var scope = RowEvaluator.RowIdScope(table.Def, source.Alias);
-        var rows = table.Rows.OrderBy(kv => kv.Key).Select(kv => RowEvaluator.WithRowId(table.Def, kv.Value, kv.Key)).ToList();
+        var rowIds = IndexedRowIds(table, where, source.Alias) ?? table.Rows.Keys.OrderBy(id => id).ToList();
+        var rows = rowIds.Select(id => RowEvaluator.WithRowId(table.Def, table.Rows[id], id)).ToList();
         return (scope, rows);
     }
 
@@ -1669,11 +1674,126 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
     private List<long> MatchingRowIds(TableData table, Expr? where, string? alias)
     {
         var scope = RowEvaluator.RowIdScope(table.Def, alias);
-        return table.Rows
-            .OrderBy(kv => kv.Key)
-            .Where(kv => where is null || Evaluator.Predicate(where, new EvalContext(scope, RowEvaluator.WithRowId(table.Def, kv.Value, kv.Key), _parameters, this)) == true)
-            .Select(kv => kv.Key)
+        var rowIds = IndexedRowIds(table, where, alias) ?? table.Rows.Keys.OrderBy(id => id).ToList();
+        return rowIds
+            .Where(id => where is null || Evaluator.Predicate(where, new EvalContext(scope, RowEvaluator.WithRowId(table.Def, table.Rows[id], id), _parameters, this)) == true)
             .ToList();
+    }
+
+    /// <summary>
+    /// The row ids an equality WHERE clause reaches through an index, in row id order, or null when no index applies and the
+    /// table must be scanned. Only AND-ed conjuncts of the form <c>column = constant</c> are used. A conjunct qualifies when
+    /// its comparison is the same as the index key comparison: the column has no COLLATE, the constant is not NULL, and the
+    /// constant has the storage type of the column. A lookup only narrows the rows; the WHERE clause is still applied to them.
+    /// </summary>
+    private List<long>? IndexedRowIds(TableData table, Expr? where, string? alias)
+    {
+        if (where is null)
+        {
+            return null;
+        }
+
+        var equal = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
+        foreach (var conjunct in Conjuncts(where))
+        {
+            if (conjunct is not BinaryOp { Op: "=" } comparison)
+            {
+                continue;
+            }
+
+            ColumnRef? column = null;
+            Expr? constant = null;
+            if (comparison.Left is ColumnRef left && comparison.Right is not ColumnRef)
+            {
+                (column, constant) = (left, comparison.Right);
+            }
+            else if (comparison.Right is ColumnRef right && comparison.Left is not ColumnRef)
+            {
+                (column, constant) = (right, comparison.Left);
+            }
+
+            if (column is null || constant is null)
+            {
+                continue;
+            }
+
+            // A qualified column must name this table; any other qualifier belongs to an outer query or another source.
+            if (column.Table is not null
+                && !string.Equals(column.Table, table.Def.Name, StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(column.Table, alias, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            var position = table.Def.ColumnIndex(column.Column);
+            if (position < 0 || equal.ContainsKey(column.Column))
+            {
+                continue;
+            }
+
+            var definition = table.Def.Columns[position];
+            if (definition.Collation is not null)
+            {
+                continue;
+            }
+
+            var value = StoredConstant(constant, definition.Affinity);
+            if (value is not null)
+            {
+                equal[definition.Name] = value;
+            }
+        }
+
+        foreach (var (name, columns) in table.LookupIndexes())
+        {
+            if (columns.All(equal.ContainsKey))
+            {
+                return table.RowIdsWhere(name, columns.Select(c => equal[c]!).ToArray());
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>The value of a literal or parameter, when it has exactly the storage type of the column; otherwise null.</summary>
+    private object? StoredConstant(Expr constant, ColumnAffinity affinity)
+    {
+        object? value;
+        switch (constant)
+        {
+            case Literal literal:
+                value = literal.Value;
+                break;
+            case Parameter parameter when _parameters.TryGetValue(parameter.Name, out var supplied):
+                value = supplied;
+                break;
+            default:
+                return null;
+        }
+
+        return (affinity, value) switch
+        {
+            (ColumnAffinity.Integer, long integer) => integer,
+            (ColumnAffinity.Integer, int small) => (long)small,
+            (ColumnAffinity.Real, double real) => real,
+            (ColumnAffinity.Text, string text) => text,
+            _ => null,
+        };
+    }
+
+    private static IEnumerable<Expr> Conjuncts(Expr expr)
+    {
+        if (expr is BinaryOp { Op: "AND" } and)
+        {
+            foreach (var part in Conjuncts(and.Left).Concat(Conjuncts(and.Right)))
+            {
+                yield return part;
+            }
+        }
+        else
+        {
+            yield return expr;
+        }
     }
 
     private const string TemporalFormat = "yyyy-MM-dd HH:mm:ss.fffffff";
@@ -2122,7 +2242,7 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
                 $"Index {s.Definition.Name} already exists.");
         }
 
-        foreach (var column in s.Definition.Columns)
+        foreach (var column in s.Definition.ReferencedColumns)
         {
             ColumnIndex(current.Def, column);
         }
@@ -2386,6 +2506,45 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
         }
     }
 
+    /// <summary>
+    /// PRAGMA index_info(name) lists the key columns of an index in order. index_xinfo adds the sort order, the collation,
+    /// and the INCLUDE columns, which are not keys. An unknown index gives no rows, as in SQLite.
+    /// </summary>
+    private QueryResult IndexInfo(bool extended, string indexName)
+    {
+        var owner = _catalog.Tables
+            .Select(t => (Table: t, Index: t.Def.Indexes.FirstOrDefault(i => string.Equals(i.Name, indexName, StringComparison.OrdinalIgnoreCase))))
+            .FirstOrDefault(pair => pair.Index is not null);
+        var columns = extended
+            ? new[] { "seqno", "cid", "name", "desc", "coll", "key" }
+            : new[] { "seqno", "cid", "name" };
+        if (owner.Index is null)
+        {
+            return new QueryResult(columns, new List<object?[]>(), 0);
+        }
+
+        var index = owner.Index;
+        var rows = new List<object?[]>();
+        for (var seq = 0; seq < index.Columns.Length; seq++)
+        {
+            var name = index.Columns[seq];
+            rows.Add(extended
+                ? [(long)seq, (long)owner.Table.Def.ColumnIndex(name), name, index.IsDescendingColumn(seq) ? 1L : 0L, "BINARY", 1L]
+                : [(long)seq, (long)owner.Table.Def.ColumnIndex(name), name]);
+        }
+
+        if (extended)
+        {
+            var include = index.IncludeColumns ?? [];
+            for (var j = 0; j < include.Length; j++)
+            {
+                rows.Add([(long)(index.Columns.Length + j), (long)owner.Table.Def.ColumnIndex(include[j]), include[j], 0L, "BINARY", 0L]);
+            }
+        }
+
+        return new QueryResult(columns, rows, 0);
+    }
+
     private static string ActionText(ReferentialAction action) => action switch
     {
         ReferentialAction.Cascade => "CASCADE",
@@ -2400,6 +2559,11 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
         if (name is "table_info" or "index_list" or "foreign_key_list")
         {
             return Introspect(name, Convert.ToString(pragma.Value, System.Globalization.CultureInfo.InvariantCulture) ?? string.Empty);
+        }
+
+        if (name is "index_info" or "index_xinfo")
+        {
+            return IndexInfo(name == "index_xinfo", Convert.ToString(pragma.Value, System.Globalization.CultureInfo.InvariantCulture) ?? string.Empty);
         }
 
         if (!string.Equals(pragma.Name, "foreign_key_check", StringComparison.OrdinalIgnoreCase))

@@ -89,6 +89,11 @@ internal static class Ddl
         }
 
         sql.Append($"INDEX {Quote(compatibility, index.Name)} ON {Quote(compatibility, table)} ({IndexColumns(compatibility, index)})");
+        if (index.IncludeColumns is { Length: > 0 } include)
+        {
+            sql.Append($" INCLUDE ({string.Join(", ", include.Select(c => Quote(compatibility, c)))})");
+        }
+
         if (index.FilterSql is not null)
         {
             sql.Append($" WHERE {index.FilterSql}");
