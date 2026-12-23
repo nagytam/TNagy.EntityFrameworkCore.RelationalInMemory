@@ -190,6 +190,43 @@ internal static class Dialect
     public static bool EmptyStringIsNull(RelationalInMemoryCompatibility c) =>
         c == RelationalInMemoryCompatibility.Oracle;
 
+    /// <summary>
+    /// True when text compares with blank padding: the shorter operand is padded with spaces, so 'abc' = 'abc ' (SQL Server, the
+    /// MySQL family, Oracle and Db2). PostgreSQL and SQLite compare the text exactly.
+    /// </summary>
+    public static bool PadsTrailingSpaces(RelationalInMemoryCompatibility c) =>
+        c is RelationalInMemoryCompatibility.SqlServer or RelationalInMemoryCompatibility.Oracle or RelationalInMemoryCompatibility.Db2
+        || IsMySqlFamily(c);
+
+    /// <summary>True when a cast of a fraction to an integer rounds to the nearest integer. The others truncate.</summary>
+    public static bool CastRoundsToInteger(RelationalInMemoryCompatibility c) =>
+        c is RelationalInMemoryCompatibility.PostgreSql or RelationalInMemoryCompatibility.Oracle || IsMySqlFamily(c);
+
+    /// <summary>
+    /// True when text that begins with a number is read as that number in arithmetic and in a cast (the MySQL family and SQLite).
+    /// The other dialects reject text that is not a whole number.
+    /// </summary>
+    public static bool ReadsNumericPrefix(RelationalInMemoryCompatibility c) =>
+        c == RelationalInMemoryCompatibility.Sqlite || IsMySqlFamily(c);
+
+    /// <summary>True when <c>||</c> treats a NULL operand as an empty string (Oracle). Elsewhere a NULL operand makes the result NULL.</summary>
+    public static bool ConcatenationTreatsNullAsEmpty(RelationalInMemoryCompatibility c) => c == RelationalInMemoryCompatibility.Oracle;
+
+    /// <summary>True when CONCAT returns NULL if any argument is NULL (the MySQL family and Db2). The others skip NULL arguments.</summary>
+    public static bool ConcatReturnsNullOnNull(RelationalInMemoryCompatibility c) => c == RelationalInMemoryCompatibility.Db2 || IsMySqlFamily(c);
+
+    /// <summary>True when AVG of integers returns an integer, truncated (SQL Server). The others return the exact average.</summary>
+    public static bool AverageOfIntegersIsInteger(RelationalInMemoryCompatibility c) => c == RelationalInMemoryCompatibility.SqlServer;
+
+    /// <summary>True when a SUBSTRING that starts at position 0 returns an empty string (the MySQL family).</summary>
+    public static bool SubstringFromZeroIsEmpty(RelationalInMemoryCompatibility c) => IsMySqlFamily(c);
+
+    /// <summary>True when SUBSTR treats a start position of 0 as 1 (Oracle).</summary>
+    public static bool SubstringFromZeroIsFirst(RelationalInMemoryCompatibility c) => c == RelationalInMemoryCompatibility.Oracle;
+
+    /// <summary>True when a math function such as SQRT or LN returns NULL outside its domain (the MySQL family and SQLite). The others raise an error.</summary>
+    public static bool DomainErrorIsNull(RelationalInMemoryCompatibility c) => c == RelationalInMemoryCompatibility.Sqlite || IsMySqlFamily(c);
+
     /// <summary>True when dividing by zero yields NULL instead of an error (MySQL family, in non-strict expressions).</summary>
     public static bool DivideByZeroIsNull(RelationalInMemoryCompatibility c) => IsMySqlFamily(c) || c == RelationalInMemoryCompatibility.Sqlite;
 
