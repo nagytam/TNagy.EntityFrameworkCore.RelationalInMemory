@@ -11,12 +11,18 @@ public sealed record RecordedParameter(string Name, object? Value);
 /// <param name="At">When the statement ran, read from the context's clock.</param>
 /// <param name="RowCount">The rows the statement returned or affected. Zero when it failed.</param>
 /// <param name="Error">The error the statement raised, or null when it succeeded.</param>
+/// <param name="Duration">
+/// How long the statement took on the system's high-resolution timer, from the start of the command to its result.
+/// It includes any simulated busy-database delay and any wait for the writer lock. A statement refused at once, such as by
+/// a fault injection, takes almost no time.
+/// </param>
 public sealed record RecordedStatement(
     string Sql,
     IReadOnlyList<RecordedParameter> Parameters,
     DateTimeOffset At,
     long RowCount,
-    RelationalInMemoryErrorCode? Error);
+    RelationalInMemoryErrorCode? Error,
+    TimeSpan Duration = default);
 
 /// <summary>
 /// Records every statement a context sends, with its parameters, result size and error, so a test can assert on the SQL

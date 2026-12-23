@@ -635,6 +635,39 @@ var inserts = recorder.Where("INSERT INTO");   // SQL containing the text, witho
 Each `RecordedStatement` has the SQL text, the parameters with their CLR values, the row count, and the error if the
 statement failed. Statements that a fault injection or a command timeout refuses are recorded with their error.
 
+`Duration` is how long the statement took, measured on the system timer. It includes any simulated busy-database delay
+and any wait for the writer lock, so a slow statement shows up in a test:
+
+```csharp
+var slowest = recorder.Statements.OrderByDescending(s => s.Duration).First();
+Assert.IsTrue(slowest.Duration < TimeSpan.FromMilliseconds(50), slowest.Sql);
+```
+
+### Lock inspector
+
+`RelationalInMemoryDatabase.InspectLocks(name)` reads the lock state of a named database: whether its single writer lock is
+taken, which transaction holds it, and every open transaction. It returns `null` when no such database is alive.
+
+```csharp
+var state = RelationalInMemoryDatabase.InspectLocks("orders")!;
+state.WriterLockHeld;        // true when a transaction or an autocommit write holds the writer lock
+state.Holder;                // the transaction holding the lock, or null (free, or an autocommit write)
+state.WaitingCount;          // writers whose next write is waiting for the lock
+state.Transactions;          // every open transaction, oldest first
+```
+
+Each `OpenTransaction` has its `Id`, its `Isolation` as the engine enforces it, its `StartedAt` time (from the context's
+clock), whether it `HoldsWriterLock` or is `WaitingForWriterLock`, and its `SavepointCount`. The result is a point-in-time
+snapshot; read it again to see later changes. An autocommit write takes the lock for one statement and has no transaction,
+so it appears only as `WriterLockHeld`.
+
+A typical use is a test that checks a second writer is blocked, or that a transaction released the lock:
+
+```csharp
+// The second writer is blocked while the first transaction is open.
+Assert.AreEqual(1, RelationalInMemoryDatabase.InspectLocks("orders")!.WaitingCount);
+```
+
 ### Transfer meter
 
 `MeasureTransfer()` counts the bytes a context sends to the database and receives from it, and the current speed:

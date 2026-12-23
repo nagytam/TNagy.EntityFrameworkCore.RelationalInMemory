@@ -49,6 +49,22 @@ public static class RelationalInMemoryDatabase
         Acquire(databaseName).LockTimeout = timeout;
     }
 
+    /// <summary>
+    /// Reads the lock state of the named database: whether its writer lock is taken, by which transaction, and every open
+    /// transaction with its isolation level, start time, savepoints and lock wait. Returns <see langword="null"/> when no
+    /// such database is alive.
+    /// </summary>
+    /// <remarks>
+    /// Use it to see why a write is blocked: a transaction that holds the lock and was never committed, or a second writer
+    /// that is waiting for it. Only named databases can be inspected; a database created without a name is owned by its
+    /// options and is not in the process-wide registry.
+    /// </remarks>
+    public static DatabaseLockState? InspectLocks(string databaseName)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(databaseName);
+        return Databases.TryGetValue(databaseName, out var database) ? database.InspectLocks() : null;
+    }
+
     internal static InMemoryDatabase Acquire(string databaseName) =>
         Databases.GetOrAdd(databaseName, static name => new InMemoryDatabase(name));
 }
