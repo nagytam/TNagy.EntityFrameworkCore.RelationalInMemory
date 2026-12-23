@@ -123,6 +123,9 @@ public sealed class RelationalInMemoryConnection : DbConnection
     internal InMemorySession Session =>
         _session ?? throw new InvalidOperationException("The connection is not open.");
 
+    /// <summary>The current engine session, or null when the connection is closed. Changes each time the connection is opened.</summary>
+    internal InMemorySession? CurrentSession => _session;
+
     /// <inheritdoc />
     public override void ChangeDatabase(string databaseName) =>
         throw new NotSupportedException("A RelationalInMemory connection cannot change database.");
@@ -182,7 +185,7 @@ public sealed class RelationalInMemoryConnection : DbConnection
     protected override DbTransaction BeginDbTransaction(IsolationLevel isolationLevel)
     {
         Session.Begin(isolationLevel);
-        return new RelationalInMemoryTransaction(this, isolationLevel);
+        return new RelationalInMemoryTransaction(this, Session, isolationLevel);
     }
 
     /// <inheritdoc />
@@ -201,16 +204,26 @@ public sealed class RelationalInMemoryConnection : DbConnection
 }
 
 /// <summary>A transaction on a RelationalInMemory connection.</summary>
+/// <remarks>
+/// The transaction stays bound to the engine session it began on. Once the connection closes (which ends that session's
+/// transaction) or reopens (which creates a new session), this object is stale: committing or rolling it back fails
+/// rather than affecting whatever transaction the connection has since started.
+/// </remarks>
 public sealed class RelationalInMemoryTransaction : DbTransaction
 {
     private readonly RelationalInMemoryConnection _connection;
+    private readonly InMemorySession _session;
     private bool _completed;
 
-    internal RelationalInMemoryTransaction(RelationalInMemoryConnection connection, IsolationLevel isolationLevel)
+    internal RelationalInMemoryTransaction(RelationalInMemoryConnection connection, InMemorySession session, IsolationLevel isolationLevel)
     {
         _connection = connection;
+        _session = session;
         IsolationLevel = isolationLevel;
     }
+
+    /// <summary>True while this transaction's session is still the connection's current session.</summary>
+    private bool IsCurrent => ReferenceEquals(_connection.CurrentSession, _session);
 
     /// <inheritdoc />
     public override IsolationLevel IsolationLevel { get; }
@@ -251,9 +264,9 @@ public sealed class RelationalInMemoryTransaction : DbTransaction
             // As a real database does, a commit that cannot reach the disk, or that loses its connection, rolls the transaction back.
             try
             {
-                if (_connection.State == ConnectionState.Open && _connection.Session.InTransaction)
+                if (IsCurrent)
                 {
-                    _connection.Session.Rollback();
+                    _session.Rollback();
                 }
             }
             finally
@@ -266,7 +279,7 @@ public sealed class RelationalInMemoryTransaction : DbTransaction
 
         try
         {
-            _connection.Session.Commit();
+            _session.Commit();
         }
         finally
         {
@@ -278,16 +291,16 @@ public sealed class RelationalInMemoryTransaction : DbTransaction
     public override void Rollback()
     {
         EnsureActive();
-        _connection.Session.Rollback();
+        _session.Rollback();
         _completed = true;
     }
 
     /// <inheritdoc />
     protected override void Dispose(bool disposing)
     {
-        if (disposing && !_completed && _connection.State == ConnectionState.Open && _connection.Session.InTransaction)
+        if (disposing && !_completed && IsCurrent)
         {
-            _connection.Session.Rollback();
+            _session.Rollback();
         }
 
         _completed = true;
@@ -299,6 +312,11 @@ public sealed class RelationalInMemoryTransaction : DbTransaction
         if (_completed)
         {
             throw new InvalidOperationException("The transaction has already been committed or rolled back.");
+        }
+
+        if (!IsCurrent)
+        {
+            throw new InvalidOperationException("The transaction is no longer active: its connection was closed or reopened after it began.");
         }
     }
 }

@@ -788,6 +788,9 @@ correction of an earlier bug.
 - **Command timeout.** `CommandTimeout` defaults to 30 seconds, as in ADO.NET, and is now enforced against the simulated
   latency of `SimulateBusyDatabase`. A simulated delay longer than the timeout fails with `CommandTimeout`. Use
   `SetCommandTimeout(0)` to wait indefinitely.
+- **Stale transactions.** A `DbTransaction` that began before its connection was closed and reopened no longer
+  affects the connection's new transaction. Committing, rolling back or disposing it fails with `InvalidOperationException`
+  (dispose does nothing). Earlier versions rolled back or committed whatever transaction the connection had started.
 - **Foreign key names.** A foreign key written with `CONSTRAINT name FOREIGN KEY` keeps its name, so `DROP CONSTRAINT`
   can remove it. The backup DDL writes the name back.
 - **Backup files.** The format version is still 1. A backup holds the DDL of the dialect that wrote it. Files written
