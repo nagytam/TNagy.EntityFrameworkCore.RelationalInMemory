@@ -118,7 +118,9 @@ internal sealed class InMemorySession : IDisposable
             throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotSupported, "A transaction is already active.");
         }
 
-        _transaction = new Transaction(ToEngineIsolation(level), _database.Committed);
+        var startedAt = (_clock ?? TimeProvider.System).GetUtcNow();
+        _transaction = new Transaction(ToEngineIsolation(level), _database.Committed, _database.NextTransactionId(), startedAt);
+        _database.Register(_transaction);
     }
 
     public void Commit()
@@ -360,7 +362,16 @@ internal sealed class InMemorySession : IDisposable
             return;
         }
 
-        AcquireWriter();
+        transaction.WaitingForLock = true;
+        try
+        {
+            AcquireWriter();
+        }
+        finally
+        {
+            transaction.WaitingForLock = false;
+        }
+
         if (transaction.Isolation is IsolationLevel.Snapshot or IsolationLevel.Serializable)
         {
             // Snapshot and serializable transactions keep the state they began with.
@@ -398,6 +409,7 @@ internal sealed class InMemorySession : IDisposable
             _database.WriterLock.Release();
         }
 
+        _database.Unregister(transaction);
         _transaction = null;
     }
 
@@ -464,13 +476,22 @@ internal sealed class InMemorySession : IDisposable
         _ => false,
     };
 
-    private sealed class Transaction
+    internal sealed class Transaction
     {
-        public Transaction(IsolationLevel isolation, Catalog snapshot)
+        private volatile bool _holdsLock;
+        private volatile bool _waitingForLock;
+
+        public Transaction(IsolationLevel isolation, Catalog snapshot, long id, DateTimeOffset startedAt)
         {
             Isolation = isolation;
             Base = snapshot;
+            Id = id;
+            StartedAt = startedAt;
         }
+
+        public long Id { get; }
+
+        public DateTimeOffset StartedAt { get; }
 
         public IsolationLevel Isolation { get; }
 
@@ -480,9 +501,24 @@ internal sealed class InMemorySession : IDisposable
         /// <summary>The transaction's own state. Null until its first write.</summary>
         public Catalog? Working { get; set; }
 
-        public bool HoldsLock { get; set; }
+        /// <summary>True once the transaction holds the database's writer lock. Read by the lock inspector on any thread.</summary>
+        public bool HoldsLock
+        {
+            get => _holdsLock;
+            set => _holdsLock = value;
+        }
+
+        /// <summary>True while the transaction waits for the writer lock on its first write. Read by the lock inspector.</summary>
+        public bool WaitingForLock
+        {
+            get => _waitingForLock;
+            set => _waitingForLock = value;
+        }
 
         public List<(string Name, Catalog State)> Savepoints { get; } = [];
+
+        /// <summary>The number of savepoints the transaction has open.</summary>
+        public int SavepointCount => Savepoints.Count;
 
         /// <summary>True when a SAVEPOINT outside a transaction began this one.</summary>
         public bool StartedBySavepoint { get; set; }

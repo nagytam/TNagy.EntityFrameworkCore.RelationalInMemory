@@ -29,6 +29,54 @@ internal sealed class InMemoryDatabase
 
     public SemaphoreSlim WriterLock { get; } = new(1, 1);
 
+    private readonly object _registry = new();
+    private readonly List<InMemorySession.Transaction> _openTransactions = [];
+    private long _lastTransactionId;
+
+    /// <summary>Returns the next transaction number of this database. Numbers are not reused.</summary>
+    public long NextTransactionId() => Interlocked.Increment(ref _lastTransactionId);
+
+    /// <summary>Adds a transaction to the list of open transactions that the lock inspector reads.</summary>
+    public void Register(InMemorySession.Transaction transaction)
+    {
+        lock (_registry)
+        {
+            _openTransactions.Add(transaction);
+        }
+    }
+
+    /// <summary>Removes a transaction that has committed or rolled back.</summary>
+    public void Unregister(InMemorySession.Transaction transaction)
+    {
+        lock (_registry)
+        {
+            _openTransactions.Remove(transaction);
+        }
+    }
+
+    /// <summary>Reads the lock state: the writer lock, its holder, and every open transaction.</summary>
+    public DatabaseLockState InspectLocks()
+    {
+        lock (_registry)
+        {
+            var transactions = _openTransactions
+                .Select(t => new OpenTransaction(
+                    t.Id,
+                    t.Isolation,
+                    t.StartedAt,
+                    t.HoldsLock,
+                    t.WaitingForLock,
+                    t.SavepointCount))
+                .ToList();
+
+            return new DatabaseLockState(
+                Name,
+                WriterLock.CurrentCount == 0,
+                transactions.FirstOrDefault(t => t.HoldsWriterLock),
+                transactions);
+        }
+    }
+
     /// <summary>How long a writer waits for the lock before it fails with <see cref="RelationalInMemoryErrorCode.LockTimeout"/>.</summary>
     public TimeSpan LockTimeout { get; set; } = TimeSpan.FromSeconds(30);
 

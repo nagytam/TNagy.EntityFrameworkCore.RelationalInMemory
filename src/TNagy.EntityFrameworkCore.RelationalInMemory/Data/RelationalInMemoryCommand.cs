@@ -1,6 +1,7 @@
 using System.Collections;
 using System.Data;
 using System.Data.Common;
+using System.Diagnostics;
 using System.Text;
 using TNagy.EntityFrameworkCore.RelationalInMemory.Engine;
 
@@ -173,15 +174,16 @@ public sealed class RelationalInMemoryCommand : DbCommand
     /// <summary>Runs one statement and records it: its result on success, or its error on failure.</summary>
     private QueryResult Run(Func<QueryResult> statement)
     {
+        var started = Stopwatch.GetTimestamp();
         try
         {
             var result = statement();
-            Record(result, null);
+            Record(result, null, Stopwatch.GetElapsedTime(started));
             return result;
         }
         catch (RelationalInMemoryException exception)
         {
-            Record(null, exception.Code);
+            Record(null, exception.Code, Stopwatch.GetElapsedTime(started));
             throw;
         }
     }
@@ -189,20 +191,21 @@ public sealed class RelationalInMemoryCommand : DbCommand
     /// <summary>The asynchronous form of <see cref="Run"/>.</summary>
     private async Task<QueryResult> RunAsync(Func<Task<QueryResult>> statement)
     {
+        var started = Stopwatch.GetTimestamp();
         try
         {
             var result = await statement().ConfigureAwait(false);
-            Record(result, null);
+            Record(result, null, Stopwatch.GetElapsedTime(started));
             return result;
         }
         catch (RelationalInMemoryException exception)
         {
-            Record(null, exception.Code);
+            Record(null, exception.Code, Stopwatch.GetElapsedTime(started));
             throw;
         }
     }
 
-    private void Record(QueryResult? result, RelationalInMemoryErrorCode? error)
+    private void Record(QueryResult? result, RelationalInMemoryErrorCode? error, TimeSpan duration)
     {
         if (_connection?.Meter is { } meter)
         {
@@ -218,7 +221,7 @@ public sealed class RelationalInMemoryCommand : DbCommand
 
         var parameters = _parameters.Cast<DbParameter>().Select(p => new RecordedParameter(p.ParameterName, p.Value)).ToArray();
         var rows = result is null ? 0 : Math.Max((long)result.Rows.Count, result.RowsAffected);
-        recorder.Add(new RecordedStatement(CommandText, parameters, _connection.Clock.GetUtcNow(), rows, error));
+        recorder.Add(new RecordedStatement(CommandText, parameters, _connection.Clock.GetUtcNow(), rows, error, duration));
     }
 
     /// <summary>
