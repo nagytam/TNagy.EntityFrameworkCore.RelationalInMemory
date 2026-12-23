@@ -446,7 +446,7 @@ internal sealed class AlterTableRunner
     {
         var rebuilt = new TableData(definition);
         rebuilt.ReplaceSequence(table.Sequence);
-        foreach (var (_, row) in table.Rows.OrderBy(r => r.Key))
+        foreach (var (_, row) in table.Rows)
         {
             rebuilt.Insert(map(row));
         }
