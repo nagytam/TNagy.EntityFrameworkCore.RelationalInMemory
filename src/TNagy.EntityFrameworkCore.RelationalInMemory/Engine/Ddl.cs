@@ -88,7 +88,7 @@ internal static class Ddl
             sql.Append("UNIQUE ");
         }
 
-        sql.Append($"INDEX {Quote(compatibility, index.Name)} ON {Quote(compatibility, table)} ({Columns(compatibility, index.Columns)})");
+        sql.Append($"INDEX {Quote(compatibility, index.Name)} ON {Quote(compatibility, table)} ({IndexColumns(compatibility, index)})");
         if (index.FilterSql is not null)
         {
             sql.Append($" WHERE {index.FilterSql}");
@@ -146,6 +146,10 @@ internal static class Ddl
 
         return $" ON DELETE {text}";
     }
+
+    /// <summary>The key columns of an index, with DESC after each descending column.</summary>
+    private static string IndexColumns(RelationalInMemoryCompatibility compatibility, IndexDef index) =>
+        string.Join(", ", index.Columns.Select((c, i) => Quote(compatibility, c) + (index.IsDescendingColumn(i) ? " DESC" : string.Empty)));
 
     private static string Columns(RelationalInMemoryCompatibility compatibility, IEnumerable<string> names) =>
         string.Join(", ", names.Select(n => Quote(compatibility, n)));

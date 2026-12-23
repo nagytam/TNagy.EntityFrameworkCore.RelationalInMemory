@@ -39,6 +39,16 @@ public sealed class RelationalInMemoryMigrationsSqlGenerator : MigrationsSqlGene
         Finish(builder);
     }
 
+    /// <inheritdoc />
+    protected override void Generate(RenameIndexOperation operation, IModel? model, MigrationCommandListBuilder builder)
+    {
+        var helper = Dependencies.SqlGenerationHelper;
+        builder
+            .Append("ALTER INDEX ").Append(helper.DelimitIdentifier(operation.Name, operation.Schema))
+            .Append(" RENAME TO ").Append(helper.DelimitIdentifier(operation.NewName ?? operation.Name));
+        Finish(builder);
+    }
+
     /// <summary>
     /// Writes one ALTER COLUMN statement for each change: the type, the nullability and the default. A change is written when
     /// the operation sets it, so an operation that changes only the default writes only the default.
