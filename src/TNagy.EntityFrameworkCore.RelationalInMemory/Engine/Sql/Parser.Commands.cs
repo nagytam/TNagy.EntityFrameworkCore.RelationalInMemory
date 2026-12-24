@@ -93,14 +93,17 @@ internal sealed partial class Parser
         return IsWord("CURSOR", offset);
     }
 
-    private bool HasBegin => _tokens.Any(t => t.Kind == TokenKind.Word && t.Text.Equals("BEGIN", StringComparison.OrdinalIgnoreCase));
+    // A block's BEGIN follows the declaration and has a statement after it. "BEGIN;" starts a transaction.
+    private bool HasBegin => Enumerable.Range(_index, _tokens.Count - _index).Any(i => _tokens[i].Kind == TokenKind.Word
+        && _tokens[i].Text.Equals("BEGIN", StringComparison.OrdinalIgnoreCase)
+        && _tokens[i + 1].Kind != TokenKind.End && _tokens[i + 1].Text is not (";" or "TRANSACTION" or "WORK"));
 
     /// <summary>
     /// DECLARE name ... CURSOR as a statement of its own. A PL block may start the same way, and then it has a BEGIN.
     /// </summary>
     private DeclareCursorStmt? TopLevelCursor()
     {
-        if (_index != 0 || Peek(1).Kind is not (TokenKind.Word or TokenKind.QuotedIdentifier) || !CursorWordAhead(2)
+        if ((_index != 0 && Peek().Start != _statementStart) || Peek(1).Kind is not (TokenKind.Word or TokenKind.QuotedIdentifier) || !CursorWordAhead(2)
             || !(IsPostgresFamily || IsTransactSqlSyntax)
             || (IsPostgresFamily && HasBegin))
         {

@@ -53,7 +53,12 @@ internal static partial class BuiltinFunctions
         Add(f, "SQLITE_VERSION", In.Lite, 0, 0, _ => "3.46.0");
         // SQLite's soundex gives ?000 for NULL or a text without letters.
         Add(f, "SOUNDEX", In.Lite, 1, 1, a => SqliteSoundex(S(a[0])), strict: false);
-        Add(f, "TIMEDIFF", In.Lite, 2, 2, a => TimeDiff(Time(a[0]), Time(a[1])));
+        Add(f, "TIMEDIFF", In.Lite, 2, 2, a =>
+        {
+            var now = DateTime.UtcNow;
+            DateTime Moment(object? value) => S(value).Equals("now", StringComparison.OrdinalIgnoreCase) ? now : Time(value);
+            return TimeDiff(Moment(a[0]), Moment(a[1]));
+        });
     }
 
     private static string SqliteSoundex(string text)

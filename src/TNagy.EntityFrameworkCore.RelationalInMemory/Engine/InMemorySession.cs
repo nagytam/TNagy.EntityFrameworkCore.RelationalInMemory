@@ -627,6 +627,7 @@ internal sealed partial class InMemorySession : IDisposable
             var executor = new Executor(working, parameters, ForeignKeys)
             {
                 ConnectionState = _sqliteState,
+                KeepTableVariables = _keepTableVariables,
                 DeferForeignKeys = !transaction.ImmediateForeignKeys,
                 SessionCursors = Dialect.IsSqlServerFamily(_compatibility),
             };
@@ -648,6 +649,7 @@ internal sealed partial class InMemorySession : IDisposable
             var executor = new Executor(working, parameters, ForeignKeys)
             {
                 ConnectionState = _sqliteState,
+                KeepTableVariables = _keepTableVariables,
                 SessionCursors = Dialect.IsSqlServerFamily(_compatibility),
             };
             var result = executor.Run(statement);

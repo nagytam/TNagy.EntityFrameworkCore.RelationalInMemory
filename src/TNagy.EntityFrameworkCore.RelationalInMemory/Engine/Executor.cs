@@ -49,7 +49,7 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
         finally
         {
             // Table variables last for the batch that declares them.
-            if (--_runDepth == 0)
+            if (--_runDepth == 0 && !KeepTableVariables)
             {
                 DropTableVariables(_tableVariableNames);
                 _tableVariableNames.Clear();

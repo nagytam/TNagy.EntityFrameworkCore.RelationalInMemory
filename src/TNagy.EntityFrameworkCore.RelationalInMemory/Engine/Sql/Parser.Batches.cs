@@ -8,6 +8,7 @@ internal sealed partial class Parser
     {
         "SELECT", "INSERT", "UPDATE", "DELETE", "DECLARE", "SET", "IF", "WHILE", "BEGIN", "EXEC", "EXECUTE", "PRINT",
         "CREATE", "DROP", "ALTER", "TRUNCATE", "COMMIT", "ROLLBACK", "RAISERROR", "RETURN",
+        "OPEN", "FETCH", "CLOSE", "DEALLOCATE", "THROW", "MERGE", "WAITFOR", "BREAK", "CONTINUE", "DBCC", "USE",
     };
 
     // Where the current statement of a batch starts in the text.

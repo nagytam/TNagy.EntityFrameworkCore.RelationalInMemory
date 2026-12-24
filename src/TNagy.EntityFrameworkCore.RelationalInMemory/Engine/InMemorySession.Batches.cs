@@ -16,8 +16,19 @@ internal sealed partial class InMemorySession
         return statements.Count == 1 ? ExecuteOne(statements[0].Statement, parameters) : ExecuteBatch(statements, parameters);
     }
 
+    private bool _keepTableVariables;
+
+    private void EndTableVariables()
+    {
+        _keepTableVariables = false;
+        _temps.RemoveAll(t => t.Marker.Name.StartsWith('@'));
+    }
+
     private QueryResult ExecuteOne(Statement statement, IReadOnlyDictionary<string, object?> parameters)
     {
+        // An earlier statement of the command may have begun or ended a transaction.
+        _sqliteState.HasOpenTransaction = InTransaction;
+        _sqliteState.Isolation = _transaction?.Isolation ?? IsolationLevel.Unspecified;
         var result = ExecuteStatement(statement, parameters);
         _sqliteState.StatementEnded(result);
         return result;
@@ -38,9 +49,18 @@ internal sealed partial class InMemorySession
             && _compatibility is RelationalInMemoryCompatibility.PostgreSql or RelationalInMemoryCompatibility.CockroachDb
                 or RelationalInMemoryCompatibility.Redshift
             && !statements.Any(s => s.Statement is TransactionStmt);
+        // A table variable is kept like a temporary table until the batch ends.
+        _keepTableVariables = statements.Any(s => s.Statement is DeclareTableStmt);
         if (!atomic)
         {
-            return RunBatch(statements, variables);
+            try
+            {
+                return RunBatch(statements, variables);
+            }
+            finally
+            {
+                EndTableVariables();
+            }
         }
 
         Begin(IsolationLevel.ReadCommitted);
@@ -55,6 +75,7 @@ internal sealed partial class InMemorySession
         {
             // Does nothing after a commit.
             Rollback();
+            EndTableVariables();
         }
     }
 
@@ -67,9 +88,9 @@ internal sealed partial class InMemorySession
         for (var i = 0; i < statements.Count; i++)
         {
             // A later statement is read again when its turn comes: an earlier one may have made a type or a package it names.
-            var statement = i == 0
-                ? statements[0].Statement
-                : Parser.ParseStatement(statements[i].Text, _compatibility, UserType, find: FindObject);
+            var statement = statements.Take(i).Any(s => s.Statement is CreateTypeStmt or PackageSpecStmt)
+                ? Parser.ParseStatement(statements[i].Text, _compatibility, UserType, find: FindObject)
+                : statements[i].Statement;
             _returned = false;
             var result = ExecuteOne(statement, variables);
             affected += result.RowsAffected;

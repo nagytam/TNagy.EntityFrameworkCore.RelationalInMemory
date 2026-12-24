@@ -316,6 +316,9 @@ internal sealed partial class Executor
 
     // ---- table variables and table types ----
 
+    /// <summary>True in a command of several statements, where a table variable outlives the statement declaring it.</summary>
+    public bool KeepTableVariables { get; init; }
+
     private QueryResult DeclareTable(DeclareTableStmt s)
     {
         var template = s.Create?.Definition
@@ -323,6 +326,10 @@ internal sealed partial class Executor
             ?? throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotFound, $"No table type named {s.Type}.");
         AddTableVariable(s.Name, template);
         _tableVariableNames.Add(s.Name);
+        if (KeepTableVariables)
+        {
+            _catalog.SetObject("temporary:" + s.Name, new TempDef(s.Name, "PRESERVE", _catalog.NextOrdinal()));
+        }
         return QueryResult.Empty();
     }
 
