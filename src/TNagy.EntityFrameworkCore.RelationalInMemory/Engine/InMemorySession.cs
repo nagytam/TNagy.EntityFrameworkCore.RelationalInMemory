@@ -6,7 +6,7 @@ namespace TNagy.EntityFrameworkCore.RelationalInMemory.Engine;
 /// <summary>
 /// One connection's view of a database: its transaction, savepoints and settings.
 /// </summary>
-internal sealed class InMemorySession : IDisposable
+internal sealed partial class InMemorySession : IDisposable
 {
     private readonly InMemoryDatabase _database;
     private readonly RelationalInMemoryCompatibility _compatibility;
@@ -29,20 +29,36 @@ internal sealed class InMemorySession : IDisposable
     public QueryResult Execute(string sql, IReadOnlyDictionary<string, object?> parameters)
     {
         using var dialect = DialectScope.Enter(_compatibility, _clock);
+        _sqliteState.InTransaction = InTransaction;
+        _sqliteState.Isolation = _transaction?.Isolation ?? IsolationLevel.Unspecified;
+        QueryResult result;
         try
         {
-            return ExecuteStatement(sql, parameters);
+            result = ExecuteStatement(sql, parameters);
         }
         catch (RelationalInMemoryException exception)
         {
+            _sqliteState.Signals.Clear();
             throw exception.InDialect(_compatibility);
         }
+        finally
+        {
+            SendMessages();
+        }
+
+        SendSignals();
+        return result;
     }
 
     private QueryResult ExecuteStatement(string sql, IReadOnlyDictionary<string, object?> parameters)
     {
         var statement = Parser.ParseStatement(sql, _compatibility, name => ReadCatalog().FindObject("type:" + name) as UserTypeDef,
             find: key => ReadCatalog().FindObject(key));
+        if (statement is ExecutePreparedStmt execute)
+        {
+            (statement, parameters) = Unprepare(execute, parameters);
+        }
+
         switch (statement)
         {
             case TransactionStmt transaction:
@@ -81,6 +97,9 @@ internal sealed class InMemorySession : IDisposable
 
             case QueryStmt or PragmaStmt:
                 return new Executor(WithTemps(ReadCatalog()), parameters, ForeignKeys) { ConnectionState = _sqliteState }.Run(statement);
+
+            case ICommandStmt or DeclareCursorStmt or CursorStmt or FetchStmt:
+                return new Executor(WithTemps(ReadCatalog()), parameters, ForeignKeys) { ConnectionState = _sqliteState, SessionCursors = true }.Run(statement);
 
             default:
                 return Write(statement, parameters);
@@ -228,6 +247,8 @@ internal sealed class InMemorySession : IDisposable
                 _database.Publish(transaction.Base, transaction.Working);
                 EndTempsAtCommit();
             }
+
+            KeepCursors();
         }
         catch (RelationalInMemoryException exception)
         {
@@ -237,6 +258,10 @@ internal sealed class InMemorySession : IDisposable
         {
             EndTransaction(transaction);
         }
+
+        var signals = _pendingSignals.ToList();
+        _pendingSignals.Clear();
+        Apply(signals);
     }
 
     public void Rollback()
@@ -244,6 +269,7 @@ internal sealed class InMemorySession : IDisposable
         if (_transaction is { } transaction)
         {
             _temps = _tempsAtBegin;
+            _pendingSignals.Clear();
             EndTransaction(transaction);
         }
     }
@@ -260,6 +286,7 @@ internal sealed class InMemorySession : IDisposable
         var transaction = RequireTransaction();
         EnsureWriter(transaction);
         transaction.Savepoints.Add((name, transaction.Working!));
+        SaveSignals(transaction.Savepoints.Count);
         _tempSavepoints.RemoveRange(transaction.Savepoints.Count - 1, _tempSavepoints.Count - (transaction.Savepoints.Count - 1));
         _tempSavepoints.Add(_temps);
     }
@@ -269,6 +296,7 @@ internal sealed class InMemorySession : IDisposable
         var transaction = RequireTransaction();
         var index = FindSavepoint(transaction, name);
         transaction.Working = transaction.Savepoints[index].State;
+        RestoreSignals(index);
         _temps = _tempSavepoints[index];
         transaction.Savepoints.RemoveRange(index + 1, transaction.Savepoints.Count - index - 1);
         _database.ActiveWorking = transaction.Working;
@@ -289,6 +317,7 @@ internal sealed class InMemorySession : IDisposable
     {
         Rollback();
         _temps = [];
+        _database.RemoveListener(this);
     }
 
     /// <summary>Whether a table exists. Reflects this session's transaction, if any.</summary>
@@ -349,6 +378,9 @@ internal sealed class InMemorySession : IDisposable
                     break;
                 case PropertyGraphDef graph:
                     objects.Add(new SchemaObject("property graph", graph.Name, graph.Sql));
+                    break;
+                case ObjectTypeDef type:
+                    objects.Add(new SchemaObject("type", type.Name, type.Sql));
                     break;
                 case RoleDef role:
                     objects.Add(new SchemaObject("type", "role " + role.Name,
@@ -414,7 +446,7 @@ internal sealed class InMemorySession : IDisposable
     internal bool IsSuperuser => _sqliteState.Role is not { } name || ReadCatalog().FindObject("role:" + name) is RoleDef { Superuser: true };
 
     /// <summary>True when a package declares variables, which a backup does not save.</summary>
-    internal bool HasPackageVariables() => ReadCatalog().Objects.OfType<PackageDef>().Any();
+    internal bool HasPackageVariables() => ReadCatalog().Objects.Any(o => o is PackageDef { Variables.Count: > 0 } or PackageDef { NeedsContext: true } or PackageSpecDef);
 
     /// <summary>True when the database has a system-versioned table, whose history a backup does not yet save.</summary>
     internal bool HasSystemVersionedTables() => ReadCatalog().Tables.Any(t => t.Def.Versioning is not null);
@@ -492,7 +524,12 @@ internal sealed class InMemorySession : IDisposable
         {
             EnsureWriter(transaction);
             var working = WithTemps(transaction.Working!.Clone());
-            var result = new Executor(working, parameters, ForeignKeys) { ConnectionState = _sqliteState, DeferForeignKeys = true }.Run(statement);
+            var result = new Executor(working, parameters, ForeignKeys)
+            {
+                ConnectionState = _sqliteState,
+                DeferForeignKeys = true,
+                SessionCursors = Dialect.IsSqlServerFamily(_compatibility),
+            }.Run(statement);
             RecordChanges(statement, result);
             KeepTemps(working, transaction.Working!);
             transaction.Working = working;
@@ -506,7 +543,11 @@ internal sealed class InMemorySession : IDisposable
         {
             var baseCatalog = _database.Committed;
             var working = WithTemps(baseCatalog.Clone());
-            var result = new Executor(working, parameters, ForeignKeys) { ConnectionState = _sqliteState }.Run(statement);
+            var result = new Executor(working, parameters, ForeignKeys)
+            {
+                ConnectionState = _sqliteState,
+                SessionCursors = Dialect.IsSqlServerFamily(_compatibility),
+            }.Run(statement);
             RecordChanges(statement, result);
             KeepTemps(working, baseCatalog);
             // Outside a transaction every statement commits by itself.
@@ -580,6 +621,8 @@ internal sealed class InMemorySession : IDisposable
     private void EndTransaction(Transaction transaction)
     {
         _sqliteState.EndTransaction();
+        EndCursors();
+        _signalSavepoints.Clear();
         if (transaction.HoldsLock)
         {
             _database.ActiveWorking = null;

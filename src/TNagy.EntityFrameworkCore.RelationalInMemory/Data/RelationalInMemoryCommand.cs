@@ -312,6 +312,7 @@ public sealed class RelationalInMemoryCommand : DbCommand
             parameters[ParameterKey(parameter.ParameterName)] = ToEngineValue(parameter.Value);
         }
 
+        connection.Session.CommandTimeout = CommandTimeout;
         var result = connection.Session.Execute(CommandText, parameters);
         if (result.Outputs is { } outputs)
         {

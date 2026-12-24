@@ -75,7 +75,7 @@ internal sealed partial class Executor
             or ExecStmt or DynamicStmt or OutputIntoStmt or SessionContextStmt or SetRoleStmt or SetSettingStmt or NoOpStmt or BlockStmt or IfStmt or WhileStmt
             or TryStmt or ReturnStmt or ReturnRowsStmt or ForRangeStmt or ForQueryStmt or LoopStmt or LabelStmt or DeclareCursorStmt
             or CursorStmt or FetchStmt or HandlerStmt or SelectIntoStmt or DeclareStmt or SetVariableStmt or SetRowStmt or AssignSelectStmt
-            or FlowStmt or RaiseStmt or PackageSetStmt))
+            or FlowStmt or RaiseStmt or PackageSetStmt or ICommandStmt or ForCursorStmt))
         {
             DemandSuperuser("run this statement");
         }

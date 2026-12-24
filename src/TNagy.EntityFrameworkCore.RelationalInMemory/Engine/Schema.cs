@@ -138,7 +138,25 @@ internal sealed record SecurityPolicyDef(string Name, IReadOnlyList<SecurityPred
 internal sealed record RowSecurityDef(string Table, long Ordinal = 0);
 
 /// <summary>A package's variables. Their values belong to a connection, as they belong to a session in Oracle.</summary>
-internal sealed record PackageDef(string Name, IReadOnlyList<(string Name, Sql.Expr? Default)> Variables, long Ordinal = 0);
+internal sealed record PackageDef(string Name, IReadOnlyList<(string Name, Sql.Expr? Default)> Variables, long Ordinal = 0)
+{
+    public Sql.PackageSymbols? Symbols { get; init; }
+
+    /// <summary>The names of its procedures and functions, which call each other without the package name.</summary>
+    public IReadOnlyList<string> Members { get; init; } = [];
+
+    /// <summary>The initialisation block, which runs when a connection first uses the package.</summary>
+    public IReadOnlyList<Sql.Statement> Init { get; init; } = [];
+
+    /// <summary>True when the members' SQL text means something only with the package, so a backup cannot keep it.</summary>
+    public bool NeedsContext { get; init; }
+}
+
+/// <summary>What a package specification declares for its body.</summary>
+internal sealed record PackageSpecDef(string Name, Sql.PackageSymbols Symbols);
+
+/// <summary>An Oracle object type. It types PL/SQL variables; columns of it are not supported.</summary>
+internal sealed record ObjectTypeDef(string Name, IReadOnlyList<Sql.PlField> Fields, string Sql);
 
 /// <summary>The columns of an FTS5 virtual table, which is stored as an ordinary table.</summary>
 internal sealed record FtsDef(string Table, IReadOnlyList<string> Columns, string Sql, long Ordinal = 0);

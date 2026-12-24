@@ -76,7 +76,9 @@ internal static class FormatFunctions
                 var text = ScalarFunctions.S(args[0]).Replace(",", "", StringComparison.Ordinal).Replace("$", "", StringComparison.Ordinal).Trim();
                 if (!decimal.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var number))
                 {
-                    throw ScalarFunctions.Invalid($"'{ScalarFunctions.S(args[0])}' is not a number.");
+                    var error = ScalarFunctions.Invalid($"'{ScalarFunctions.S(args[0])}' is not a number.");
+                    error.Condition = "conversion";
+                    throw error;
                 }
 
                 result = number == Math.Floor(number) && number is >= long.MinValue and <= long.MaxValue ? (long)number : (object)(double)number;

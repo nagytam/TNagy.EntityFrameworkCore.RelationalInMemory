@@ -87,6 +87,15 @@ public sealed class RelationalInMemoryConnection : DbConnection
         return error;
     }
 
+    /// <summary>Raised for each SQL Server PRINT message of a command on this connection.</summary>
+    public event EventHandler<RelationalInMemoryInfoMessageEventArgs>? InfoMessage;
+
+    /// <summary>
+    /// Raised for each PostgreSQL notification on a channel this connection listens to with LISTEN. It is raised when the
+    /// notifying transaction commits, on the thread that commits it.
+    /// </summary>
+    public event EventHandler<RelationalInMemoryNotificationEventArgs>? Notification;
+
     /// <summary>The database whose SQL dialect this connection emulates.</summary>
     public RelationalInMemoryCompatibility Compatibility => _compatibility;
 
@@ -154,6 +163,9 @@ public sealed class RelationalInMemoryConnection : DbConnection
 
         // The session enforces foreign keys only when the option is on and the dialect enforces them (Redshift and Snowflake do not).
         _session = new InMemorySession(_database, _foreignKeys && Dialect.EnforcesForeignKeys(_compatibility), _compatibility, _settings.Clock);
+        _session.Message = message => InfoMessage?.Invoke(this, new RelationalInMemoryInfoMessageEventArgs(message));
+        _session.Notification = (channel, payload, sender) =>
+            Notification?.Invoke(this, new RelationalInMemoryNotificationEventArgs(channel, payload, sender));
         _state = ConnectionState.Open;
     }
 
@@ -320,4 +332,24 @@ public sealed class RelationalInMemoryTransaction : DbTransaction
             throw new InvalidOperationException("The transaction is no longer active: its connection was closed or reopened after it began.");
         }
     }
+}
+
+/// <summary>A message of SQL Server's PRINT.</summary>
+public sealed class RelationalInMemoryInfoMessageEventArgs(string message) : EventArgs
+{
+    /// <summary>The printed text.</summary>
+    public string Message { get; } = message;
+}
+
+/// <summary>A notification sent with PostgreSQL's NOTIFY or pg_notify.</summary>
+public sealed class RelationalInMemoryNotificationEventArgs(string channel, string payload, int processId) : EventArgs
+{
+    /// <summary>The channel notified.</summary>
+    public string Channel { get; } = channel;
+
+    /// <summary>The payload, empty when the notification has none.</summary>
+    public string Payload { get; } = payload;
+
+    /// <summary>The number of the connection that sent the notification.</summary>
+    public int ProcessId { get; } = processId;
 }

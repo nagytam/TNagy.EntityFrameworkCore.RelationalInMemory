@@ -667,7 +667,9 @@ internal static class ScalarFunctions
                 return null;
             }
 
-            throw Invalid("division by zero");
+            var error = Invalid("division by zero");
+            error.Condition = "division_by_zero";
+            throw error;
         }
 
         return x is long lx && y is long ly ? (object)(lx % ly) : D(x) % D(y);

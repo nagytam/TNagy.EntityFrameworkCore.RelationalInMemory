@@ -15,6 +15,7 @@ internal sealed partial class Parser
 
     private readonly HashSet<string> _collectionTypes = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _collections = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _cursorTypes = new(StringComparer.OrdinalIgnoreCase) { "refcursor", "SYS_REFCURSOR" };
 
     /// <summary>The package prefix of the procedure or function being read, such as "billing.".</summary>
     private string _package = "";
@@ -23,97 +24,6 @@ internal sealed partial class Parser
 
     /// <summary>The variables of the package being read, from their own name to package.name.</summary>
     private readonly Dictionary<string, string> _packageVariables = new(StringComparer.OrdinalIgnoreCase);
-
-    private void UsePackage(string package)
-    {
-        if (_find?.Invoke("package:" + package) is PackageDef definition)
-        {
-            foreach (var (variable, _) in definition.Variables)
-            {
-                _packageVariables[variable] = package + "." + variable;
-            }
-        }
-    }
-
-    /// <summary>
-    /// CREATE PACKAGE [BODY]. The specification only lists names, so it changes nothing. Each procedure and function of the
-    /// body is created as package.name. Package variables and initialisation blocks are not supported.
-    /// </summary>
-    private Statement Package(bool orReplace)
-    {
-        var body = AcceptWord("BODY");
-        var name = Identifier();
-        _ = AcceptWord("AS") || AcceptWord("IS");
-        var members = new List<Statement>();
-        var variables = new List<(string Name, Expr? Default)>();
-        _packageVariables.Clear();
-        while (body && Peek().Kind == TokenKind.Word && !IsWord("PROCEDURE") && !IsWord("FUNCTION") && !IsWord("END"))
-        {
-            if (IsWord("TYPE") || IsWord("CURSOR"))
-            {
-                throw NotSupported("Package types and cursors are not supported.");
-            }
-
-            var variable = Advance().Text;
-            _ = AcceptWord("CONSTANT");
-            while (Peek().Kind != TokenKind.End && !IsSymbol(";") && !IsSymbol(":") && !IsWord("DEFAULT"))
-            {
-                _index++;
-            }
-
-            var assigned = AcceptSymbol(":");
-            var value = AcceptSymbol("=") || AcceptWord("DEFAULT") ? Expression() : assigned ? throw Error("Expected := value") : null;
-            ExpectSymbol(";");
-            variables.Add((variable, value));
-            _packageVariables[variable] = name + "." + variable;
-        }
-
-        if (body)
-        {
-            members.Add(new PackageVariablesStmt(name, variables));
-        }
-
-        while (!IsWord("END"))
-        {
-            var start = Peek().Start;
-            if (Peek().Kind == TokenKind.End)
-            {
-                throw Error("Expected END to close the package");
-            }
-
-            if (!body)
-            {
-                _index++;
-                continue;
-            }
-
-            _variables.Clear();
-            _cursors.Clear();
-            _package = name + ".";
-            if (AcceptWord("PROCEDURE"))
-            {
-                var procedure = CreateProcedure(Peek().Start, orReplace: true);
-                members.Add(procedure with { Sql = $"CREATE OR REPLACE PROCEDURE {name}.{_source(start + "PROCEDURE".Length, _tokens[_index - 1].End).TrimStart()}" });
-            }
-            else if (AcceptWord("FUNCTION"))
-            {
-                var function = CreateFunction(Peek().Start, orReplace: true);
-                members.Add(function with { Sql = $"CREATE OR REPLACE FUNCTION {name}.{_source(start + "FUNCTION".Length, _tokens[_index - 1].End).TrimStart()}" });
-            }
-            else
-            {
-                throw NotSupported("Only procedures and functions are supported in a package body.");
-            }
-
-            _package = "";
-            AcceptSymbol(";");
-        }
-
-        ExpectWord("END");
-        _ = AcceptWord(name);
-        _packageVariables.Clear();
-        return new BlockStmt(members);
-    }
 
     /// <summary>A procedure called by name alone inside a block: p; or p(1);</summary>
     private bool IsBareCall() =>
@@ -145,7 +55,7 @@ internal sealed partial class Parser
         if (_cursors.Contains(name) && IsSymbol("%"))
         {
             _index++;
-            return new Parameter(name + "%" + Identifier());
+            return new Call("CURSOR_ATTR", [new Literal(_packageCursors.GetValueOrDefault(name, name)), new Literal(Identifier())], false, false);
         }
 
         if (_packageVariables.TryGetValue(name, out var shared) && !_variables.Contains(name) && !IsSymbol(".") && !IsSymbol("("))
@@ -165,12 +75,12 @@ internal sealed partial class Parser
             if (AcceptSymbol("."))
             {
                 var method = Identifier().ToUpperInvariant();
-                if (method == "EXISTS")
+                if (method is "EXISTS" or "NEXT" or "PRIOR")
                 {
                     ExpectSymbol("(");
                     var index = Expression();
                     ExpectSymbol(")");
-                    return new Call("COLLECTION_EXISTS", [new Parameter(name), index], false, false);
+                    return new Call("COLLECTION_" + method, [new Parameter(name), index], false, false);
                 }
 
                 return method is "COUNT" or "FIRST" or "LAST"
@@ -190,7 +100,24 @@ internal sealed partial class Parser
         var names = new List<string>();
         do
         {
-            names.Add(Advance().Text);
+            var name = Advance().Text;
+            if (!_declaredRecords.Contains(name))
+            {
+                names.Add(name);
+            }
+            else if (AcceptSymbol("."))
+            {
+                names.Add(name + "." + Identifier());
+            }
+            else if (_recordFields.TryGetValue(name, out var fields))
+            {
+                names.AddRange(fields.Select(f => name + "." + f.Name));
+            }
+            else
+            {
+                // A record without declared fields takes the columns of the row it receives.
+                names.Add(name + ".*");
+            }
         }
         while (AcceptSymbol(","));
         return names;
@@ -201,7 +128,8 @@ internal sealed partial class Parser
     {
         if (IsWord("DECLARE"))
         {
-            return Peek(1).Kind == TokenKind.Word && !IsWord("CURSOR", 2) && !IsWord("GLOBAL", 1);
+            // A block may declare a cursor first; without BEGIN that is a statement of its own.
+            return Peek(1).Kind == TokenKind.Word && !IsWord("GLOBAL", 1) && (!IsWord("CURSOR", 2) || (!IsTransactSql && HasBegin));
         }
 
         if (!IsWord("BEGIN") || Peek(1).Kind == TokenKind.End || IsSymbol(";", 1))
@@ -217,6 +145,12 @@ internal sealed partial class Parser
     private Statement Block()
     {
         var statements = new List<Statement>();
+        // PL/pgSQL's FOUND is false until a statement of the outermost block sets it.
+        if (IsPostgresFamily && _variables.Add("found"))
+        {
+            statements.Add(new DeclareStmt([("found", "boolean", new Literal(0L))]));
+        }
+
         if (AcceptWord("DECLARE"))
         {
             while (!IsWord("BEGIN"))
@@ -235,10 +169,10 @@ internal sealed partial class Parser
             var handlers = new List<(IReadOnlyList<string> Conditions, IReadOnlyList<Statement> Body)>();
             while (AcceptWord("WHEN"))
             {
-                var conditions = new List<string> { Identifier() };
+                var conditions = new List<string> { Condition() };
                 while (AcceptWord("OR"))
                 {
-                    conditions.Add(Identifier());
+                    conditions.Add(Condition());
                 }
 
                 ExpectWord("THEN");
@@ -290,12 +224,13 @@ internal sealed partial class Parser
             }
 
             RemoveBulkCollect();
-            var statement = IsBareCall() ? Exec(keyword: false) : Statement();
+            var statement = IsBareCall() ? PackageCall(Exec(keyword: false)) : Statement();
             if (_intoVariables is { } targets && statement is QueryStmt query)
             {
-                statement = new SelectIntoStmt(targets, query) { Bulk = _bulk };
+                statement = new SelectIntoStmt(targets, query) { Bulk = _bulk, Strict = _intoStrict };
                 _intoVariables = null;
                 _bulk = false;
+                _intoStrict = false;
             }
 
             statements.Add(statement);
@@ -322,32 +257,21 @@ internal sealed partial class Parser
             return new HandlerStmt(Statement());
         }
 
-        // TYPE name IS TABLE OF type [INDEX BY type], or VARRAY(n) OF type.
         if (IsWord("TYPE") && IsWord("IS", 2))
         {
-            _index++;
-            _collectionTypes.Add(Advance().Text);
-            _index++;
-            if (!(IsWord("TABLE") || IsWord("VARRAY")))
-            {
-                throw NotSupported("Only TABLE OF and VARRAY types can be declared in a block.");
-            }
-
-            while (Peek().Kind != TokenKind.End && !IsSymbol(";"))
-            {
-                _index++;
-            }
-
+            DeclareType();
             return new NoOpStmt("TYPE");
         }
 
-        // Oracle: CURSOR name IS query.
+        if (IsWord("PRAGMA"))
+        {
+            throw NotSupported("PRAGMA is not supported.");
+        }
+
+        // Oracle: CURSOR name [(parameters)] IS query.
         if (AcceptWord("CURSOR"))
         {
-            var cursor = Identifier();
-            _ = AcceptWord("IS") || AcceptWord("FOR");
-            _cursors.Add(cursor);
-            return new DeclareCursorStmt(cursor, Query());
+            return CursorBody(Identifier(), scroll: null);
         }
 
         var names = new List<string> { Advance().Text };
@@ -356,11 +280,34 @@ internal sealed partial class Parser
             names.Add(Advance().Text);
         }
 
-        if (AcceptWord("CURSOR"))
+        if (CursorWordAhead(0))
         {
-            _ = AcceptWord("FOR") || AcceptWord("IS");
+            return CursorDeclaration(names[0]);
+        }
+
+        if (AcceptWord("EXCEPTION"))
+        {
+            _exceptions.UnionWith(names);
+            return new NoOpStmt("EXCEPTION");
+        }
+
+        if (_cursorTypes.Contains(Peek().Text))
+        {
+            _index++;
             _cursors.Add(names[0]);
-            return new DeclareCursorStmt(names[0], Query());
+            return new DeclareCursorStmt(names[0], null);
+        }
+
+        if (_recordTypes.TryGetValue(Peek().Text, out var recordFields))
+        {
+            _index++;
+            return DeclareRecord(names, recordFields, null);
+        }
+
+        if (ObjectType(Peek().Text) is { } objectType)
+        {
+            _index++;
+            return DeclareRecord(names, objectType.Fields, objectType);
         }
 
         var type = new System.Text.StringBuilder();
@@ -379,9 +326,21 @@ internal sealed partial class Parser
         var assigned = AcceptSymbol(":");
         var value = AcceptSymbol("=") || AcceptWord("DEFAULT") ? Expression() : assigned ? throw Error("Expected := value") : null;
         DeclareVariables(names);
-        if (_collectionTypes.Contains(type.ToString().Trim()))
+        var typeName = type.ToString().Trim();
+        if (_collectionTypes.Contains(typeName))
         {
             _collections.UnionWith(names);
+            if (_mapTypes.Contains(typeName))
+            {
+                _maps.UnionWith(names);
+                value ??= new Call("COLLECTION_MAP", [], false, false);
+            }
+        }
+
+        if (typeName.Equals("record", StringComparison.OrdinalIgnoreCase) || typeName.EndsWith("% ROWTYPE", StringComparison.OrdinalIgnoreCase))
+        {
+            _records.UnionWith(names);
+            _declaredRecords.UnionWith(names);
         }
 
         return new DeclareStmt(names.Select(n => (n, type.ToString().Trim(), value)).ToList());
@@ -431,6 +390,20 @@ internal sealed partial class Parser
         var name = Advance().Text;
         ExpectWord("IN");
         var reverse = AcceptWord("REVERSE");
+        if (_cursors.Contains(Peek().Text) && (IsWord("LOOP", 1) || IsSymbol("(", 1)))
+        {
+            var cursor = CursorName();
+            var args = new List<Expr>();
+            if (AcceptSymbol("("))
+            {
+                args = ExpressionList();
+                ExpectSymbol(")");
+            }
+
+            _records.Add(name);
+            return new ForCursorStmt(name, cursor, args, LoopBody());
+        }
+
         if (StartsQuery() || (IsSymbol("(") && StartsQuery(1)))
         {
             var query = Query();
@@ -483,7 +456,7 @@ internal sealed partial class Parser
         Expr? count = null;
         if (AcceptSymbol("("))
         {
-            if (method == "DELETE")
+            if (method == "DELETE" && !_maps.Contains(name))
             {
                 throw NotSupported("Deleting single collection elements is not supported.");
             }
@@ -492,9 +465,10 @@ internal sealed partial class Parser
             ExpectSymbol(")");
         }
 
-        return new SetVariableStmt(name, method == "DELETE"
-            ? new Call("COLLECTION_NEW", [], false, false)
-            : new Call("COLLECTION_" + method, [current, count ?? new Literal(1L)], false, false));
+        return new SetVariableStmt(name, method != "DELETE"
+            ? new Call("COLLECTION_" + method, [current, count ?? new Literal(1L)], false, false)
+            : count is not null ? new Call("COLLECTION_DELETE", [current, count], false, false)
+            : new Call(_maps.Contains(name) ? "COLLECTION_MAP" : "COLLECTION_NEW", [], false, false));
     }
 
     private Statement? PlStatement()
@@ -502,6 +476,11 @@ internal sealed partial class Parser
         if (CollectionStatement() is { } changed)
         {
             return changed;
+        }
+
+        if (RecordAssignment() is { } assignment)
+        {
+            return assignment;
         }
 
         if (Peek().Kind == TokenKind.Word && _packageVariables.TryGetValue(Peek().Text, out var shared) && !_variables.Contains(Peek().Text)
@@ -536,6 +515,11 @@ internal sealed partial class Parser
 
             _ = AcceptSymbol(":");
             ExpectSymbol("=");
+            if (field is not null && _declaredRecords.Contains(target))
+            {
+                return new SetVariableStmt(target + "." + field, Expression());
+            }
+
             return field is null ? new SetVariableStmt(target, Expression()) : new SetRowStmt(field, Expression());
         }
 
@@ -621,18 +605,20 @@ internal sealed partial class Parser
         if (IsWord("OPEN") || IsWord("CLOSE") || IsWord("DEALLOCATE"))
         {
             var kind = Advance().Text.ToUpperInvariant();
-            return new CursorStmt(kind, Advance().Text);
-        }
+            _ = AcceptWord("GLOBAL") || AcceptWord("LOCAL");
+            var cursor = new CursorStmt(kind, CursorName());
+            if (kind != "OPEN")
+            {
+                return cursor;
+            }
 
-        if (AcceptWord("FETCH"))
-        {
-            _ = AcceptWord("NEXT");
-            _ = AcceptWord("FROM");
-            var cursor = Advance().Text;
-            ExpectWord("INTO");
-            var (targets, bulk) = (VariableList(), _bulk);
-            _bulk = false;
-            return new FetchStmt(cursor, targets) { Bulk = bulk };
+            if (AcceptSymbol("("))
+            {
+                cursor = cursor with { Args = ExpressionList() };
+                ExpectSymbol(")");
+            }
+
+            return AcceptWord("FOR") ? cursor with { Query = Query() } : cursor;
         }
 
         if (AcceptWord("RAISE_APPLICATION_ERROR"))
@@ -652,8 +638,14 @@ internal sealed partial class Parser
     private Statement Raise()
     {
         var quiet = AcceptWord("NOTICE") || AcceptWord("WARNING") || AcceptWord("INFO") || AcceptWord("LOG") || AcceptWord("DEBUG");
-        _ = !quiet && AcceptWord("EXCEPTION");
+        var explicitError = !quiet && AcceptWord("EXCEPTION");
+        if (!quiet && IsWord("SQLSTATE") && Peek(1).Kind == TokenKind.String)
+        {
+            var state = Condition();
+            return new RaiseStmt(new Literal(state)) { Condition = state };
+        }
         Expr? message = null;
+        string? condition = explicitError ? "raise_exception" : null;
         if (Peek().Kind == TokenKind.String)
         {
             var parts = Advance().Text.Split('%');
@@ -666,10 +658,37 @@ internal sealed partial class Parser
         }
         else if (Peek().Kind == TokenKind.Word)
         {
-            message = new Literal(Advance().Text);
+            var name = Advance().Text;
+            message = new Literal(name);
+            condition = _exceptions.Contains(name) ? "user:" + name : name;
         }
 
-        return quiet ? new NoOpStmt("RAISE") : new RaiseStmt(message);
+        return quiet ? new NoOpStmt("RAISE") : new RaiseStmt(message) { Condition = condition };
+    }
+
+    /// <summary>One condition of WHEN or RAISE: a name, a declared exception, or SQLSTATE 'code'.</summary>
+    private string Condition()
+    {
+        if (IsWord("SQLSTATE") && Peek(1).Kind == TokenKind.String)
+        {
+            _index++;
+            return "SQLSTATE:" + Advance().Text;
+        }
+
+        var name = Identifier();
+        return _exceptions.Contains(name) ? "user:" + name : name;
+    }
+
+    /// <summary>A bare call of a member of the package being read is a call of package.member.</summary>
+    private ExecStmt PackageCall(ExecStmt call)
+    {
+        if (!_members.TryGetValue(call.Name, out var qualified))
+        {
+            return call;
+        }
+
+        _usedMember = true;
+        return call with { Name = qualified };
     }
 
     /// <summary>

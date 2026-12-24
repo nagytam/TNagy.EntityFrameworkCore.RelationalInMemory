@@ -305,7 +305,11 @@ internal sealed record LikeClause(string Source, int Position, bool Defaults, bo
 internal sealed record CreateIndexStmt(IndexDef Definition, string Table, bool IfNotExists) : Statement;
 
 /// <summary>DROP TABLE [IF EXISTS] name.</summary>
-internal sealed record DropTableStmt(string Table, bool IfExists) : Statement;
+internal sealed record DropTableStmt(string Table, bool IfExists) : Statement
+{
+    /// <summary>Oracle's PURGE: the table does not go to the recycle bin.</summary>
+    public bool Purge { get; init; }
+}
 
 /// <summary>DROP INDEX [IF EXISTS] name.</summary>
 internal sealed record SummarizeStmt(string Table) : QueryStmt;
@@ -542,7 +546,16 @@ internal sealed record CreateFtsStmt(CreateTableStmt Table, FtsDef Definition) :
 internal sealed record AppendOnlyStmt(string Table, string Sql) : Statement;
 
 /// <summary>The variables of a package body, and an assignment to one of them.</summary>
-internal sealed record PackageVariablesStmt(string Package, IReadOnlyList<(string Name, Expr? Default)> Variables) : Statement;
+internal sealed record PackageVariablesStmt(string Package, IReadOnlyList<(string Name, Expr? Default)> Variables) : Statement
+{
+    public PackageSymbols? Symbols { get; init; }
+
+    public IReadOnlyList<string> Members { get; init; } = [];
+
+    public IReadOnlyList<Statement> Init { get; init; } = [];
+
+    public bool NeedsContext { get; init; }
+}
 
 internal sealed record PackageSetStmt(string Name, Expr Value) : Statement;
 
@@ -578,14 +591,45 @@ internal sealed record SetSettingStmt(string Name, Expr Value, bool Local) : Sta
 
 internal sealed record LabelStmt(string Label, Statement Loop) : Statement;
 
-internal sealed record DeclareCursorStmt(string Name, QueryStmt Query) : Statement;
+internal sealed record DeclareCursorStmt(string Name, QueryStmt? Query) : Statement
+{
+    public IReadOnlyList<string> Parameters { get; init; } = [];
+
+    /// <summary>SCROLL or NO SCROLL; null is the dialect's default.</summary>
+    public bool? Scroll { get; init; }
+
+    /// <summary>WITH HOLD: the cursor outlives its transaction.</summary>
+    public bool Hold { get; init; }
+
+    /// <summary>PostgreSQL's top-level DECLARE, which also opens the cursor.</summary>
+    public bool Open { get; init; }
+}
 
 /// <summary>OPEN, CLOSE or DEALLOCATE of a cursor.</summary>
-internal sealed record CursorStmt(string Kind, string Name) : Statement;
+internal sealed record CursorStmt(string Kind, string Name) : Statement
+{
+    public IReadOnlyList<Expr> Args { get; init; } = [];
+
+    /// <summary>OPEN name FOR query.</summary>
+    public QueryStmt? Query { get; init; }
+}
 
 internal sealed record FetchStmt(string Cursor, IReadOnlyList<string> Into) : Statement
 {
     public bool Bulk { get; init; }
+
+    public string Direction { get; init; } = "NEXT";
+
+    /// <summary>The position of ABSOLUTE and RELATIVE, or the rows of FORWARD and BACKWARD; null is one.</summary>
+    public Expr? Count { get; init; }
+
+    public bool All { get; init; }
+
+    /// <summary>MOVE: positions the cursor and returns nothing.</summary>
+    public bool Move { get; init; }
+
+    /// <summary>PL/SQL's BULK COLLECT ... LIMIT.</summary>
+    public Expr? Limit { get; init; }
 }
 
 /// <summary>MySQL's DECLARE CONTINUE HANDLER FOR NOT FOUND statement.</summary>
@@ -596,10 +640,17 @@ internal sealed record SelectIntoStmt(IReadOnlyList<string> Names, QueryStmt Que
 {
     /// <summary>BULK COLLECT INTO: each variable receives a collection of all the values of its column.</summary>
     public bool Bulk { get; init; }
+
+    /// <summary>PL/pgSQL's INTO STRICT: the query must return exactly one row.</summary>
+    public bool Strict { get; init; }
 }
 
 /// <summary>THROW, RAISERROR or SIGNAL: the statement fails with the message.</summary>
-internal sealed record RaiseStmt(Expr? Message) : Statement;
+internal sealed record RaiseStmt(Expr? Message) : Statement
+{
+    /// <summary>The exception condition raised, such as division_by_zero or a declared exception.</summary>
+    public string? Condition { get; init; }
+}
 
 /// <summary>CREATE [OR REPLACE] TRIGGER, with the parsed definition.</summary>
 internal sealed record CreateTriggerStmt(TriggerDef Definition, bool OrReplace) : Statement;

@@ -125,7 +125,7 @@ internal static class Ddl
     };
 
     /// <summary>The storage kind of an affinity, used when a column was declared without a type.</summary>
-    private static StoreKind StoreKindOf(ColumnAffinity affinity) => affinity switch
+    internal static StoreKind StoreKindOf(ColumnAffinity affinity) => affinity switch
     {
         ColumnAffinity.Integer => StoreKind.Int64,
         ColumnAffinity.Real => StoreKind.Double,

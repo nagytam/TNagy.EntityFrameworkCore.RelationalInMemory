@@ -29,12 +29,25 @@ internal sealed partial class Executor
             case "COLLECTION_NEW":
                 result = args;
                 return true;
+            case "COLLECTION_MAP":
+                result = System.Collections.Immutable.ImmutableSortedDictionary.Create<string, object?>(StringComparer.Ordinal);
+                return true;
+            case "COLLECTION_NEXT" or "COLLECTION_PRIOR" or "COLLECTION_DELETE":
+                result = Collection(name.ToUpperInvariant(), args);
+                return true;
+            case "CURSOR_ATTR":
+                result = CursorAttribute((string)args[0]!, (string)args[1]!);
+                return true;
+            case "PG_NOTIFY" when args.Length == 2 && DialectScope.Current == RelationalInMemoryCompatibility.PostgreSql:
+                Signalled(new Signal("NOTIFY", Convert.ToString(args[0])!, Convert.ToString(args[1]) ?? ""));
+                result = null;
+                return true;
             case "COLLECTION_AT" or "COLLECTION_COUNT" or "COLLECTION_FIRST" or "COLLECTION_LAST" or "COLLECTION_SET" or "COLLECTION_EXTEND"
                 or "COLLECTION_TRIM" or "COLLECTION_EXISTS":
                 result = Collection(name.ToUpperInvariant(), args);
                 return true;
             case "@@FETCH_STATUS":
-                result = _parameters.TryGetValue("@@fetch_status", out var status) ? status : -1L;
+                result = ConnectionState?.FetchStatus ?? -1L;
                 return true;
             case "@@ROWCOUNT":
                 result = ConnectionState?.Changes ?? 0L;
@@ -55,6 +68,8 @@ internal sealed partial class Executor
         {
             return false;
         }
+
+        EnsurePackageOf(function.Name);
 
         if (function.Defaults is { } defaults && args.Length < function.Parameters.Count && defaults.Skip(args.Length).All(d => d is not null))
         {
@@ -116,7 +131,24 @@ internal sealed partial class Executor
     /// <summary>A PL/SQL collection is an array of values, numbered from 1.</summary>
     private static object? Collection(string name, object?[] args)
     {
+        if (args[0] is System.Collections.Immutable.ImmutableSortedDictionary<string, object?> map)
+        {
+            return Map(name, map, args);
+        }
+
         var items = args[0] as object?[] ?? [];
+        if (name is "COLLECTION_NEXT" or "COLLECTION_PRIOR")
+        {
+            var next = Convert.ToInt64(args[1], System.Globalization.CultureInfo.InvariantCulture) + (name == "COLLECTION_NEXT" ? 1 : -1);
+            next = name == "COLLECTION_NEXT" ? Math.Max(next, 1) : Math.Min(next, items.Length);
+            return next >= 1 && next <= items.Length ? next : null;
+        }
+
+        if (name == "COLLECTION_DELETE")
+        {
+            throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotSupported, "Deleting single collection elements is not supported.");
+        }
+
         if (name == "COLLECTION_COUNT")
         {
             return (long)items.Length;
@@ -147,7 +179,7 @@ internal sealed partial class Executor
             var at = Convert.ToInt64(args[1], System.Globalization.CultureInfo.InvariantCulture);
             if (at < 1 || at > items.Length)
             {
-                throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotFound, $"Collection has no element {at}.");
+                throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotFound, $"Collection has no element {at}.") { Condition = "subscript_beyond_count" };
             }
 
             var copy = items.ToArray();
@@ -163,7 +195,7 @@ internal sealed partial class Executor
         var index = Convert.ToInt64(args[1], System.Globalization.CultureInfo.InvariantCulture);
         return index >= 1 && index <= items.Length
             ? items[index - 1]
-            : throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotFound, $"Collection has no element {index}.");
+            : throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotFound, $"Collection has no element {index}.") { Condition = "subscript_beyond_count" };
     }
 
     /// <summary>The rows of a set-returning function.</summary>
@@ -495,7 +527,13 @@ internal sealed partial class Executor
 
     private QueryResult DefinePackage(PackageVariablesStmt s)
     {
-        _catalog.SetObject("package:" + s.Package, s.Variables.Count == 0 ? null : new PackageDef(s.Package, s.Variables, _catalog.NextOrdinal()));
+        _catalog.SetObject("package:" + s.Package, new PackageDef(s.Package, s.Variables, _catalog.NextOrdinal())
+        {
+            Symbols = s.Symbols,
+            Members = s.Members,
+            Init = s.Init,
+            NeedsContext = s.NeedsContext,
+        });
         return QueryResult.Empty();
     }
 
@@ -503,6 +541,7 @@ internal sealed partial class Executor
     private (Dictionary<string, object?> Values, string Key, Expr? Default) PackageSlot(string name)
     {
         var dot = name.LastIndexOf('.');
+        EnsureInitialised(name[..dot]);
         var package = _catalog.FindObject("package:" + name[..dot]) as PackageDef
             ?? throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotFound, $"No package variable {name}.");
         var variable = package.Variables.First(v => v.Name.Equals(name[(dot + 1)..], StringComparison.OrdinalIgnoreCase));
