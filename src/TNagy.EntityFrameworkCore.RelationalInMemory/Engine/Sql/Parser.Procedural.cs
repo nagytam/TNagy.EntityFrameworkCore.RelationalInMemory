@@ -169,7 +169,7 @@ internal sealed partial class Parser
 
         if (AcceptWord("RETURN"))
         {
-            if (Peek().Kind == TokenKind.End || IsSymbol(";") || IsWord("END"))
+            if (Peek().Kind == TokenKind.End || IsSymbol(";") || IsWord("END") || StartsNextBatchStatement())
             {
                 return new FlowStmt("RETURN");
             }

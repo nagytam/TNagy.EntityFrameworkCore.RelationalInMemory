@@ -4,7 +4,7 @@ using System.Text;
 namespace TNagy.EntityFrameworkCore.RelationalInMemory.Engine.Sql;
 
 /// <summary>Formatting and parsing functions: TO_CHAR, TO_DATE, TO_NUMBER, FORMAT, CONVERT styles, CHOOSE and AT TIME ZONE.</summary>
-internal static class FormatFunctions
+internal static partial class FormatFunctions
 {
     /// <summary>PostgreSQL's age: the calendar difference in years, months, days and time, written as it prints it.</summary>
     private static string Age(object?[] args)
@@ -80,6 +80,12 @@ internal static class FormatFunctions
                 }
 
                 result = number == Math.Floor(number) && number is >= long.MinValue and <= long.MaxValue ? (long)number : (object)(double)number;
+                return true;
+
+            // PostgreSQL's format() is printf-like; the .NET-style FORMAT below is SQL Server's.
+            case "FORMAT" when dialect is RelationalInMemoryCompatibility.PostgreSql or RelationalInMemoryCompatibility.CockroachDb:
+                Arity(name, args, 1, int.MaxValue);
+                result = args[0] is null ? null : PostgreSqlFormat(ScalarFunctions.S(args[0]), args);
                 return true;
 
             case "FORMAT":

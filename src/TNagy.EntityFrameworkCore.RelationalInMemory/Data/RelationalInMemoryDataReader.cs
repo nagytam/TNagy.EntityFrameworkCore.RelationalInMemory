@@ -8,15 +8,25 @@ namespace TNagy.EntityFrameworkCore.RelationalInMemory.Data;
 /// <summary>Reads the rows of a query result.</summary>
 public sealed class RelationalInMemoryDataReader : DbDataReader
 {
-    private readonly QueryResult _result;
-    private readonly Dictionary<string, int> _ordinals;
+    private readonly long _rowsAffected;
+    private readonly Queue<QueryResult> _following;
+    private readonly Dictionary<string, int> _ordinals = new(StringComparer.OrdinalIgnoreCase);
+    private QueryResult _result;
     private int _position = -1;
     private bool _closed;
 
     internal RelationalInMemoryDataReader(QueryResult result)
     {
+        _rowsAffected = result.RowsAffected;
+        _following = new Queue<QueryResult>(result.Following ?? []);
         _result = result;
-        _ordinals = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        MapOrdinals();
+    }
+
+    private void MapOrdinals()
+    {
+        var result = _result;
+        _ordinals.Clear();
         for (var i = 0; i < result.Columns.Length; i++)
         {
             _ordinals.TryAdd(result.Columns[i], i);
@@ -36,7 +46,7 @@ public sealed class RelationalInMemoryDataReader : DbDataReader
     public override bool IsClosed => _closed;
 
     /// <inheritdoc />
-    public override int RecordsAffected => (int)_result.RowsAffected;
+    public override int RecordsAffected => (int)Math.Min(_rowsAffected, int.MaxValue);
 
     /// <inheritdoc />
     public override object this[int ordinal] => GetValue(ordinal);
@@ -57,7 +67,20 @@ public sealed class RelationalInMemoryDataReader : DbDataReader
     }
 
     /// <inheritdoc />
-    public override bool NextResult() => false;
+    public override bool NextResult()
+    {
+        if (_closed || !_following.TryDequeue(out var next))
+        {
+            // As ADO.NET providers do, moving past the last result set leaves no rows to read.
+            _position = _result.Rows.Count;
+            return false;
+        }
+
+        _result = next;
+        _position = -1;
+        MapOrdinals();
+        return true;
+    }
 
     /// <inheritdoc />
     public override void Close() => _closed = true;

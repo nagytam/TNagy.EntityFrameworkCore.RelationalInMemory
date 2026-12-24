@@ -6,7 +6,7 @@ namespace TNagy.EntityFrameworkCore.RelationalInMemory.Engine;
 /// <summary>
 /// One connection's view of a database: its transaction, savepoints and settings.
 /// </summary>
-internal sealed class InMemorySession : IDisposable
+internal sealed partial class InMemorySession : IDisposable
 {
     private readonly InMemoryDatabase _database;
     private readonly RelationalInMemoryCompatibility _compatibility;
@@ -27,15 +27,13 @@ internal sealed class InMemorySession : IDisposable
 
     public bool InTransaction => _transaction is not null;
 
-    /// <summary>Parses and runs one statement with the given parameters (names without a prefix).</summary>
+    /// <summary>Parses and runs the statements of one command with the given parameters (names without a prefix).</summary>
     public QueryResult Execute(string sql, IReadOnlyDictionary<string, object?> parameters)
     {
         using var dialect = DialectScope.Enter(_compatibility, _clock);
         try
         {
-            var result = ExecuteStatement(sql, parameters);
-            _sqliteState.StatementEnded(result);
-            return result;
+            return ExecuteCommand(sql, parameters);
         }
         catch (RelationalInMemoryException exception)
         {
@@ -45,10 +43,8 @@ internal sealed class InMemorySession : IDisposable
         }
     }
 
-    private QueryResult ExecuteStatement(string sql, IReadOnlyDictionary<string, object?> parameters)
+    private QueryResult ExecuteStatement(Statement statement, IReadOnlyDictionary<string, object?> parameters)
     {
-        var statement = Parser.ParseStatement(sql, _compatibility, name => ReadCatalog().FindObject("type:" + name) as UserTypeDef,
-            find: key => ReadCatalog().FindObject(key));
         switch (statement)
         {
             case TransactionStmt transaction:
@@ -84,6 +80,11 @@ internal sealed class InMemorySession : IDisposable
             case QueryStmt query when LockingOf(query) is { } locking:
                 LockRows(locking);
                 return new Executor(WithTemps(ReadCatalog()), parameters, ForeignKeys) { ConnectionState = _sqliteState }.Run(statement);
+
+            // A variable lives only in the command, so setting one writes nothing and takes no lock.
+            case DeclareStmt or SetVariableStmt or AssignSelectStmt:
+                var assigned = new Executor(WithTemps(ReadCatalog()), parameters, ForeignKeys) { ConnectionState = _sqliteState }.Run(statement);
+                return new QueryResult(assigned.Columns, assigned.Rows, assigned.RowsAffected) { Outputs = new Dictionary<string, object?>(parameters, StringComparer.OrdinalIgnoreCase) };
 
             case QueryStmt or PragmaStmt:
                 return new Executor(WithTemps(ReadCatalog()), parameters, ForeignKeys) { ConnectionState = _sqliteState }.Run(statement);
@@ -499,7 +500,9 @@ internal sealed class InMemorySession : IDisposable
         {
             EnsureWriter(transaction);
             var working = WithTemps(transaction.Working!.Clone());
-            var result = new Executor(working, parameters, ForeignKeys) { ConnectionState = _sqliteState, DeferForeignKeys = true }.Run(statement);
+            var executor = new Executor(working, parameters, ForeignKeys) { ConnectionState = _sqliteState, DeferForeignKeys = !transaction.ImmediateForeignKeys };
+            var result = executor.Run(statement);
+            _returned = executor.RanReturn;
             RecordChanges(statement, result);
             KeepTemps(working, transaction.Working!);
             transaction.Working = working;
@@ -513,7 +516,9 @@ internal sealed class InMemorySession : IDisposable
         {
             var baseCatalog = _database.Committed;
             var working = WithTemps(baseCatalog.Clone());
-            var result = new Executor(working, parameters, ForeignKeys) { ConnectionState = _sqliteState }.Run(statement);
+            var executor = new Executor(working, parameters, ForeignKeys) { ConnectionState = _sqliteState };
+            var result = executor.Run(statement);
+            _returned = executor.RanReturn;
             RecordChanges(statement, result);
             KeepTemps(working, baseCatalog);
             // Outside a transaction every statement commits by itself.
@@ -674,6 +679,9 @@ internal sealed class InMemorySession : IDisposable
         }
 
         public long Id { get; }
+
+        /// <summary>True for the transaction around a PostgreSQL batch, whose statements check foreign keys as they run.</summary>
+        public bool ImmediateForeignKeys { get; set; }
 
         public DateTimeOffset StartedAt { get; }
 
