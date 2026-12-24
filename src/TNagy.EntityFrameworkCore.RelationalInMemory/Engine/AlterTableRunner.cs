@@ -38,6 +38,7 @@ internal sealed class AlterTableRunner
                 case DropColumnAction drop: DropColumn(table, drop); break;
                 case RenameColumnAction rename: RenameColumn(table, rename); break;
                 case RenameTableAction rename: table = RenameTable(table, rename.To); break;
+                case SetNotNullAction { KeepPrimaryKey: true, NotNull: false } notNull when InPrimaryKey(table, notNull.Column): break;
                 case SetNotNullAction notNull: SetNotNull(table, notNull); break;
                 case SetDefaultAction setDefault: SetDefault(table, setDefault); break;
                 case SetTypeAction setType: SetType(table, setType); break;
@@ -50,6 +51,10 @@ internal sealed class AlterTableRunner
                 case AddPrimaryKeyAction primaryKey: AddPrimaryKey(table, primaryKey.Columns); break;
                 case DropConstraintAction drop: DropConstraint(table, drop); break;
                 case DropPrimaryKeyAction: DropPrimaryKey(table); break;
+                case ColumnIdentityAction identity: SetColumnIdentity(table, identity); break;
+                case RestartIdentityAction restart: _catalog.GetForWrite(table).ReplaceSequence(restart.Next - 1); break;
+                case RenameConstraintAction rename: RenameConstraint(table, rename); break;
+                case NoChangeAction: break;
                 default:
                     throw NotSupported("This ALTER TABLE action is not supported.");
             }
@@ -75,7 +80,16 @@ internal sealed class AlterTableRunner
 
         if (column.Autoincrement)
         {
-            throw NotSupported($"Column {column.Name} cannot be added by ALTER TABLE: identity columns are not supported.");
+            if (def.Columns.Any(c => c.Autoincrement))
+            {
+                throw NotSupported($"Table {table} already has an identity column.");
+            }
+
+            // The existing rows are numbered in the order they were inserted.
+            long next = 0;
+            Install(Rebuild(current, Define(def, columns: def.Columns.Append(column with { NotNull = true }).ToList()), row => [.. row, ++next]));
+            _catalog.GetForWrite(table).SetSequence(next);
+            return;
         }
 
         if (column.Generated is { } generated)
@@ -224,6 +238,62 @@ internal sealed class AlterTableRunner
             copy[index] = SqlValue.Coerce(copy[index], affinity, column.Name, maxLength);
             return copy;
         }));
+    }
+
+    private bool InPrimaryKey(string table, string column) =>
+        _catalog.Get(table).Def.PrimaryKey?.Any(k => Named(k, column)) == true;
+
+    private void SetColumnIdentity(string table, ColumnIdentityAction action)
+    {
+        var current = _catalog.Get(table);
+        var def = current.Def;
+        var index = def.ColumnIndex(action.Column);
+        if (index < 0)
+        {
+            throw NotFound($"No such column: {table}.{action.Column}.");
+        }
+
+        if (def.Columns[index].Autoincrement == action.Identity)
+        {
+            return;
+        }
+
+        if (action.Identity && def.Columns.Any(c => c.Autoincrement))
+        {
+            throw NotSupported($"Table {table} already has an identity column.");
+        }
+
+        var columns = def.Columns.Select((c, i) => i == index ? c with { Autoincrement = action.Identity } : c).ToList();
+        Install(current.WithDefinition(Define(def, columns: columns)));
+        if (action.Identity)
+        {
+            var highest = _catalog.Get(table).Rows.Values.Select(r => r[index] as long? ?? 0).DefaultIfEmpty().Max();
+            _catalog.GetForWrite(table).SetSequence(highest);
+        }
+    }
+
+    private void RenameConstraint(string table, RenameConstraintAction action)
+    {
+        var current = _catalog.Get(table);
+        var def = current.Def;
+        if (def.Checks.Any(c => Named(c.Name, action.From)))
+        {
+            var checks = def.Checks.Select(c => Named(c.Name, action.From) ? c with { Name = action.To } : c).ToList();
+            Install(current.WithDefinition(Define(def, checks: checks)));
+        }
+        else if (def.ForeignKeys.Any(k => Named(k.Name, action.From)))
+        {
+            var keys = def.ForeignKeys.Select(k => Named(k.Name, action.From) ? k with { Name = action.To } : k).ToList();
+            Install(current.WithDefinition(Define(def, foreignKeys: keys)));
+        }
+        else if (def.Indexes.Any(i => Named(i.Name, action.From)))
+        {
+            RenameIndex(table, new RenameIndexAction(action.From, action.To));
+        }
+        else
+        {
+            throw NotFound($"No constraint {action.From} on {table} can be renamed.");
+        }
     }
 
     // ---- table ----

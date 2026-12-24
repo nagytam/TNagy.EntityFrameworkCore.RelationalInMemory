@@ -2099,6 +2099,13 @@ internal sealed partial class Parser
     private CreateTableStmt CreateTable(bool ifNotExists)
     {
         var parts = new TableParts(Identifier());
+        // MySQL: CREATE TABLE name LIKE other.
+        if (AcceptWord("LIKE"))
+        {
+            return new CreateTableStmt(new TableDef(parts.Name, [], null, [], [], []), ifNotExists) { Like = [Like(0)] };
+        }
+
+        var likes = new List<LikeClause>();
         ExpectSymbol("(");
 
         do
@@ -2109,7 +2116,11 @@ internal sealed partial class Parser
                 constraintName = Identifier();
             }
 
-            if (AcceptWord("PRIMARY"))
+            if (AcceptWord("LIKE"))
+            {
+                likes.Add(Like(parts.Columns.Count));
+            }
+            else if (AcceptWord("PRIMARY"))
             {
                 ExpectWord("KEY");
                 if (!TemporalKey(parts, constraintName))
@@ -2133,6 +2144,12 @@ internal sealed partial class Parser
             else if (AcceptWord("UNIQUE"))
             {
                 // MySQL: UNIQUE [KEY | INDEX] [name] (columns). A name after the keyword is the index name.
+                if (AcceptWord("NULLS"))
+                {
+                    _ = AcceptWord("NOT");
+                    ExpectWord("DISTINCT");
+                }
+
                 var keyName = AcceptIndexKeyword() ? OptionalIndexName() : null;
                 if (!TemporalKey(parts, constraintName ?? keyName))
                 {
@@ -2178,6 +2195,7 @@ internal sealed partial class Parser
             {
                 ColumnDefinition(parts);
             }
+            SkipConstraintTiming();
         }
         while (AcceptSymbol(","));
 
@@ -2193,13 +2211,15 @@ internal sealed partial class Parser
             }
         }
 
+        SkipStorageOptions();
         var versioning = SystemVersioningClause(parts);
         SkipTableOptions();
+        SkipStorageOptions();
         var definition = new TableDef(parts.Name, parts.Columns, parts.PrimaryKey, parts.ForeignKeys, parts.Checks, parts.Indexes)
         {
             Versioning = versioning,
         };
-        return new CreateTableStmt(definition, ifNotExists);
+        return new CreateTableStmt(definition, ifNotExists) { Like = likes };
     }
 
     /// <summary>
@@ -2883,15 +2903,22 @@ internal sealed partial class Parser
         }
 
         ExpectWord("TABLE");
-        var table = Identifier();
+        var ifExists = AcceptIfExists();
+        _ = AcceptWord("ONLY");
+        var table = ObjectName();
         var actions = new List<AlterAction>();
         do
         {
-            AlterActions(table, actions);
-        }
-        while (AcceptSymbol(","));
+            if (!FurtherAlterAction(table, actions))
+            {
+                AlterActions(table, actions);
+            }
 
-        return new AlterTableStmt(table, actions);
+            SkipConstraintTiming();
+        }
+        while (AcceptSymbol(",") || IsWord("ADD") || IsWord("CHECK"));
+
+        return new AlterTableStmt(table, actions) { IfExists = ifExists };
     }
 
     /// <summary>One action of ALTER TABLE. A column definition may carry inline constraints, which become actions too.</summary>
@@ -2899,39 +2926,24 @@ internal sealed partial class Parser
     {
         if (AcceptWord("ADD"))
         {
-            if (AcceptWord("CONSTRAINT"))
+            // Oracle: ADD (column, ...). Otherwise the list may go on without repeating ADD.
+            if (AcceptSymbol("("))
             {
-                var name = Identifier();
-                actions.Add(ConstraintAction(table, name));
+                do
+                {
+                    AddItem(table, actions);
+                }
+                while (AcceptSymbol(","));
+                ExpectSymbol(")");
                 return;
             }
 
-            if (IsWord("PRIMARY") || IsWord("FOREIGN") || IsWord("UNIQUE") || IsWord("CHECK") || IsWord("EXCLUDE"))
+            do
             {
-                actions.Add(ConstraintAction(table, null));
-                return;
+                AddItem(table, actions);
+                SkipConstraintTiming();
             }
-
-            // MySQL: ADD INDEX | KEY [name] (columns).
-            if (AcceptIndexKeyword())
-            {
-                actions.Add(new AddIndexAction(KeyedIndex(table, unique: false)));
-                return;
-            }
-
-            AcceptWord("COLUMN");
-            var ifNotExists = AcceptIfNotExists();
-            var parts = new TableParts(table);
-            ColumnDefinition(parts);
-            actions.Add(new AddColumnAction(parts.Columns[0], ifNotExists));
-            actions.AddRange(parts.ForeignKeys.Select(fk => (AlterAction)new AddForeignKeyAction(fk)));
-            actions.AddRange(parts.Indexes.Select(index => (AlterAction)new AddUniqueAction(index)));
-            actions.AddRange(parts.Checks.Select(check => (AlterAction)new AddCheckAction(check)));
-            if (parts.PrimaryKey is { } primaryKey)
-            {
-                actions.Add(new AddPrimaryKeyAction(primaryKey));
-            }
-
+            while (AcceptListItem());
             return;
         }
 
@@ -2951,6 +2963,14 @@ internal sealed partial class Parser
                 return;
             }
 
+            // MySQL: DROP FOREIGN KEY name and DROP CHECK name.
+            if ((IsWord("FOREIGN") && IsWord("KEY", 1)) || IsWord("CHECK"))
+            {
+                _index += IsWord("CHECK") ? 1 : 2;
+                actions.Add(new DropConstraintAction(Identifier(), false));
+                return;
+            }
+
             // MySQL: DROP INDEX | KEY name. Drops a plain or a unique index.
             if (AcceptIndexKeyword())
             {
@@ -2959,12 +2979,22 @@ internal sealed partial class Parser
                 return;
             }
 
-            AcceptWord("COLUMN");
-            var ifColumnExists = AcceptIfExists();
-            var column = Identifier();
-            AcceptWord("CASCADE");
-            AcceptWord("RESTRICT");
-            actions.Add(new DropColumnAction(column, ifColumnExists));
+            _ = AcceptWord("COLUMN");
+            var parenthesised = AcceptSymbol("(");
+            do
+            {
+                _ = AcceptWord("COLUMN");
+                var ifColumnExists = AcceptIfExists();
+                var column = Identifier();
+                _ = AcceptWord("CASCADE") || AcceptWord("RESTRICT");
+                actions.Add(new DropColumnAction(column, ifColumnExists));
+            }
+            while (parenthesised ? AcceptSymbol(",") : AcceptListItem());
+            if (parenthesised)
+            {
+                ExpectSymbol(")");
+            }
+
             return;
         }
 
@@ -2985,6 +3015,14 @@ internal sealed partial class Parser
                 return;
             }
 
+            if (AcceptWord("CONSTRAINT"))
+            {
+                var constraint = Identifier();
+                ExpectWord("TO");
+                actions.Add(new RenameConstraintAction(constraint, Identifier()));
+                return;
+            }
+
             AcceptWord("COLUMN");
             var from = Identifier();
             ExpectWord("TO");
@@ -2995,7 +3033,8 @@ internal sealed partial class Parser
         if (AcceptWord("ALTER"))
         {
             AcceptWord("COLUMN");
-            actions.Add(AlterColumnAction(Identifier()));
+            var altered = Identifier();
+            actions.Add(IdentityOrStorageChange(altered) ?? AlterColumnAction(altered));
             return;
         }
 
@@ -3006,6 +3045,43 @@ internal sealed partial class Parser
     /// The change to one column: SET/DROP NOT NULL, SET/DROP DEFAULT, [SET DATA] TYPE, or the SQL Server form
     /// ALTER COLUMN name type [NULL | NOT NULL].
     /// </summary>
+    /// <summary>One column or constraint of ADD.</summary>
+    private void AddItem(string table, List<AlterAction> actions)
+    {
+        if (AcceptWord("CONSTRAINT"))
+        {
+            var name = Identifier();
+            actions.Add(ConstraintAction(table, name));
+            return;
+        }
+
+        if (IsWord("PRIMARY") || IsWord("FOREIGN") || IsWord("UNIQUE") || IsWord("CHECK") || IsWord("EXCLUDE"))
+        {
+            actions.Add(ConstraintAction(table, null));
+            return;
+        }
+
+        // MySQL: ADD INDEX | KEY [name] (columns).
+        if (AcceptIndexKeyword())
+        {
+            actions.Add(new AddIndexAction(KeyedIndex(table, unique: false)));
+            return;
+        }
+
+        AcceptWord("COLUMN");
+        var ifNotExists = AcceptIfNotExists();
+        var parts = new TableParts(table);
+        ColumnDefinition(parts);
+        actions.Add(new AddColumnAction(parts.Columns[0], ifNotExists));
+        actions.AddRange(parts.ForeignKeys.Select(fk => (AlterAction)new AddForeignKeyAction(fk)));
+        actions.AddRange(parts.Indexes.Select(index => (AlterAction)new AddUniqueAction(index)));
+        actions.AddRange(parts.Checks.Select(check => (AlterAction)new AddCheckAction(check)));
+        if (parts.PrimaryKey is { } primaryKey)
+        {
+            actions.Add(new AddPrimaryKeyAction(primaryKey));
+        }
+    }
+
     private AlterAction AlterColumnAction(string column)
     {
         if (AcceptWord("SET"))
@@ -3092,6 +3168,23 @@ internal sealed partial class Parser
     /// <summary>The constraint of ADD [CONSTRAINT name] ..., after the optional name.</summary>
     private AlterAction ConstraintAction(string table, string? name)
     {
+        // SQL Server: ADD [CONSTRAINT name] DEFAULT value FOR column.
+        if (AcceptWord("DEFAULT"))
+        {
+            var start = Peek().Start;
+            var value = Expression();
+            var text = _sql[start.._tokens[_index - 1].End];
+            ExpectWord("FOR");
+            return new SetDefaultAction(Identifier(), value, text);
+        }
+
+        // PostgreSQL: ADD CONSTRAINT name UNIQUE USING INDEX index.
+        if (name is not null && IsWord("UNIQUE") && IsWord("USING", 1) && IsWord("INDEX", 2))
+        {
+            _index += 3;
+            return new RenameIndexAction(Identifier(), name);
+        }
+
         if (IsWord("EXCLUDE"))
         {
             return new AddExclusionAction(Exclusion(name ?? $"{table}_excl", table, _index));

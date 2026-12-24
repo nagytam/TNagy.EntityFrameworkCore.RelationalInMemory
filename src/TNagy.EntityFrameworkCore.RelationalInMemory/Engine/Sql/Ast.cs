@@ -293,7 +293,13 @@ internal sealed record MergeStmt(FromSource Target, FromSource Source, Expr On, 
 internal sealed record WithWriteStmt(IReadOnlyList<CteDef> Ctes, bool Recursive, Statement Body) : Statement;
 
 /// <summary>CREATE TABLE [IF NOT EXISTS]. The definition holds the compiled check expressions.</summary>
-internal sealed record CreateTableStmt(TableDef Definition, bool IfNotExists) : Statement;
+internal sealed record CreateTableStmt(TableDef Definition, bool IfNotExists) : Statement
+{
+    public IReadOnlyList<LikeClause> Like { get; init; } = [];
+}
+
+/// <summary>LIKE another table. Position is the number of columns written before it.</summary>
+internal sealed record LikeClause(string Source, int Position, bool Defaults, bool Identity, bool Generated, bool Constraints, bool Indexes);
 
 /// <summary>CREATE [UNIQUE] INDEX [IF NOT EXISTS] name ON table (columns) [WHERE filter].</summary>
 internal sealed record CreateIndexStmt(IndexDef Definition, string Table, bool IfNotExists) : Statement;
@@ -319,7 +325,10 @@ internal sealed record CreateTempStmt(Statement Create, string Name, string OnCo
 internal sealed record RenameIndexStmt(string Name, string NewName) : Statement;
 
 /// <summary>ALTER TABLE name action [, action ...]. The actions run in order, and the statement fails as a whole if one fails.</summary>
-internal sealed record AlterTableStmt(string Table, IReadOnlyList<AlterAction> Actions) : Statement;
+internal sealed record AlterTableStmt(string Table, IReadOnlyList<AlterAction> Actions) : Statement
+{
+    public bool IfExists { get; init; }
+}
 
 /// <summary>One change of an ALTER TABLE statement.</summary>
 internal abstract record AlterAction;
@@ -340,7 +349,45 @@ internal sealed record RenameTableAction(string To) : AlterAction;
 internal sealed record RenameIndexAction(string From, string To) : AlterAction;
 
 /// <summary>ALTER COLUMN column SET NOT NULL, or DROP NOT NULL when <see cref="NotNull"/> is false.</summary>
-internal sealed record SetNotNullAction(string Column, bool NotNull) : AlterAction;
+internal sealed record SetNotNullAction(string Column, bool NotNull) : AlterAction
+{
+    /// <summary>MySQL's MODIFY leaves a primary key column NOT NULL whatever it says.</summary>
+    public bool KeepPrimaryKey { get; init; }
+}
+
+internal sealed record ColumnIdentityAction(string Column, bool Identity) : AlterAction;
+
+/// <summary>The next generated number of the table's identity column.</summary>
+internal sealed record RestartIdentityAction(long Next) : AlterAction;
+
+internal sealed record RenameConstraintAction(string From, string To) : AlterAction;
+
+internal sealed record NoChangeAction : AlterAction;
+
+internal sealed record AlterSchemaStmt(string Schema, string? RenameTo, string? Transfer) : Statement;
+
+internal sealed record AlterPolicyStmt(string Name, string Table) : Statement
+{
+    public string? NewName { get; init; }
+
+    public IReadOnlyList<string>? Roles { get; init; }
+
+    public Expr? Using { get; init; }
+
+    public string? UsingSql { get; init; }
+
+    public Expr? Check { get; init; }
+
+    public string? CheckSql { get; init; }
+}
+
+internal sealed record PredicateChange(string Verb, SecurityPredicate Predicate);
+
+internal sealed record SecurityPolicyStmt(string Name, bool Create, IReadOnlyList<PredicateChange> Changes, bool? State) : Statement;
+
+internal sealed record DropSecurityPolicyStmt(string Name, bool IfExists) : Statement;
+
+internal sealed record SessionContextStmt(Expr Key, Expr Value, Expr? ReadOnly) : Statement;
 
 /// <summary>ALTER COLUMN column SET DEFAULT expr, or DROP DEFAULT when <see cref="Default"/> is null.</summary>
 internal sealed record SetDefaultAction(string Column, Expr? Default, string? DefaultSql) : AlterAction;

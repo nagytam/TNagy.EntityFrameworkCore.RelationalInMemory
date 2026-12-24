@@ -236,6 +236,11 @@ internal sealed partial class Executor
 
     private QueryResult DropObject(DropObjectStmt s)
     {
+        if (s.Kind == "FUNCTION" && _catalog.Objects.OfType<SecurityPolicyDef>().Any(p => p.Predicates.Any(x => x.Function.Equals(s.Name, StringComparison.OrdinalIgnoreCase))))
+        {
+            throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotSupported, $"Function {s.Name} is used by a security policy.");
+        }
+
         var key = s.Kind switch
         {
             "FUNCTION" => "function:",
