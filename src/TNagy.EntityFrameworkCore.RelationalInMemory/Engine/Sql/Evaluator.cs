@@ -10,7 +10,7 @@ namespace TNagy.EntityFrameworkCore.RelationalInMemory.Engine.Sql;
 /// unqualified references, as the right side of a USING join and the excluded row of an upsert are.
 /// </summary>
 /// <summary>A column of a scope. <see cref="RowId"/> marks SQLite's rowid, which is found by name but is not part of *.</summary>
-internal sealed record ScopeColumn(string Table, string Column, string? Collation = null, bool Hidden = false, bool RowId = false);
+internal sealed record ScopeColumn(string Table, string Column, string? Collation = null, bool Hidden = false, bool RowId = false, bool ExactDecimal = false);
 
 /// <summary>The columns a row exposes, in row order.</summary>
 internal sealed class Scope
@@ -397,7 +397,12 @@ internal static class Evaluator
             case "<=":
             case ">":
             case ">=":
-                var result = Compare3(binary.Op, a, b, CollationOf(binary.Left, ctx) ?? CollationOf(binary.Right, ctx));
+                var result = Compare3(
+                    binary.Op,
+                    a,
+                    b,
+                    CollationOf(binary.Left, ctx) ?? CollationOf(binary.Right, ctx),
+                    IsExactDecimal(binary.Left, ctx) || IsExactDecimal(binary.Right, ctx));
                 return result is null ? null : Bool(result.Value);
 
             case "||":
@@ -443,15 +448,70 @@ internal static class Evaluator
         }
     }
 
+    /// <summary>
+    /// True when the expression is a column of an exact decimal type. Its values are stored as text, so the comparison
+    /// must read them as numbers (see <see cref="StoreTypes.IsExactDecimal"/>).
+    /// </summary>
+    private static bool IsExactDecimal(Expr expr, EvalContext? ctx)
+    {
+        if (ctx is null || expr is not ColumnRef column)
+        {
+            return false;
+        }
+
+        for (var current = ctx; current is not null; current = current.Outer)
+        {
+            var index = current.Scope.Resolve(column.Table, column.Column);
+            if (index >= 0)
+            {
+                return current.Scope.Columns[index].ExactDecimal;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Orders two values. When <paramref name="exactDecimal"/> is set and both read as decimal numbers, they are compared as
+    /// numbers, so '10.50' is greater than '5'. Otherwise the ordinary rules apply.
+    /// </summary>
+    private static int OrderOf(object a, object b, bool? ignoreCase, bool exactDecimal)
+    {
+        if (exactDecimal && TryAsDecimal(a, out var x) && TryAsDecimal(b, out var y))
+        {
+            return x.CompareTo(y);
+        }
+
+        return SqlValue.Compare(a, b, ignoreCase);
+    }
+
+    private static bool TryAsDecimal(object value, out decimal number)
+    {
+        switch (value)
+        {
+            case long integer:
+                number = integer;
+                return true;
+            case double real when double.IsFinite(real):
+                number = (decimal)real;
+                return true;
+            case string text:
+                return decimal.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out number);
+            default:
+                number = 0;
+                return false;
+        }
+    }
+
     /// <summary>Applies a comparison operator with SQL NULL semantics: null when either side is NULL.</summary>
-    private static bool? Compare3(string op, object? a, object? b, bool? ignoreCase = null)
+    private static bool? Compare3(string op, object? a, object? b, bool? ignoreCase = null, bool exactDecimal = false)
     {
         if (a is null || b is null)
         {
             return null;
         }
 
-        var order = SqlValue.Compare(a, b, ignoreCase);
+        var order = OrderOf(a, b, ignoreCase, exactDecimal);
         return op switch
         {
             "=" => order == 0,
@@ -598,13 +658,14 @@ internal static class Evaluator
         var sawNull = false;
         var found = false;
         var collation = CollationOf(inExpr.Operand, ctx);
+        var exactDecimal = IsExactDecimal(inExpr.Operand, ctx);
         foreach (var candidate in candidates)
         {
             if (candidate is null)
             {
                 sawNull = true;
             }
-            else if (SqlValue.Compare(operand, candidate, collation) == 0)
+            else if (OrderOf(operand, candidate, collation, exactDecimal) == 0)
             {
                 found = true;
                 break;
@@ -631,8 +692,9 @@ internal static class Evaluator
         var low = Eval(between.Low, ctx);
         var high = Eval(between.High, ctx);
         var collation = CollationOf(between.Operand, ctx);
-        var aboveLow = Compare3(">=", value, low, collation);
-        var belowHigh = Compare3("<=", value, high, collation);
+        var exactDecimal = IsExactDecimal(between.Operand, ctx);
+        var aboveLow = Compare3(">=", value, low, collation, exactDecimal);
+        var belowHigh = Compare3("<=", value, high, collation, exactDecimal);
         bool? inside = aboveLow == false || belowHigh == false ? false
             : aboveLow is null || belowHigh is null ? (bool?)null
             : true;

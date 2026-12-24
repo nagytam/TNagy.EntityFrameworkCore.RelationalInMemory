@@ -51,6 +51,29 @@ internal static class StoreTypes
         "vector",
     };
 
+    /// <summary>
+    /// True for an exact decimal type (decimal, numeric, dec, and NUMBER with a scale). Such a column stores its value as
+    /// text, but compares as a number, as the dialect's own type does. SQLite's NUMERIC affinity already does this.
+    /// </summary>
+    public static bool IsExactDecimal(string typeText)
+    {
+        if (typeText.Length == 0 || DialectScope.Current == RelationalInMemoryCompatibility.Sqlite)
+        {
+            return false;
+        }
+
+        var name = BaseName(typeText);
+        if (name.Equals("decimal", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("numeric", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("dec", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        var args = Arguments(typeText);
+        return name.Equals("number", StringComparison.OrdinalIgnoreCase) && args.Count > 1 && args[1] > 0;
+    }
+
     /// <summary>The base name of a type: the first word, with any size arguments removed.</summary>
     public static string BaseName(string typeText)
     {

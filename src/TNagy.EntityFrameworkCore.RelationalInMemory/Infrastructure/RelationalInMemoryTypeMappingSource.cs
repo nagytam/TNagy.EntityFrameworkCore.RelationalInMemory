@@ -1,3 +1,4 @@
+using System.Data;
 using System.Globalization;
 using Microsoft.EntityFrameworkCore.ChangeTracking;
 using Microsoft.EntityFrameworkCore.Metadata;
@@ -79,7 +80,11 @@ public sealed class RelationalInMemoryTypeMappingSource : RelationalTypeMappingS
 
         if (clrType == typeof(string))
         {
-            return Map(StoreKind.Text);
+            // HasMaxLength(n) declares a sized column (varchar(n) and so on); without it the column is unbounded.
+            return new RelationalInMemoryStringTypeMapping(
+                Dialect.TextTypeName(_compatibility, mappingInfo.Size),
+                mappingInfo.Size,
+                _compatibility);
         }
 
         if (clrType == typeof(byte[]))
@@ -89,8 +94,11 @@ public sealed class RelationalInMemoryTypeMappingSource : RelationalTypeMappingS
 
         if (clrType == typeof(decimal))
         {
-            return Map(
-                StoreKind.Decimal,
+            // HasPrecision(p, s) declares the column's precision and scale; without it the default is (18, 2).
+            return new RelationalInMemoryTypeMapping(
+                clrType,
+                Dialect.DecimalTypeName(_compatibility, mappingInfo.Precision, mappingInfo.Scale),
+                _compatibility,
                 new ValueConverter<decimal, string>(
                     v => v.ToString(CultureInfo.InvariantCulture),
                     s => decimal.Parse(s, NumberStyles.Float, CultureInfo.InvariantCulture)));
@@ -172,6 +180,32 @@ public sealed class RelationalInMemoryTypeMappingSource : RelationalTypeMappingS
         return base.FindCollectionMapping(info, modelType, providerType, elementMapping);
     }
 #pragma warning restore EF1001
+}
+
+/// <summary>
+/// The mapping of <c>string</c>. It derives from EF Core's <see cref="StringTypeMapping"/>, which the query translator
+/// needs to translate <c>Contains</c>, <c>StartsWith</c> and <c>EndsWith</c> to LIKE, and it carries the declared size.
+/// </summary>
+public sealed class RelationalInMemoryStringTypeMapping : StringTypeMapping
+{
+    private readonly RelationalInMemoryCompatibility _compatibility;
+
+    /// <summary>Creates the mapping for a text column with the dialect's type name and an optional declared size.</summary>
+    public RelationalInMemoryStringTypeMapping(string storeType, int? size, RelationalInMemoryCompatibility compatibility)
+        : base(storeType, System.Data.DbType.String, unicode: true, size)
+    {
+        _compatibility = compatibility;
+    }
+
+    private RelationalInMemoryStringTypeMapping(RelationalTypeMappingParameters parameters, RelationalInMemoryCompatibility compatibility)
+        : base(parameters)
+    {
+        _compatibility = compatibility;
+    }
+
+    /// <inheritdoc />
+    protected override RelationalTypeMapping Clone(RelationalTypeMappingParameters parameters) =>
+        new RelationalInMemoryStringTypeMapping(parameters, _compatibility);
 }
 
 /// <summary>The mapping of one CLR type to one column type of the emulated dialect.</summary>
