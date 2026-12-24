@@ -226,6 +226,16 @@ internal sealed partial class Parser
             return Delete();
         }
 
+        if (Security() is { } security)
+        {
+            return security;
+        }
+
+        if (BulkLoad() is { } bulk)
+        {
+            return bulk;
+        }
+
         if (IsWord("CREATE"))
         {
             return Create();
@@ -3708,7 +3718,7 @@ internal sealed partial class Parser
                 return Case();
 
             // Keywords that take no parentheses. With parentheses they are ordinary calls, read by ColumnOrCall.
-            case "CURRENT_TIMESTAMP" or "CURRENT_DATE" or "CURRENT_TIME" or "LOCALTIMESTAMP" or "LOCALTIME" when !IsSymbol("(", 1):
+            case "CURRENT_TIMESTAMP" or "CURRENT_DATE" or "CURRENT_TIME" or "LOCALTIMESTAMP" or "LOCALTIME" or "CURRENT_USER" or "SESSION_USER" or "CURRENT_ROLE" when !IsSymbol("(", 1):
                 _index++;
                 return new Call(word, [], false, false);
 

@@ -48,6 +48,9 @@ internal sealed class InMemorySession : IDisposable
             case TransactionStmt transaction:
                 return RunTransactionStatement(transaction);
 
+            case PragmaStmt { Value: not null } when _sqliteState.Role is not null && !IsSuperuser:
+                throw new RelationalInMemoryException(RelationalInMemoryErrorCode.PermissionDenied, "Only the superuser may change a PRAGMA.");
+
             case PragmaStmt pragma when string.Equals(pragma.Name, "foreign_keys", StringComparison.OrdinalIgnoreCase):
                 if (pragma.Value is null)
                 {
@@ -64,6 +67,10 @@ internal sealed class InMemorySession : IDisposable
 
             case NoOpStmt:
                 return QueryResult.Empty();
+
+            // Changing the identity or a setting writes nothing, so a read-only database allows it.
+            case SetRoleStmt or SetSettingStmt:
+                return new Executor(ReadCatalog(), parameters, ForeignKeys) { ConnectionState = _sqliteState }.Run(statement);
 
             case QueryStmt query when Writes(query):
                 return Write(statement, parameters);
@@ -343,9 +350,32 @@ internal sealed class InMemorySession : IDisposable
                 case PropertyGraphDef graph:
                     objects.Add(new SchemaObject("property graph", graph.Name, graph.Sql));
                     break;
+                case RoleDef role:
+                    objects.Add(new SchemaObject("type", "role " + role.Name,
+                        $"CREATE ROLE \"{role.Name}\"{(role.Superuser ? " SUPERUSER" : "")}{(role.BypassRls ? " BYPASSRLS" : "")}") { Security = true });
+                    break;
+                case PermissionDef grant:
+                    objects.Add(new SchemaObject("index", $"grant {grant.Object} {grant.Grantee}",
+                        $"GRANT {string.Join(", ", grant.Privileges)} ON {(grant.Object == PermissionDef.AllTables ? "*.*" : grant.Object)} TO \"{grant.Grantee}\"") { Security = true });
+                    break;
+                case RowSecurityDef security:
+                    objects.Add(new SchemaObject("index", "rls " + security.Table, $"ALTER TABLE {security.Table} ENABLE ROW LEVEL SECURITY", security.Table) { Security = true });
+                    break;
+                case PolicyDef policy:
+                    objects.Add(new SchemaObject("index", $"policy {policy.Table} {policy.Name}", policy.Sql, policy.Table) { Security = true });
+                    break;
                 case UserTypeDef type:
                     objects.Add(new SchemaObject("type", type.Name, type.Sql));
                     break;
+            }
+        }
+
+        // Memberships come last, when every role exists.
+        foreach (var role in catalog.Objects.OfType<RoleDef>().Where(r => r.MemberOf.Count > 0))
+        {
+            foreach (var parent in role.MemberOf)
+            {
+                objects.Add(new SchemaObject("index", $"member {role.Name} {parent}", $"GRANT \"{parent}\" TO \"{role.Name}\"") { Security = true });
             }
         }
 
@@ -364,6 +394,9 @@ internal sealed class InMemorySession : IDisposable
         new HashSet<string>(
             ReadCatalog().Find(table)?.Def.Columns.Where(c => c.Generated is not null).Select(c => c.Name) ?? [],
             StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>True when statements run without privilege checks.</summary>
+    internal bool IsSuperuser => _sqliteState.Role is not { } name || ReadCatalog().FindObject("role:" + name) is RoleDef { Superuser: true };
 
     /// <summary>True when a package declares variables, which a backup does not save.</summary>
     internal bool HasPackageVariables() => ReadCatalog().Objects.OfType<PackageDef>().Any();
@@ -403,7 +436,7 @@ internal sealed class InMemorySession : IDisposable
     }
 
     /// <summary>One table or index of the schema, with the DDL that creates it.</summary>
-    internal sealed record SchemaObject(string Type, string Name, string Sql, string? Table = null);
+    internal sealed record SchemaObject(string Type, string Name, string Sql, string? Table = null, bool Security = false);
 
     private QueryResult RunTransactionStatement(TransactionStmt statement)
     {
@@ -531,6 +564,7 @@ internal sealed class InMemorySession : IDisposable
 
     private void EndTransaction(Transaction transaction)
     {
+        _sqliteState.EndTransaction();
         if (transaction.HoldsLock)
         {
             _database.ActiveWorking = null;

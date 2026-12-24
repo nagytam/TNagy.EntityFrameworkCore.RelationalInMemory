@@ -521,7 +521,7 @@ internal sealed partial class Parser
             return ParseStatement("SELECT table_name FROM information_schema.tables", _compatibility);
         }
 
-        foreach (var word in new[] { "GRANT", "REVOKE", "DENY", "VACUUM", "ANALYZE", "REINDEX", "CHECKPOINT", "COMMENT", "SET", "USE", "LOCK", "UNLOCK", "DISCARD", "OPTIMIZE" })
+        foreach (var word in new[] { "VACUUM", "ANALYZE", "REINDEX", "CHECKPOINT", "COMMENT", "SET", "USE", "LOCK", "UNLOCK", "DISCARD", "OPTIMIZE" })
         {
             if (AcceptWord(word))
             {

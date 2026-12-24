@@ -470,7 +470,20 @@ internal sealed record OutputIntoStmt(Statement Write, string Table, IReadOnlyLi
 internal sealed record CreateXmlSchemaStmt(string Name, Expr Schema, string Sql) : Statement;
 
 /// <summary>COPY table or query TO a file, or COPY table FROM a file.</summary>
-internal sealed record CopyStmt(string? Table, IReadOnlyList<string>? Columns, QueryStmt? Query, bool From, string Path, bool Csv, bool Header, char Delimiter) : Statement;
+internal sealed record CopyStmt(string? Table, IReadOnlyList<string>? Columns, QueryStmt? Query, bool From, string Path, bool Csv, bool Header, char Delimiter) : Statement
+{
+    /// <summary>Lines at the start of the file that are not loaded.</summary>
+    public int Skip { get; init; }
+
+    /// <summary>IGNORE or REPLACE: what happens to a row whose key is taken.</summary>
+    public string? Conflict { get; init; }
+
+    /// <summary>Whether backslash escapes are read; null means only in the text format.</summary>
+    public bool? Escapes { get; init; }
+
+    /// <summary>Whether an empty unquoted field is NULL; null means only in the CSV format.</summary>
+    public bool? EmptyIsNull { get; init; }
+}
 
 internal sealed record CreatePropertyGraphStmt(PropertyGraphDef Definition) : Statement;
 
@@ -485,6 +498,36 @@ internal sealed record AppendOnlyStmt(string Table, string Sql) : Statement;
 internal sealed record PackageVariablesStmt(string Package, IReadOnlyList<(string Name, Expr? Default)> Variables) : Statement;
 
 internal sealed record PackageSetStmt(string Name, Expr Value) : Statement;
+
+internal sealed record RoleStmt(string Name, bool Create) : Statement
+{
+    public bool IfNotExists { get; init; }
+
+    public bool Login { get; init; }
+
+    public bool? Superuser { get; init; }
+
+    public bool? BypassRls { get; init; }
+
+    public IReadOnlyList<string>? MemberOf { get; init; }
+}
+
+internal sealed record DropRoleStmt(IReadOnlyList<string> Names, bool IfExists) : Statement;
+
+internal sealed record MembershipStmt(IReadOnlyList<string> Roles, IReadOnlyList<string> Members, bool Grant) : Statement;
+
+internal sealed record PermissionStmt(IReadOnlyList<string> Privileges, IReadOnlyList<string> Objects, IReadOnlyList<string> Grantees, bool Grant) : Statement;
+
+internal sealed record CreatePolicyStmt(PolicyDef Definition) : Statement;
+
+internal sealed record DropPolicyStmt(string Name, string Table, bool IfExists) : Statement;
+
+internal sealed record RowSecurityStmt(string Table, bool Enable) : Statement;
+
+/// <summary>SET ROLE, or SET SESSION AUTHORIZATION when Authorization is true; a null role goes back.</summary>
+internal sealed record SetRoleStmt(string? Role, bool Authorization) : Statement;
+
+internal sealed record SetSettingStmt(string Name, Expr Value, bool Local) : Statement;
 
 internal sealed record LabelStmt(string Label, Statement Loop) : Statement;
 

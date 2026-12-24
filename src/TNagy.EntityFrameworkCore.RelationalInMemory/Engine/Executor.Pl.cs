@@ -263,7 +263,12 @@ internal sealed partial class Executor
 
     private Executor Nested(Dictionary<string, object?> parameters) => NestingDepth >= MaxNestingDepth
         ? throw Unsupported("Procedures, triggers and dynamic SQL are nested too deeply.")
-        : new Executor(_catalog, parameters, _foreignKeys) { NestingDepth = NestingDepth + 1, ConnectionState = ConnectionState };
+        : new Executor(_catalog, parameters, _foreignKeys)
+        {
+            NestingDepth = NestingDepth + 1,
+            ConnectionState = ConnectionState,
+            _readsTransitionTables = _readsTransitionTables,
+        };
 
     private QueryResult Dynamic(DynamicStmt s)
     {

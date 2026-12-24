@@ -35,8 +35,23 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
     /// <summary>True inside a transaction, where DEFERRABLE INITIALLY DEFERRED keys wait for the commit.</summary>
     internal bool DeferForeignKeys { get; init; }
 
-    public QueryResult Run(Statement statement) => statement switch
+    public QueryResult Run(Statement statement)
     {
+        DemandFor(statement);
+        return Dispatch(statement);
+    }
+
+    private QueryResult Dispatch(Statement statement) => statement switch
+    {
+        RoleStmt role => ChangeRole(role),
+        DropRoleStmt role => DropRole(role),
+        MembershipStmt membership => Membership(membership),
+        PermissionStmt permission => Permission(permission),
+        CreatePolicyStmt policy => CreatePolicy(policy),
+        DropPolicyStmt policy => DropPolicy(policy),
+        RowSecurityStmt security => RowSecurity(security),
+        SetRoleStmt role => SetRole(role),
+        SetSettingStmt setting => SetSetting(setting),
         TryStmt attempt => Try(attempt),
         ReturnStmt value => Return(value),
         NoOpStmt => QueryResult.Empty(),
@@ -75,9 +90,9 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
         BlockStmt block => RunBlock(block.Statements),
         FlowStmt flow => Flow(flow),
         RaiseStmt raise => Raise(raise),
-        InsertStmt view when _catalog.FindObject("view:" + view.Table) is ViewDef target => Run(ThroughView(view, target)),
-        UpdateStmt view when _catalog.FindObject("view:" + view.Table) is ViewDef target => Run(ThroughView(view, target)),
-        DeleteStmt view when _catalog.FindObject("view:" + view.Table) is ViewDef target => Run(ThroughView(view, target)),
+        InsertStmt view when _catalog.FindObject("view:" + view.Table) is ViewDef target => Writable(() => ThroughView(view, target)),
+        UpdateStmt view when _catalog.FindObject("view:" + view.Table) is ViewDef target => Writable(() => ThroughView(view, target)),
+        DeleteStmt view when _catalog.FindObject("view:" + view.Table) is ViewDef target => Writable(() => ThroughView(view, target)),
         CreateMaterializedViewStmt view => CreateMaterializedView(view),
         RefreshMaterializedViewStmt view => RefreshMaterializedView(view),
         CreateTableAsStmt create => CreateTableAs(create),
@@ -175,6 +190,7 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
         {
             _catalog.SetObject("trigger:" + trigger.Name, null);
         }
+        ForgetSecurity(s.Name);
         return QueryResult.Empty();
     }
 
@@ -495,6 +511,7 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
     private QueryResult Truncate(TruncateStmt s)
     {
         var current = _catalog.Get(s.Table);
+        Demand(current.Def.Name, "TRUNCATE");
         RefuseIfAppendOnly(current.Def.Name);
         if (current.Def.Versioning is not null)
         {
@@ -1425,7 +1442,10 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
                 throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotSupported, $"View {view.Name} is nested too deeply, or refers to itself.");
             }
 
+            // As in PostgreSQL, a view reads its tables with its owner's rights, and the owner is the superuser.
+            Demand(view.Name, "SELECT");
             _viewDepth++;
+            _elevated++;
             try
             {
                 var expanded = RunQuery(view.Query, outer: null);
@@ -1434,6 +1454,7 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
             }
             finally
             {
+                _elevated--;
                 _viewDepth--;
             }
         }
@@ -1444,6 +1465,7 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
         {
             var catalogColumns = new[] { "type", "name", "tbl_name", "rootpage", "sql" };
             var catalogRows = InMemorySession.SchemaObjectsOf(_catalog, RelationalInMemoryCompatibility.Sqlite)
+                .Where(o => !o.Security)
                 .Select(o => (object?[])[o.Type, o.Name, o.Table ?? o.Name, 0L, o.Sql])
                 .ToList();
             return (new Scope(catalogColumns.Select(c => new ScopeColumn(source.Alias, c)).ToList()), catalogRows);
@@ -1451,7 +1473,8 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
 
         var table = _catalog.Get(source.Table!);
         var scope = RowEvaluator.RowIdScope(table.Def, source.Alias);
-        var rowIds = IndexedRowIds(table, where, source.Alias) ?? table.Rows.Keys.ToList();
+        Demand(table.Def.Name, "SELECT");
+        var rowIds = Visible(table, IndexedRowIds(table, where, source.Alias) ?? table.Rows.Keys.ToList());
         var rows = rowIds.Select(id => RowEvaluator.WithRowId(table.Def, table.Rows[id], id)).ToList();
         return (scope, rows);
     }
@@ -1470,6 +1493,21 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
     {
         var table = _catalog.GetForWrite(s.Table);
         var def = table.Def;
+        Demand(def.Name, "INSERT");
+        if (s.Upsert is { DoNothing: false })
+        {
+            Demand(def.Name, "UPDATE");
+        }
+
+        if (s.ReplaceConflicts)
+        {
+            Demand(def.Name, "DELETE");
+        }
+
+        if (s.Returning is not null || s.Upsert is { DoNothing: false })
+        {
+            Demand(def.Name, "SELECT");
+        }
         // DEFAULT VALUES is an insert with no columns and one empty row: every column takes its default (NULL, or the next id).
         var defaultValues = s.Columns.Count == 0 && s.Rows.Count == 1 && s.Rows[0].Count == 0;
         var targets = defaultValues
@@ -1511,6 +1549,11 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
                 // REPLACE deletes each existing row that holds a key the new row takes, then inserts the new row.
                 while (table.FindConflict(row, null) is long replaced)
                 {
+                    if (Visible(table, [replaced], "DELETE").Count == 0)
+                    {
+                        throw Denied($"The row to replace is hidden by the row level security policy of table {def.Name}.");
+                    }
+
                     DeleteRow(def.Name, replaced);
                 }
             }
@@ -1536,6 +1579,11 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
             }
 
             CheckRow(def, row);
+            if (s.Returning is not null && Policies(def, "SELECT", newRow: false) is { } shown && !shown(row))
+            {
+                throw Denied($"The new row would be hidden by the row level security policy of table {def.Name}.");
+            }
+
             if (!WriteInsert(table, row))
             {
                 continue;
@@ -1581,6 +1629,11 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
             def.Columns.Select(c => new ScopeColumn(def.Name, c.Name, c.Collation))
                 .Concat(def.Columns.Select(c => new ScopeColumn("excluded", c.Name, c.Collation, Hidden: true)))
                 .ToList());
+        if (Visible(table, [rowId], "UPDATE").Count == 0)
+        {
+            throw Denied($"The row to update is hidden by the row level security policy of table {def.Name}.");
+        }
+
         var old = table.Rows[rowId];
         var context = new EvalContext(scope, Concat(old, proposed), _parameters, this);
         if (update.Where is not null && Evaluator.Predicate(update.Where, context) != true)
@@ -1626,6 +1679,12 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
     {
         var table = _catalog.GetForWrite(s.Table);
         var def = table.Def;
+        Demand(def.Name, "UPDATE");
+        if (s.Where is not null || s.Returning is not null)
+        {
+            Demand(def.Name, "SELECT");
+        }
+
         if (s.From is not null)
         {
             return UpdateFrom(s, table, s.From);
@@ -1636,7 +1695,7 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
 
         var updated = new List<object?[]>();
         var replaced = new List<object?[]>();
-        foreach (var rowId in Limited(table, MatchingRowIds(table, s.Where, s.Alias), s.RowLimit, s.Alias))
+        foreach (var rowId in Limited(table, MatchingRowIds(table, s.Where, s.Alias, "UPDATE"), s.RowLimit, s.Alias))
         {
             var old = table.Rows[rowId];
             var context = new EvalContext(scope, RowEvaluator.WithRowId(def, old, rowId), _parameters, this);
@@ -1668,6 +1727,12 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
     {
         var table = _catalog.GetForWrite(s.Table);
         var def = table.Def;
+        Demand(def.Name, "DELETE");
+        if (s.Where is not null || s.Returning is not null)
+        {
+            Demand(def.Name, "SELECT");
+        }
+
         if (s.Using is not null)
         {
             return DeleteUsing(s, table, s.Using);
@@ -1675,7 +1740,7 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
 
         var removed = new List<object?[]>();
         long affected = 0;
-        foreach (var rowId in Limited(table, MatchingRowIds(table, s.Where, s.Alias), s.RowLimit, s.Alias))
+        foreach (var rowId in Limited(table, MatchingRowIds(table, s.Where, s.Alias, "DELETE"), s.RowLimit, s.Alias))
         {
             if (!table.Rows.TryGetValue(rowId, out var old))
             {
@@ -1703,7 +1768,7 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
 
         var updated = new List<object?[]>();
         var replaced = new List<object?[]>();
-        foreach (var rowId in table.Rows.Keys.ToList())
+        foreach (var rowId in Visible(table, table.Rows.Keys, "UPDATE"))
         {
             var old = table.Rows[rowId];
             foreach (var fromRow in fromRows)
@@ -1748,7 +1813,7 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
 
         var removed = new List<object?[]>();
         long affected = 0;
-        foreach (var rowId in table.Rows.Keys.ToList())
+        foreach (var rowId in Visible(table, table.Rows.Keys, "DELETE"))
         {
             if (!table.Rows.TryGetValue(rowId, out var old))
             {
@@ -1786,6 +1851,7 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
 
         var table = _catalog.GetForWrite(s.Target.Table);
         var def = table.Def;
+        Demand(def.Name, "SELECT");
         var targetScope = RowEvaluator.ScopeOf(def, s.Target.Alias);
         var (sourceScope, sourceRows) = Load(s.Source);
         var scope = new Scope(targetScope.Columns.Concat(sourceScope.Columns).ToList());
@@ -1794,12 +1860,18 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
         var touched = new HashSet<long>();
         var returned = new List<(object?[]? Old, object?[]? New, string Action)>();
         // The target rows that existed before the merge began. Rows the merge inserts are not candidates for NOT MATCHED BY SOURCE.
-        var existing = table.Rows.Keys.ToList();
+        var existing = Visible(table, table.Rows.Keys);
         long affected = 0;
 
         // Applies an UPDATE or DELETE clause to a target row, and records the row for RETURNING.
         void Act(long rowId, object?[] old, MergeClause clause, EvalContext context)
         {
+            Demand(def.Name, clause.Action == "DELETE" ? "DELETE" : "UPDATE");
+            if (Visible(table, [rowId], clause.Action == "DELETE" ? "DELETE" : "UPDATE").Count == 0)
+            {
+                throw Denied($"The row is hidden by the row level security policy of table {def.Name}.");
+            }
+
             if (clause.Action == "DELETE")
             {
                 if (DeleteRow(def.Name, rowId))
@@ -1835,7 +1907,7 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
         foreach (var sourceRow in sourceRows)
         {
             var matched = false;
-            foreach (var rowId in table.Rows.Keys.ToList())
+            foreach (var rowId in Visible(table, table.Rows.Keys))
             {
                 if (!table.Rows.TryGetValue(rowId, out var old))
                 {
@@ -1887,6 +1959,7 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
                     $"{insert.Values.Count} values for {targets.Length} columns in table {def.Name}.");
             }
 
+            Demand(def.Name, "INSERT");
             var newRow = NewRow(def, targets, insert.Values, unmatched);
             table.AssignSequence(newRow);
             CheckRow(def, newRow);
@@ -1921,10 +1994,10 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
             : Returning(s.Returning, def, returned, affected, s.Target.Alias);
     }
 
-    private List<long> MatchingRowIds(TableData table, Expr? where, string? alias)
+    private List<long> MatchingRowIds(TableData table, Expr? where, string? alias, string command)
     {
         var scope = RowEvaluator.RowIdScope(table.Def, alias);
-        var rowIds = IndexedRowIds(table, where, alias) ?? table.Rows.Keys.ToList();
+        var rowIds = Visible(table, IndexedRowIds(table, where, alias) ?? table.Rows.Keys.ToList(), command);
         return rowIds
             .Where(id => where is null || Evaluator.Predicate(where, new EvalContext(scope, RowEvaluator.WithRowId(table.Def, table.Rows[id], id), _parameters, this)) == true)
             .ToList();
@@ -2074,6 +2147,7 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
         }
 
         CheckRow(table.Def, row);
+        CheckPolicies(table.Def, row, "UPDATE");
         CheckExclusions(table, row, rowId);
         _capture?.Add(table.Def.Name, "UPDATE", old, row);
         ArchiveVersion(table, rowId);
@@ -2091,6 +2165,7 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
         }
 
         CheckRow(table.Def, row);
+        CheckPolicies(table.Def, row, "INSERT");
         CheckExclusions(table, row, null);
         _capture?.Add(table.Def.Name, "INSERT", null, row);
         var rowId = table.Insert(row);
@@ -2155,8 +2230,11 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
         var startIndex = table.Def.ColumnIndex(versioning.StartColumn);
         var endIndex = table.Def.ColumnIndex(versioning.EndColumn);
 
+        Demand(table.Def.Name, "SELECT");
+        var readable = Policies(table.Def, "SELECT", newRow: false);
         var versions = table.Rows.Select(kv => kv.Value)
-            .Concat(_catalog.Get(versioning.HistoryTable).Rows.OrderBy(kv => kv.Key).Select(kv => kv.Value));
+            .Concat(_catalog.Get(versioning.HistoryTable).Rows.OrderBy(kv => kv.Key).Select(kv => kv.Value))
+            .Where(row => readable is null || readable(row));
         var rows = versions
             .Where(row => Visible(spec.Kind, PeriodTime(row[startIndex]), PeriodTime(row[endIndex]), from, to))
             .ToList();
@@ -2192,6 +2270,7 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
     private (Scope Scope, List<object?[]> Rows) VectorSearchRows(FromSource source, VectorSearchSpec spec)
     {
         var table = _catalog.Get(spec.Table);
+        Demand(table.Def.Name, "SELECT");
         var column = table.Def.ColumnIndex(spec.Column);
         if (column < 0)
         {
@@ -2204,7 +2283,7 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
         var top = Convert.ToInt64(Evaluator.ToNumber(Evaluator.Eval(spec.TopN, constant)!), CultureInfo.InvariantCulture);
 
         var scored = new List<(object?[] Row, double Distance)>();
-        foreach (var row in table.Rows.Select(kv => kv.Value))
+        foreach (var row in Visible(table, table.Rows.Keys).Select(id => table.Rows[id]))
         {
             if (row[column] is not string stored)
             {
@@ -2326,7 +2405,7 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
 
             CheckRow(childTable.Def, row);
             CheckReferencedKeyChange(childTable.Def, old, row);
-            WriteUpdate(childTable, dependent, row);
+            Elevated(() => WriteUpdate(childTable, dependent, row));
             _writtenRows.Add((childTable.Def, row));
         }
     }
@@ -2698,6 +2777,13 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
 
         RefuseUnsafeAlter(s);
         new AlterTableRunner(_catalog, _foreignKeys).Run(s);
+        var name = s.Table;
+        foreach (var rename in s.Actions.OfType<RenameTableAction>())
+        {
+            MoveGrants(name, rename.To);
+            name = rename.To;
+        }
+
         return QueryResult.Empty();
     }
 

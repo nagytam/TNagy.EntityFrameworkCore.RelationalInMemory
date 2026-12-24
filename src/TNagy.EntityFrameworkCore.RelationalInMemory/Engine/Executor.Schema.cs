@@ -12,6 +12,11 @@ internal sealed partial class Executor
 
     bool ISubqueryRunner.TryCallFunction(string name, object?[] args, out object? result)
     {
+        if (TrySessionFunction(name, args, out result))
+        {
+            return true;
+        }
+
         result = null;
         switch (name.ToUpperInvariant())
         {
@@ -380,6 +385,12 @@ internal sealed partial class Executor
             : [item with { Expr = Expressions.Rewrite(item.Expr!, c => new ColumnRef(null, BaseColumn(columns, view, c.Column))), Alias = item.Alias ?? (item.Expr as ColumnRef)?.Column }])
             .ToList();
 
+    private QueryResult Writable(Func<Statement> rewrite)
+    {
+        DemandSuperuser("write through a view");
+        return Run(rewrite());
+    }
+
     private Statement ThroughView(InsertStmt s, ViewDef view)
     {
         var (_, table, columns) = UpdatableView(view);
@@ -414,9 +425,11 @@ internal sealed partial class Executor
     private QueryResult Summarize(SummarizeStmt s)
     {
         var table = _catalog.Get(s.Table);
+        Demand(table.Def.Name, "SELECT");
+        var readable = Visible(table, table.Rows.Keys).Select(id => table.Rows[id]).ToList();
         var rows = table.Def.Columns.Select((column, i) =>
         {
-            var values = table.Rows.Values.Select(r => r[i]).Where(v => v is not null).Select(v => v!).ToList();
+            var values = readable.Select(r => r[i]).Where(v => v is not null).Select(v => v!).ToList();
             var exact = column.StoreType.StartsWith("decimal", StringComparison.OrdinalIgnoreCase) || column.StoreType.StartsWith("numeric", StringComparison.OrdinalIgnoreCase);
             return new object?[]
             {
@@ -425,8 +438,8 @@ internal sealed partial class Executor
                 Evaluator.Fold("MIN", values, false, null, exact),
                 Evaluator.Fold("MAX", values, false, null, exact),
                 (long)values.Distinct(KeyEqualityComparer.Instance).Count(),
-                (long)table.Rows.Count,
-                (long)(table.Rows.Count - values.Count),
+                (long)readable.Count,
+                (long)(readable.Count - values.Count),
             };
         }).ToList();
         return new QueryResult(["column_name", "column_type", "min", "max", "approx_unique", "count", "null_count"], rows, 0);
@@ -455,6 +468,7 @@ internal sealed partial class Executor
         }
 
         _catalog.SetObject("temporary:" + table, null);
+        ForgetSecurity(table);
         _catalog.SetObject("appendonly:" + table, null);
         _catalog.SetObject("fts:" + table, null);
     }
@@ -464,11 +478,11 @@ internal sealed partial class Executor
     {
         var renames = s.Actions.Any(a => a is RenameTableAction or RenameColumnAction);
         var indexed = _catalog.Objects.OfType<ExclusionDef>().Any(x => x.Table.Equals(s.Table, StringComparison.OrdinalIgnoreCase));
-        if ((renames && (indexed || _catalog.FindObject("fts:" + s.Table) is not null || _catalog.FindObject("appendonly:" + s.Table) is not null)) || (s.Actions.Any(a => a is RenameTableAction) && _catalog.FindObject("temporary:" + s.Table) is not null))
+        if ((renames && (indexed || _catalog.FindObject("fts:" + s.Table) is not null || _catalog.FindObject("appendonly:" + s.Table) is not null || HasRowSecurity(s.Table))) || (s.Actions.Any(a => a is RenameTableAction) && _catalog.FindObject("temporary:" + s.Table) is not null))
         {
             throw new RelationalInMemoryException(
                 RelationalInMemoryErrorCode.NotSupported,
-                $"A temporary table, or a table with an expression index or exclusion constraint, cannot be renamed: {s.Table}.");
+                $"A temporary table, or a table with an expression index, exclusion constraint or row level security, cannot be renamed: {s.Table}.");
         }
     }
 
