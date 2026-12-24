@@ -262,6 +262,28 @@ expression is an array operator; EF Core mapping of array and JSON properties; c
 
 `WHEN NOT MATCHED BY SOURCE` and SQL Server's `OUTPUT` clause (with `$action`) are also supported.
 
+## Commands with several statements
+
+One command may hold several statements, separated by semicolons; T-SQL may leave them out before a statement keyword.
+Tests are in `BatchStatementTests`.
+
+| Behaviour | Detail |
+|-----------|--------|
+| Results | `DbDataReader.NextResult` moves through the result sets; `RecordsAffected` and `ExecuteNonQuery` total the rows changed; `ExecuteScalar` reads the first result set |
+| Variables | `DECLARE` and `SET @x` are shared by the statements of the command. An output parameter takes the value of its variable |
+| Errors | The command is parsed first, so a syntax error runs nothing. A failing statement stops the command. PostgreSQL, CockroachDB and Redshift run it as one implicit transaction; the others keep the earlier statements |
+| Statement features | The command is one statement to the recorder, fault injection, the statement and row limits, duration and latency. It counts as a write, for the read-only and full-disk simulations, if any statement writes |
+| Dialects | Oracle, Db2, Derby, Firebird and the other dialects not listed in the README refuse a second statement |
+
+## Date and format functions
+
+| Feature | Dialects | Tests |
+|---------|----------|-------|
+| `format('%s %I %L %%', ...)` | PostgreSQL, CockroachDB | `BatchAreaFixTests` |
+| `DATEDIFF(end, start)`, `DATE_ADD`, `DATE_SUB`, `ADDDATE`, `SUBDATE` with `INTERVAL` | MySQL family, Databricks | `BatchAreaFixTests` |
+| `TIMESTAMPDIFF`, `TIMESTAMPADD` | MySQL family, Databricks, Snowflake | `BatchAreaFixTests` |
+| `ALTER INDEX ... RENAME` of an expression index | where `ALTER INDEX` is accepted | `BatchAreaFixTests` |
+
 ## Features covered by their own test files
 
 | Feature | Tests |

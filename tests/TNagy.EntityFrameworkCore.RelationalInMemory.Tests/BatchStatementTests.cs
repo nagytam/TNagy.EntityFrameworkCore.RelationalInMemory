@@ -198,6 +198,16 @@ public sealed class BatchStatementTests : SqlFeatureTestBase
     }
 
     [TestMethod]
+    [DataRow(SqlServer, "int IDENTITY(1,1)", "SCOPE_IDENTITY()")]
+    [DataRow(MySql, "int AUTO_INCREMENT", "LAST_INSERT_ID()")]
+    public void GeneratedKey_IsReadInTheSameBatch(RelationalInMemoryCompatibility dialect, string identity, string function)
+    {
+        using var context = Open(dialect);
+        Exec(context, $"CREATE TABLE t (id {identity} PRIMARY KEY, s varchar(5))");
+        AssertSets(ReadSets(context, $"INSERT INTO t (s) VALUES ('a'); SELECT {function}").Sets, "1");
+    }
+
+    [TestMethod]
     public void Batch_IsOneStatementForRecorderFaultsAndRowLimit()
     {
         var recorder = new StatementRecorder();

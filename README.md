@@ -911,6 +911,14 @@ or dropping a column is refused while a check, a filtered index or a foreign key
     day 1; regular expressions use .NET syntax; `SKIP LOCKED` and `OF` row locks are refused (the lock is
     database-wide); locking and table hints change nothing; `ANALYZE`, `VACUUM` and similar
     statements are accepted and do nothing; `EXPLAIN` only reports whether an index is used.
+- **Several statements in one command** (`SELECT 1; SELECT 2`) work in the PostgreSQL, SQL Server, MySQL, SQLite, DuckDB,
+  H2, Snowflake and Teradata dialects and their relatives; the others refuse them. See
+  [Commands with several statements](docs/DATABASE-FEATURES.md#commands-with-several-statements). The whole command runs
+  before the reader is returned, so a later statement's error is raised by `ExecuteReader`, not by `NextResult`, and SQL
+  Server's continuing after some errors is not emulated. A SQL Server `CREATE PROCEDURE` or `CREATE TRIGGER` must be alone
+  in its command. `GO` is not SQL and is not accepted.
+- `format()` in PostgreSQL has `%s`, `%I`, `%L` and `%%`, with positions, widths and `-`; a width taken from an argument (`*`)
+  is not supported.
 - Query plans are not computed. An equality lookup on the key of the primary key or of an unfiltered index (`WHERE col = value`,
   ANDed with other conditions) reads only the matching rows; every other query scans the table. Filtered indexes are not used
   for lookups, and a lookup is skipped when the column has a COLLATE or the constant is not the column's storage type.

@@ -2816,13 +2816,15 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
     private QueryResult RenameIndex(RenameIndexStmt s)
     {
         var owner = _catalog.Tables.FirstOrDefault(t => t.Def.Indexes.Any(i => string.Equals(i.Name, s.Name, StringComparison.OrdinalIgnoreCase)));
-        if (owner is null)
+        // An expression index is kept apart from the table's column indexes.
+        var table = owner?.Def.Name ?? (_catalog.FindObject("exclusion:" + s.Name) as ExclusionDef)?.Table;
+        if (table is null)
         {
             throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotFound, $"No such index: {s.Name}.");
         }
 
         new AlterTableRunner(_catalog, _foreignKeys).Run(
-            new AlterTableStmt(owner.Def.Name, [new RenameIndexAction(s.Name, s.NewName)]));
+            new AlterTableStmt(table, [new RenameIndexAction(s.Name, s.NewName)]));
         return QueryResult.Empty();
     }
 
@@ -2866,6 +2868,7 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
     /// <summary>True when the name is already used by an index, or by a table, in this catalog.</summary>
     private bool IndexNameTaken(string name) =>
         _catalog.Contains(name)
+        || _catalog.FindObject("exclusion:" + name) is not null
         || _catalog.Tables.Any(t => t.Def.Indexes.Any(i => string.Equals(i.Name, name, StringComparison.OrdinalIgnoreCase)));
 
     /// <summary>

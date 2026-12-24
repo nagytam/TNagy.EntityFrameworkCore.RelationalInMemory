@@ -12,7 +12,7 @@ namespace TNagy.EntityFrameworkCore.RelationalInMemory.Engine;
 /// Not supported: a column that is part of a key, index or check constraint cannot be renamed or dropped while it is in use;
 /// renaming a table that a view mentions; identity columns added later, and dropping a primary key that a foreign key refers to.
 /// </remarks>
-internal sealed class AlterTableRunner
+internal sealed partial class AlterTableRunner
 {
     private static readonly IReadOnlyDictionary<string, object?> NoParameters = new Dictionary<string, object?>();
 
@@ -387,8 +387,18 @@ internal sealed class AlterTableRunner
     private void RenameIndex(string table, RenameIndexAction action)
     {
         var current = _catalog.Get(table);
-        var index = current.Def.Indexes.FirstOrDefault(i => Named(i.Name, action.From))
-            ?? throw NotFound($"No such index: {action.From}.");
+        var index = current.Def.Indexes.FirstOrDefault(i => Named(i.Name, action.From));
+        if (index is null && ExpressionIndexOf(table, action.From) is { } expression)
+        {
+            RenameExpressionIndex(expression, action.To);
+            return;
+        }
+
+        if (index is null)
+        {
+            throw NotFound($"No such index: {action.From}.");
+        }
+
         if (IndexNameTaken(action.To))
         {
             throw NotSupported($"Index {action.To} already exists.");
@@ -416,6 +426,12 @@ internal sealed class AlterTableRunner
     {
         var current = _catalog.Get(table);
         var index = current.Def.Indexes.FirstOrDefault(i => Named(i.Name, action.Name));
+        if (index is null && ExpressionIndexOf(table, action.Name) is { } expression)
+        {
+            _catalog.SetObject("exclusion:" + expression.Name, null);
+            return;
+        }
+
         if (index is null)
         {
             if (action.IfExists)
@@ -580,7 +596,8 @@ internal sealed class AlterTableRunner
             .ToList();
 
     private bool IndexNameTaken(string name) =>
-        _catalog.Contains(name) || _catalog.Tables.Any(t => t.Def.Indexes.Any(i => Named(i.Name, name)));
+        _catalog.Contains(name) || _catalog.FindObject("exclusion:" + name) is not null
+        || _catalog.Tables.Any(t => t.Def.Indexes.Any(i => Named(i.Name, name)));
 
     /// <summary>A copy of the definition with the given parts replaced; the rest is kept.</summary>
     private static TableDef Define(

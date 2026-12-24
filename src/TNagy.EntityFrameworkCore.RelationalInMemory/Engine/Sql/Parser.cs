@@ -3902,7 +3902,7 @@ internal sealed partial class Parser
     /// <summary>Functions whose first argument is a date part written as a bare word, such as DATEADD(day, 1, d).</summary>
     private static readonly HashSet<string> DatePartFunctions = new(StringComparer.OrdinalIgnoreCase)
     {
-        "DATEADD", "DATEDIFF", "DATEDIFF_BIG", "DATEPART", "DATE_PART", "DATE_TRUNC",
+        "DATEADD", "DATEDIFF", "DATEDIFF_BIG", "TIMESTAMPADD", "TIMESTAMPDIFF", "DATEPART", "DATE_PART", "DATE_TRUNC",
     };
 
     private Expr ColumnOrCall()
@@ -3979,7 +3979,13 @@ internal sealed partial class Parser
                 return new ColumnRef("excluded", proposed.Column);
             }
 
-            if (DatePartFunctions.Contains(name) && args.Count > 0 && args[0] is ColumnRef { Table: null } part)
+            if (DateArithmetic(name, args) is { } shifted)
+            {
+                return shifted;
+            }
+
+            if (DatePartFunctions.Contains(name) && args.Count > 0 && args[0] is ColumnRef { Table: null } part
+                && !(args.Count == 2 && name.Equals("DATEDIFF", StringComparison.OrdinalIgnoreCase)))
             {
                 args[0] = new Literal(part.Column);
             }
