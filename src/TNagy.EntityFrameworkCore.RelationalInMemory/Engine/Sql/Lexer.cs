@@ -38,12 +38,17 @@ internal sealed class Lexer
         _compatibility = compatibility;
     }
 
-    private bool IsMySqlFamily => _compatibility is RelationalInMemoryCompatibility.MySql or RelationalInMemoryCompatibility.MariaDb;
+    private bool IsMySqlFamily => _compatibility is RelationalInMemoryCompatibility.MySql or RelationalInMemoryCompatibility.MariaDb
+        or RelationalInMemoryCompatibility.TiDb;
+
+    /// <summary>Databricks writes backslash escapes in strings and reads a double quote as a string, as the MySQL family does.</summary>
+    private bool StringsAreMySqlStyle => IsMySqlFamily || _compatibility == RelationalInMemoryCompatibility.Databricks;
 
     /// <summary>The character that quotes an identifier in this dialect.</summary>
     private char IdentifierQuote => _compatibility switch
     {
-        RelationalInMemoryCompatibility.SqlServer => '[',
+        RelationalInMemoryCompatibility.SqlServer or RelationalInMemoryCompatibility.AzureSynapse => '[',
+        RelationalInMemoryCompatibility.Databricks => '`',
         _ when IsMySqlFamily => '`',
         _ => '"',
     };
@@ -86,7 +91,7 @@ internal sealed class Lexer
         }
 
         // In the MySQL family a double quote starts a string (ANSI_QUOTES is off); elsewhere it quotes an identifier.
-        if (c == '"' && IsMySqlFamily)
+        if (c == '"' && StringsAreMySqlStyle)
         {
             return ReadString(start, '"');
         }
@@ -182,7 +187,7 @@ internal sealed class Lexer
     /// <summary>A string literal. In Oracle an empty string is NULL; in MySQL a backslash escapes the next character.</summary>
     private Token ReadString(int start, char quote = '\'')
     {
-        var text = ReadQuoted(quote, backslashEscapes: IsMySqlFamily);
+        var text = ReadQuoted(quote, backslashEscapes: StringsAreMySqlStyle);
         var value = _compatibility == RelationalInMemoryCompatibility.Oracle && text.Length == 0 ? null : (object)text;
         return new Token(TokenKind.String, text, value, start, _pos);
     }

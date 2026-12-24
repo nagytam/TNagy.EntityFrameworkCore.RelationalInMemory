@@ -430,7 +430,7 @@ internal static class Evaluator
 
                 return a is null || b is null ? null : Text(a) + Text(b);
 
-            case "+" when DialectScope.Current == RelationalInMemoryCompatibility.SqlServer && a is string && b is string:
+            case "+" when Dialect.IsSqlServerFamily(DialectScope.Current) && a is string && b is string:
                 // SQL Server concatenates two strings with +; the other dialects add them as numbers.
                 return Text(a) + Text(b);
 

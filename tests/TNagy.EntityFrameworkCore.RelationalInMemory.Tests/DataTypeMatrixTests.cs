@@ -1,3 +1,4 @@
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using System.Text;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -53,7 +54,7 @@ public class DataTypeMatrixTests : RelationalInMemoryTestBase
             try
             {
                 using var context = new TypedContext(new DbContextOptionsBuilder<TypedContext>()
-                    .UseRelationalInMemory(name, true, dialect).Options);
+                    .UseRelationalInMemory(name, true, dialect).ConfigureWarnings(w => w.Ignore(CoreEventId.ManyServiceProvidersCreatedWarning)).Options);
                 context.Database.EnsureCreated();
                 var value = new Typed
                 {

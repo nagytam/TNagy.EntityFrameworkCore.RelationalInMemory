@@ -1,3 +1,4 @@
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using TNagy.EntityFrameworkCore.RelationalInMemory.Tests.Model;
@@ -17,7 +18,7 @@ public class SqliteConformanceTests : RelationalInMemoryTestBase
     private TestDbContext Open()
     {
         var context = new TestDbContext(new DbContextOptionsBuilder<TestDbContext>()
-            .UseRelationalInMemory(DatabaseName, true, Sqlite)
+            .UseRelationalInMemory(DatabaseName, true, Sqlite).ConfigureWarnings(w => w.Ignore(CoreEventId.ManyServiceProvidersCreatedWarning))
             .Options);
         context.Database.OpenConnection();
         return context;

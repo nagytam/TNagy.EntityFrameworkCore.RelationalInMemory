@@ -1,3 +1,4 @@
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using TNagy.EntityFrameworkCore.RelationalInMemory.Tests.Model;
@@ -38,8 +39,8 @@ public class DatabaseLifetimeTests : RelationalInMemoryTestBase
     [TestMethod]
     public void OmittedDatabaseName_CreatesUniqueDatabases()
     {
-        var first = new DbContextOptionsBuilder<TestDbContext>().UseRelationalInMemory().Options;
-        var second = new DbContextOptionsBuilder<TestDbContext>().UseRelationalInMemory().Options;
+        var first = new DbContextOptionsBuilder<TestDbContext>().UseRelationalInMemory().ConfigureWarnings(w => w.Ignore(CoreEventId.ManyServiceProvidersCreatedWarning)).Options;
+        var second = new DbContextOptionsBuilder<TestDbContext>().UseRelationalInMemory().ConfigureWarnings(w => w.Ignore(CoreEventId.ManyServiceProvidersCreatedWarning)).Options;
 
         var firstName = first.FindExtension<RelationalInMemoryOptionsExtension>()!.DatabaseName;
         var secondName = second.FindExtension<RelationalInMemoryOptionsExtension>()!.DatabaseName;
@@ -135,14 +136,14 @@ public class DatabaseLifetimeTests : RelationalInMemoryTestBase
     public void UseRelationalInMemory_RejectsBlankName()
     {
         Assert.ThrowsExactly<ArgumentException>(() =>
-            new DbContextOptionsBuilder<TestDbContext>().UseRelationalInMemory("  "));
+            new DbContextOptionsBuilder<TestDbContext>().UseRelationalInMemory("  ").ConfigureWarnings(w => w.Ignore(CoreEventId.ManyServiceProvidersCreatedWarning)));
     }
 
     [TestMethod]
     public void UseRelationalInMemory_RejectsNullBuilder()
     {
         Assert.ThrowsExactly<ArgumentNullException>(() =>
-            ((DbContextOptionsBuilder)null!).UseRelationalInMemory("x"));
+            ((DbContextOptionsBuilder)null!).UseRelationalInMemory("x").ConfigureWarnings(w => w.Ignore(CoreEventId.ManyServiceProvidersCreatedWarning)));
     }
 
     [TestMethod]

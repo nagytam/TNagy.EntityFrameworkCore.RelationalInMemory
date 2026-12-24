@@ -1,3 +1,4 @@
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using System.Data.Common;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
@@ -18,7 +19,7 @@ public abstract class SqlFeatureTestBase : RelationalInMemoryTestBase
     protected TestDbContext OpenEngine(string? databaseName = null)
     {
         var context = new TestDbContext(new DbContextOptionsBuilder<TestDbContext>()
-            .UseRelationalInMemory(databaseName ?? DatabaseName, true, Sqlite)
+            .UseRelationalInMemory(databaseName ?? DatabaseName, true, Sqlite).ConfigureWarnings(w => w.Ignore(CoreEventId.ManyServiceProvidersCreatedWarning))
             .Options);
         context.Database.OpenConnection();
         return context;

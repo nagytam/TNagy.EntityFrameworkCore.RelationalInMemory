@@ -57,4 +57,47 @@ public enum RelationalInMemoryCompatibility
     /// foreign keys and check constraints are declared but not enforced, as the database documents; NOT NULL is enforced.
     /// </summary>
     Snowflake,
+
+    /// <summary>
+    /// Apache Derby 10.17: double-quoted identifiers, OFFSET ... FETCH NEXT, GENERATED AS IDENTITY, BOOLEAN, VARCHAR
+    /// with a length, case-sensitive text that is compared with trailing blanks ignored, NULLs sort last in ascending order.
+    /// </summary>
+    Derby,
+
+    /// <summary>
+    /// CockroachDB: PostgreSQL syntax with INT2/INT4/INT8, BOOL, STRING and BYTES types, LIMIT/OFFSET and enforced constraints.
+    /// </summary>
+    CockroachDb,
+
+    /// <summary>
+    /// TiDB: the MySQL syntax and rules, with case-sensitive text (its default binary collation).
+    /// </summary>
+    TiDb,
+
+    /// <summary>
+    /// SAP HANA: double-quoted identifiers, LIMIT/OFFSET, NVARCHAR and VARBINARY types, enforced constraints.
+    /// </summary>
+    SapHana,
+
+    /// <summary>
+    /// Teradata: double-quoted identifiers, FETCH FIRST paging, BYTEINT in place of BOOLEAN, enforced constraints.
+    /// </summary>
+    Teradata,
+
+    /// <summary>
+    /// IBM Informix: double-quoted identifiers, LIMIT/OFFSET, BOOLEAN, LVARCHAR and BYTE types, enforced constraints.
+    /// </summary>
+    Informix,
+
+    /// <summary>
+    /// Databricks SQL (Spark SQL with Delta tables): backtick identifiers, double-quoted and backslash-escaped strings,
+    /// STRING and TIMESTAMP_NTZ types. Keys are declared but not enforced; NOT NULL and CHECK are enforced.
+    /// </summary>
+    Databricks,
+
+    /// <summary>
+    /// Azure Synapse dedicated SQL pool: the SQL Server syntax and rules, with NVARCHAR(4000) as the longest text type.
+    /// Keys and check constraints are declared but not enforced; NOT NULL is enforced.
+    /// </summary>
+    AzureSynapse,
 }

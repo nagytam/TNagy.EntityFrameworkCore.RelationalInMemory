@@ -1,3 +1,4 @@
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using System.Globalization;
 using DuckDB.NET.Data;
 using Microsoft.EntityFrameworkCore;
@@ -18,13 +19,14 @@ public class DialectConformanceTests : RelationalInMemoryTestBase
     private const RelationalInMemoryCompatibility DuckDb = RelationalInMemoryCompatibility.DuckDb;
     private const RelationalInMemoryCompatibility H2 = RelationalInMemoryCompatibility.H2;
     private const RelationalInMemoryCompatibility HsqlDb = RelationalInMemoryCompatibility.HsqlDb;
+    private const RelationalInMemoryCompatibility Derby = RelationalInMemoryCompatibility.Derby;
     private const RelationalInMemoryCompatibility Redshift = RelationalInMemoryCompatibility.Redshift;
     private const RelationalInMemoryCompatibility Snowflake = RelationalInMemoryCompatibility.Snowflake;
 
     private TestDbContext ContextFor(RelationalInMemoryCompatibility compatibility, bool enforceForeignKeys = true)
     {
         var context = new TestDbContext(new DbContextOptionsBuilder<TestDbContext>()
-            .UseRelationalInMemory(DatabaseName, enforceForeignKeys, compatibility)
+            .UseRelationalInMemory(DatabaseName, enforceForeignKeys, compatibility).ConfigureWarnings(w => w.Ignore(CoreEventId.ManyServiceProvidersCreatedWarning))
             .Options);
         context.Database.OpenConnection();
         return context;
@@ -282,5 +284,48 @@ public class DialectConformanceTests : RelationalInMemoryTestBase
         CollectionAssert.AreEqual(new[] { "NULL", "a", "b" }, Rows(context, "SELECT Value FROM Samples ORDER BY Value"));
         CollectionAssert.AreEqual(new[] { "1", "2", "3" }, Rows(context, "SELECT Id FROM Samples ORDER BY Id"));
         CollectionAssert.AreEqual(new[] { "a" }, Rows(context, "SELECT Value FROM Samples WHERE Value IS NOT NULL ORDER BY Value OFFSET 0 ROWS FETCH FIRST 1 ROWS ONLY"));
+    }
+
+    [TestMethod]
+    public void Derby_Emulation_MatchesRecordedDerbyResults()
+    {
+        // Recorded from Apache Derby 10.17.1.0 (embedded) with the statements of each assertion.
+        using var context = ContextFor(Derby);
+        CreateItems(context);
+
+        CollectionAssert.AreEqual(new[] { "ink", "pen", "box", "cup" }, Rows(context, "SELECT Name FROM Items ORDER BY Note, Name"));
+        CollectionAssert.AreEqual(new[] { "box", "cup", "pen", "ink" }, Rows(context, "SELECT Name FROM Items ORDER BY Note DESC, Name"));
+        CollectionAssert.AreEqual(new[] { "2", "3" }, Rows(context, "SELECT Id FROM Items ORDER BY Id OFFSET 1 ROWS FETCH NEXT 2 ROWS ONLY"));
+        CollectionAssert.AreEqual(new[] { "1|0" }, Rows(context, "SELECT 'abc' = 'abc  ', 'a' = 'A'"));
+        CollectionAssert.AreEqual(new[] { "3|2|-1" }, Rows(context, "SELECT 7 / 2, CAST(2.5 AS INTEGER), CAST(-1.5 AS INTEGER)"));
+        CollectionAssert.AreEqual(new[] { "NULL" }, Rows(context, "SELECT 'a' || CAST(NULL AS VARCHAR(2))"));
+        CollectionAssert.AreEqual(new[] { "1|0" }, Rows(context, "SELECT TRUE, FALSE"));
+    }
+
+    [TestMethod]
+    public void Derby_Errors_CarryTheDerbySqlStates()
+    {
+        using var context = ContextFor(Derby);
+        Run(context, "CREATE TABLE Parents (Id INTEGER PRIMARY KEY)");
+        Run(context, "CREATE TABLE Children (Id INTEGER PRIMARY KEY, ParentId INTEGER REFERENCES Parents (Id), Qty INTEGER CHECK (Qty > 0), Name VARCHAR(3) NOT NULL)");
+        Run(context, "INSERT INTO Parents (Id) VALUES (1)");
+
+        var duplicate = EngineError(() => Run(context, "INSERT INTO Parents (Id) VALUES (1)"));
+        Assert.AreEqual((30000, "23505"), (duplicate.ErrorCode, duplicate.SqlState));
+
+        var orphan = EngineError(() => Run(context, "INSERT INTO Children (Id, ParentId, Qty, Name) VALUES (1, 99, 1, 'a')"));
+        Assert.AreEqual((30000, "23503"), (orphan.ErrorCode, orphan.SqlState));
+
+        var notNull = EngineError(() => Run(context, "INSERT INTO Children (Id, ParentId, Qty, Name) VALUES (2, 1, 1, NULL)"));
+        Assert.AreEqual((30000, "23502"), (notNull.ErrorCode, notNull.SqlState));
+
+        var check = EngineError(() => Run(context, "INSERT INTO Children (Id, ParentId, Qty, Name) VALUES (3, 1, -1, 'a')"));
+        Assert.AreEqual((30000, "23513"), (check.ErrorCode, check.SqlState));
+
+        var tooLong = EngineError(() => Run(context, "INSERT INTO Children (Id, ParentId, Qty, Name) VALUES (4, 1, 1, 'abcd')"));
+        Assert.AreEqual((30000, "22001"), (tooLong.ErrorCode, tooLong.SqlState));
+
+        var missing = EngineError(() => Run(context, "SELECT * FROM NoSuchTable"));
+        Assert.AreEqual((30000, "42X05"), (missing.ErrorCode, missing.SqlState));
     }
 }

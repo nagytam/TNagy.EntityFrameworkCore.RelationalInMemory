@@ -1,3 +1,4 @@
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using TNagy.EntityFrameworkCore.RelationalInMemory.Tests.Model;
@@ -18,7 +19,7 @@ public abstract class CoverageTestBase
     protected CoverageDbContext CreateContext(bool enforceForeignKeys = true)
     {
         var options = new DbContextOptionsBuilder<CoverageDbContext>()
-            .UseRelationalInMemory(DatabaseName, enforceForeignKeys)
+            .UseRelationalInMemory(DatabaseName, enforceForeignKeys).ConfigureWarnings(w => w.Ignore(CoreEventId.ManyServiceProvidersCreatedWarning))
             .Options;
         var context = new CoverageDbContext(options);
         context.Database.EnsureCreated();

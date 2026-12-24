@@ -339,7 +339,7 @@ internal sealed class Parser
     /// row as ROW(...); every dialect accepts the ROW form. A bare list is a query in the other dialects.
     /// </summary>
     private bool StartsTableConstructor() =>
-        IsWord("VALUES") && ((IsSymbol("(", 1) && _compatibility is not (RelationalInMemoryCompatibility.MySql or RelationalInMemoryCompatibility.MariaDb))
+        IsWord("VALUES") && ((IsSymbol("(", 1) && _compatibility is not (RelationalInMemoryCompatibility.MySql or RelationalInMemoryCompatibility.MariaDb or RelationalInMemoryCompatibility.TiDb))
             || (IsWord("ROW", 1) && IsSymbol("(", 2)));
 
     /// <summary>

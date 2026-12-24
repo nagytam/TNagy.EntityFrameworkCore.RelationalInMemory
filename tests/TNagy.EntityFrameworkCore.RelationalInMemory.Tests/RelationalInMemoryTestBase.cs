@@ -1,3 +1,4 @@
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using TNagy.EntityFrameworkCore.RelationalInMemory.Tests.Model;
@@ -25,13 +26,13 @@ public abstract class RelationalInMemoryTestBase
 
     protected static DbContextOptions<TestDbContext> OptionsFor(string databaseName, bool enforceForeignKeys = true) =>
         new DbContextOptionsBuilder<TestDbContext>()
-            .UseRelationalInMemory(databaseName, enforceForeignKeys)
+            .UseRelationalInMemory(databaseName, enforceForeignKeys).ConfigureWarnings(w => w.Ignore(CoreEventId.ManyServiceProvidersCreatedWarning))
             .Options;
 
     /// <summary>Options for the SQLite dialect, used by tests of SQLite-written DDL.</summary>
     protected static DbContextOptions<TestDbContext> SqliteOptionsFor(string databaseName, bool enforceForeignKeys = true) =>
         new DbContextOptionsBuilder<TestDbContext>()
-            .UseRelationalInMemory(databaseName, enforceForeignKeys, RelationalInMemoryCompatibility.Sqlite)
+            .UseRelationalInMemory(databaseName, enforceForeignKeys, RelationalInMemoryCompatibility.Sqlite).ConfigureWarnings(w => w.Ignore(CoreEventId.ManyServiceProvidersCreatedWarning))
             .Options;
 
     protected TestDbContext CreateContext(bool enforceForeignKeys = true)

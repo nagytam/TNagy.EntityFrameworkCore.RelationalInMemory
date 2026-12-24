@@ -1,3 +1,4 @@
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Migrations;
@@ -12,7 +13,7 @@ public class MigrationTests : RelationalInMemoryTestBase
 {
     private DbContextOptions<WidgetContext> Options(RelationalInMemoryCompatibility compatibility = RelationalInMemoryCompatibility.PostgreSql) =>
         new DbContextOptionsBuilder<WidgetContext>()
-            .UseRelationalInMemory(DatabaseName, true, compatibility)
+            .UseRelationalInMemory(DatabaseName, true, compatibility).ConfigureWarnings(w => w.Ignore(CoreEventId.ManyServiceProvidersCreatedWarning))
             .RecordStatements()
             .Options;
 

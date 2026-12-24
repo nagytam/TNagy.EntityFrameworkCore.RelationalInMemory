@@ -1,3 +1,4 @@
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using TNagy.EntityFrameworkCore.RelationalInMemory.Tests.Model;
@@ -10,7 +11,7 @@ public abstract class KeysTestBase : RelationalInMemoryTestBase
     protected KeysDbContext CreateKeysContext(string? databaseName = null)
     {
         var options = new DbContextOptionsBuilder<KeysDbContext>()
-            .UseRelationalInMemory(databaseName ?? DatabaseName)
+            .UseRelationalInMemory(databaseName ?? DatabaseName).ConfigureWarnings(w => w.Ignore(CoreEventId.ManyServiceProvidersCreatedWarning))
             .Options;
 
         var context = new KeysDbContext(options);

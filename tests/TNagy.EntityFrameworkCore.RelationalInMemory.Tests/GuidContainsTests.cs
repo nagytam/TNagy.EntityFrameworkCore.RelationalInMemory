@@ -1,3 +1,4 @@
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
@@ -23,7 +24,7 @@ public class GuidContainsTests : RelationalInMemoryTestBase
 
     private PollsContext Create()
     {
-        var context = new PollsContext(new DbContextOptionsBuilder<PollsContext>().UseRelationalInMemory(DatabaseName).Options);
+        var context = new PollsContext(new DbContextOptionsBuilder<PollsContext>().UseRelationalInMemory(DatabaseName).ConfigureWarnings(w => w.Ignore(CoreEventId.ManyServiceProvidersCreatedWarning)).Options);
         context.Database.EnsureCreated();
         return context;
     }

@@ -793,7 +793,7 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
     private static IReadOnlyList<Expr> GroupKeys(IReadOnlyList<Expr> groupBy, List<Projection> items, Scope scope)
     {
         if (groupBy.Count == 0 || DialectScope.Current is not (RelationalInMemoryCompatibility.Sqlite or RelationalInMemoryCompatibility.PostgreSql
-            or RelationalInMemoryCompatibility.MySql or RelationalInMemoryCompatibility.MariaDb))
+            or RelationalInMemoryCompatibility.MySql or RelationalInMemoryCompatibility.MariaDb or RelationalInMemoryCompatibility.TiDb))
         {
             return groupBy;
         }

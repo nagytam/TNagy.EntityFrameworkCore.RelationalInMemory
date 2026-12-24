@@ -15,11 +15,11 @@ public class InMemoryComparisonTests
     private static DbContextOptions<TestDbContext> InMemoryOptions(string name) =>
         new DbContextOptionsBuilder<TestDbContext>()
             .UseInMemoryDatabase(name)
-            .ConfigureWarnings(w => w.Ignore(InMemoryEventId.TransactionIgnoredWarning))
+            .ConfigureWarnings(w => w.Ignore(InMemoryEventId.TransactionIgnoredWarning, CoreEventId.ManyServiceProvidersCreatedWarning))
             .Options;
 
     private static DbContextOptions<TestDbContext> RelationalOptions(string name) =>
-        new DbContextOptionsBuilder<TestDbContext>().UseRelationalInMemory(name).Options;
+        new DbContextOptionsBuilder<TestDbContext>().UseRelationalInMemory(name).ConfigureWarnings(w => w.Ignore(CoreEventId.ManyServiceProvidersCreatedWarning)).Options;
 
     [TestMethod]
     public void InMemory_AcceptsForeignKeyViolation_WhichRelationalInMemoryRejects()

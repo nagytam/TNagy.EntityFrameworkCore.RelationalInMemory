@@ -1,3 +1,4 @@
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Migrations;
@@ -429,7 +430,7 @@ public class IndexSupportTests : DdlTestBase
 
     private static DbContextOptions<DescendingContext> DescendingOptions() =>
         new DbContextOptionsBuilder<DescendingContext>()
-            .UseRelationalInMemory(DescendingDatabase, true, RelationalInMemoryCompatibility.Sqlite)
+            .UseRelationalInMemory(DescendingDatabase, true, RelationalInMemoryCompatibility.Sqlite).ConfigureWarnings(w => w.Ignore(CoreEventId.ManyServiceProvidersCreatedWarning))
             .Options;
 
     private const string DescendingDatabase = "index-support-model";

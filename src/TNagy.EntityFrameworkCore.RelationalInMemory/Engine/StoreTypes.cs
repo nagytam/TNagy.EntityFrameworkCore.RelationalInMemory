@@ -13,17 +13,18 @@ internal static class StoreTypes
     private static readonly HashSet<string> IntegerNames = new(StringComparer.OrdinalIgnoreCase)
     {
         "smallint", "int", "integer", "bigint", "tinyint", "mediumint", "int1", "int2", "int3", "int4", "int8",
-        "bit", "boolean", "bool", "serial", "bigserial", "smallserial", "year",
+        "bit", "boolean", "bool", "serial", "bigserial", "smallserial", "year", "byteint",
     };
 
     private static readonly HashSet<string> RealNames = new(StringComparer.OrdinalIgnoreCase)
     {
-        "real", "float", "float4", "float8", "double", "binary_float", "binary_double", "decfloat",
+        "real", "float", "float4", "float8", "double", "binary_float", "binary_double", "decfloat", "smallfloat",
     };
 
     private static readonly HashSet<string> BlobNames = new(StringComparer.OrdinalIgnoreCase)
     {
         "binary", "varbinary", "bytea", "blob", "longblob", "mediumblob", "tinyblob", "raw", "image", "rowversion", "varbyte",
+        "bytes", "byte",
     };
 
     private static readonly HashSet<string> SizedTextNames = new(StringComparer.OrdinalIgnoreCase)
@@ -35,13 +36,13 @@ internal static class StoreTypes
     private static readonly HashSet<string> TextNames = new(StringComparer.OrdinalIgnoreCase)
     {
         // Character and large text.
-        "text", "ntext", "tinytext", "mediumtext", "longtext", "clob", "nclob", "long", "longvarchar",
+        "text", "ntext", "tinytext", "mediumtext", "longtext", "clob", "nclob", "long", "longvarchar", "lvarchar",
         "graphic", "vargraphic", "dbclob", "string", "name", "sysname",
         // Exact decimals and money: stored as exact text.
         "decimal", "dec", "numeric", "fixed", "number", "money", "smallmoney",
         // Date and time.
         "date", "time", "timetz", "timestamp", "timestamptz", "timestamp_ntz", "timestamp_tz", "datetime", "datetime2",
-        "smalldatetime", "datetimeoffset", "interval",
+        "smalldatetime", "datetimeoffset", "interval", "secondDate",
         // Identifiers, structured and document types.
         "uuid", "uniqueidentifier", "xml", "xmltype", "json", "jsonb", "enum", "set", "sql_variant", "inet4", "inet6",
         "inet", "cidr", "macaddr", "macaddr8", "rowid", "urowid", "bfile",
