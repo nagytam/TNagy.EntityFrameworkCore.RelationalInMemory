@@ -907,11 +907,13 @@ or dropping a column is refused while a check, a filtered index or a foreign key
     sequence privileges (their grants are accepted and not checked), object ownership and passwords. A role other than a
     superuser cannot change the schema, grants or policies, read or write files, back up, or write through a view. A table
     with row level security or a security policy cannot be renamed.
-  - Procedural code: package types, cursors and initialisation blocks, access to a package variable from outside its
-    package or through `INTO`, unqualified calls between members of one package (write `package.member`), record and object
-    types, associative arrays with string keys, and exception conditions other than the constraint violations,
-    `NO_DATA_FOUND` and `OTHERS`. A `BEFORE` trigger cannot skip a row of a table that other rows reference by foreign key.
-    A database whose packages declare variables cannot be backed up.
+  - Procedural code: access to a package variable from outside its package or through `INTO`, package variables of record
+    or collection types, records or objects nested in records or collections, object methods and object columns, `KEYSET`
+    and `DYNAMIC` cursors, `WHERE CURRENT OF`, and MySQL handlers other than `NOT FOUND`. A `BEFORE` trigger cannot skip a
+    row of a table that other rows reference by foreign key. A database whose packages declare variables, types, cursors or
+    an initialisation block, or call their members without the package name, cannot be backed up.
+  - Commands: `ATTACH`, `DETACH`, `BACKUP`, `RESTORE`, `KILL`, `COPY` to `STDOUT` or from `STDIN`, index reads of
+    `HANDLER`, and `DBCC` other than checks, cache clearing and `CHECKIDENT`. A cursor reads the rows as they were when it opened.
   - Data changes: joined `UPDATE` and `DELETE` write tables only (not views), with no `ORDER BY` or `LIMIT`. `MERGE`,
     joined writes, `OUTPUT` and `UPDATE … FROM` are refused on a table with an `INSTEAD OF` trigger. `ON CONFLICT ON
     CONSTRAINT` knows a primary key only as `table_pkey` or `PK_table`, not by a name written with `CONSTRAINT`.

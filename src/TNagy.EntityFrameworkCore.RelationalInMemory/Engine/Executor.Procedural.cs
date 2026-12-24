@@ -116,6 +116,7 @@ internal sealed partial class Executor
     private QueryResult Try(TryStmt s)
     {
         var before = _catalog.Snapshot();
+        var signals = ConnectionState?.Signals.Count ?? 0;
         try
         {
             return RunBlock(s.Try);
@@ -124,29 +125,29 @@ internal sealed partial class Executor
         {
             var handler = s.Handlers is null
                 ? s.Catch
-                : s.Handlers.FirstOrDefault(h => h.Conditions.Any(c => Matches(c, exception.Code))).Body;
+                : s.Handlers.FirstOrDefault(h => h.Conditions.Any(c => Matches(c, exception))).Body;
             if (handler is null)
             {
                 throw;
             }
 
             _catalog.Restore(before);
+            // The failed block's NOTIFY and LISTEN go with its writes.
+            ConnectionState?.Signals.RemoveRange(signals, ConnectionState.Signals.Count - signals);
             Assign("error_message", exception.Message);
             Assign("sqlerrm", exception.Message);
-            return RunBlock(handler);
+            var outer = _handling;
+            _handling = exception;
+            try
+            {
+                return RunBlock(handler);
+            }
+            finally
+            {
+                _handling = outer;
+            }
         }
     }
-
-    private static bool Matches(string condition, RelationalInMemoryErrorCode code) => condition.ToUpperInvariant() switch
-    {
-        "OTHERS" or "SQLEXCEPTION" => true,
-        "UNIQUE_VIOLATION" or "DUP_VAL_ON_INDEX" => code is RelationalInMemoryErrorCode.UniqueViolation or RelationalInMemoryErrorCode.PrimaryKeyViolation,
-        "FOREIGN_KEY_VIOLATION" => code == RelationalInMemoryErrorCode.ForeignKeyViolation,
-        "CHECK_VIOLATION" => code == RelationalInMemoryErrorCode.CheckViolation,
-        "NOT_NULL_VIOLATION" => code == RelationalInMemoryErrorCode.NotNullViolation,
-        "NO_DATA_FOUND" => code == RelationalInMemoryErrorCode.NotFound,
-        _ => throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotSupported, $"Exception condition {condition} is not supported."),
-    };
 
     private List<long> Limited(TableData table, List<long> rowIds, RowLimit? limit, string? alias)
     {
@@ -264,10 +265,6 @@ internal sealed partial class Executor
 
         return QueryResult.Empty();
     }
-
-    private QueryResult Raise(RaiseStmt s) => throw new RelationalInMemoryException(
-        RelationalInMemoryErrorCode.InvalidValue,
-        s.Message is null ? "The statement raised an error." : Convert.ToString(Value(s.Message), System.Globalization.CultureInfo.InvariantCulture)!);
 
     // ---- statement-level and INSTEAD OF triggers ----
 

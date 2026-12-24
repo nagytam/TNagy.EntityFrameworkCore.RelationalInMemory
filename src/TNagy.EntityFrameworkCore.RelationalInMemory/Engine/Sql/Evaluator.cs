@@ -266,7 +266,16 @@ internal static partial class Evaluator
             case CastExpr cast:
                 if (!cast.Try)
                 {
-                    return InRange(Cast(Eval(cast.Operand, ctx), cast.TypeName), cast.TypeName);
+                    var operand = Eval(cast.Operand, ctx);
+                    try
+                    {
+                        return InRange(Cast(operand, cast.TypeName), cast.TypeName);
+                    }
+                    catch (RelationalInMemoryException exception) when (exception.Code == RelationalInMemoryErrorCode.InvalidValue)
+                    {
+                        exception.Condition ??= "conversion";
+                        throw;
+                    }
                 }
 
                 var source = Eval(cast.Operand, ctx);
@@ -384,7 +393,7 @@ internal static partial class Evaluator
             return null;
         }
 
-        throw new RelationalInMemoryException(RelationalInMemoryErrorCode.InvalidValue, "Division by zero.");
+        throw new RelationalInMemoryException(RelationalInMemoryErrorCode.InvalidValue, "Division by zero.") { Condition = "division_by_zero" };
     }
 
     private static object? EvalBinary(BinaryOp binary, EvalContext ctx)

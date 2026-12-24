@@ -86,7 +86,7 @@ internal static class SqlValue
         {
             throw new RelationalInMemoryException(
                 RelationalInMemoryErrorCode.InvalidValue,
-                $"The value '{value}' cannot be stored in column '{column}' of type {affinity}.");
+                $"The value '{value}' cannot be stored in column '{column}' of type {affinity}.") { Condition = "conversion" };
         }
 
         throw new RelationalInMemoryException(RelationalInMemoryErrorCode.InvalidValue, $"Unknown affinity {affinity}.");

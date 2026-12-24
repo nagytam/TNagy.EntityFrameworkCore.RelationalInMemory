@@ -356,6 +356,23 @@ Tests are in `BatchStatementTests`.
 | `TIMESTAMPDIFF`, `TIMESTAMPADD` | MySQL family, Databricks, Snowflake | `BatchAreaFixTests` |
 | `ALTER INDEX ... RENAME` of an expression index | where `ALTER INDEX` is accepted | `BatchAreaFixTests` |
 
+## Cursors, prepared statements and commands
+
+| Feature | Behaviour |
+|---------|-----------|
+| Cursors | T-SQL `DECLARE`, `OPEN`, `FETCH`, `CLOSE`, `DEALLOCATE` and `@@FETCH_STATUS`; PostgreSQL's top-level `DECLARE`, `FETCH` in every direction, `MOVE`, `CLOSE`, `WITH HOLD`; PL/SQL and PL/pgSQL cursor parameters, `FOR` loops over a cursor, `OPEN ... FOR`, `%FOUND`, `%NOTFOUND`, `%ISOPEN`, `%ROWCOUNT`. A cursor reads the rows as they were when it opened, so `KEYSET`, `DYNAMIC` and `WHERE CURRENT OF` are refused |
+| Prepared statements | `PREPARE`, `EXECUTE`, `DEALLOCATE` in PostgreSQL and MySQL, kept by the connection |
+| `LISTEN`, `NOTIFY`, `UNLISTEN`, `pg_notify` | PostgreSQL. Sent when the transaction commits, to the `Notification` event of `RelationalInMemoryConnection`, on the committing thread |
+| `PRINT`, `WAITFOR` | SQL Server. `PRINT` raises the connection's `InfoMessage` event; `WAITFOR` really waits, up to the command timeout |
+| Exception conditions | The common PL/pgSQL condition names, `SQLSTATE '...'`, the PL/SQL predefined exceptions and declared exceptions |
+| Packages | Specification and body declarations of record, collection and `REF CURSOR` types, cursors, variables and exceptions; an initialisation block that sets variables; unqualified calls between members |
+| Records, objects and arrays | `RECORD` types, `record` and `%ROWTYPE` variables, Oracle object types for variables, associative arrays with string keys |
+| `SHOW` | PostgreSQL settings; MySQL `SHOW COLUMNS`, `SHOW CREATE TABLE`, `SHOW TABLES` |
+| MySQL | `DESCRIBE table`, `RENAME TABLE`, `HANDLER` reads in table order |
+| `FLASHBACK TABLE ... TO BEFORE DROP`, `PURGE` | Oracle. A dropped table is kept without its foreign keys |
+| `DBCC` | The consistency checks and cache clearing do nothing; `CHECKIDENT ... RESEED` sets the identity counter |
+| Refused | `ATTACH`, `DETACH`, `BACKUP`, `RESTORE`, `KILL`, `COPY` to `STDOUT` or from `STDIN` (ADO.NET has no surface for the stream), other `DBCC` commands, two-phase commit |
+
 ## Features covered by their own test files
 
 | Feature | Tests |
@@ -371,6 +388,7 @@ Tests are in `BatchStatementTests`.
 | Triggers that skip rows, set-returning functions, `age()`, append-only and FTS5 tables | `RowsAndTableKindTests` |
 | Package variables, collection methods, English stemming and quantified graph paths | `PackageAndPathTests` |
 | Property graphs, `COPY`, XML schema collections, temporal keys and `NOT ENFORCED` constraints | `SpecialisedFeatureTests` |
+| Cursors, prepared statements, `LISTEN`/`NOTIFY`, `PRINT`, `WAITFOR`, exception conditions, package types and cursors, and utility commands | `ProceduralCommandTests` |
 | `CREATE TABLE … LIKE`, further `ALTER TABLE` forms, `ALTER SCHEMA`, `ALTER POLICY` and security policies | `SchemaChangeAndSecurityPolicyTests` |
 | Roles, `GRANT` and `REVOKE`, row level security, `LOAD DATA` and `BULK INSERT` | `SecurityAndBulkLoadTests` |
 

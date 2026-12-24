@@ -68,7 +68,7 @@ internal sealed partial class Parser
         parser.ResolveNamedWindows(0, final: true);
         if (statement is QueryStmt selected && parser._intoVariables is { } targets)
         {
-            return new SelectIntoStmt(targets, selected);
+            return new SelectIntoStmt(targets, selected) { Strict = parser._intoStrict };
         }
 
         if (statement is QueryStmt query && parser._selectInto is { } into)
@@ -194,6 +194,11 @@ internal sealed partial class Parser
         if (SchemaObjectStatement() is { } schemaObject)
         {
             return schemaObject;
+        }
+
+        if (CommandStatement() is { } command)
+        {
+            return command;
         }
 
         if (Procedural() is { } procedural)
@@ -627,6 +632,7 @@ internal sealed partial class Parser
         // SELECT ... INTO new_table FROM ... creates the table from the query's rows.
         if (AcceptWord("INTO"))
         {
+            _intoStrict |= _variables.Count > 0 && AcceptWord("STRICT");
             if (IsVariableAhead())
             {
                 _intoVariables = VariableList();
@@ -3381,7 +3387,8 @@ internal sealed partial class Parser
 
         ExpectWord("TABLE");
         var ifExists = AcceptIfExists();
-        return new DropTableStmt(Identifier(), ifExists);
+        var dropped = new DropTableStmt(Identifier(), ifExists);
+        return _compatibility == RelationalInMemoryCompatibility.Oracle && AcceptWord("PURGE") ? dropped with { Purge = true } : dropped;
     }
 
     private PragmaStmt Pragma()
@@ -4038,6 +4045,7 @@ internal sealed partial class Parser
             name = name.ToUpperInvariant() is "DBO" or "PUBLIC" or "PG_CATALOG" or "SYS" ? member : name + "." + member;
         }
 
+        name = Member(name);
         if (_collectionTypes.Contains(name) && AcceptSymbol("("))
         {
             var items = IsSymbol(")") ? [] : ExpressionList();

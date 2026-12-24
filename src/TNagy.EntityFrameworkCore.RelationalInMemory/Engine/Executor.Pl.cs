@@ -12,7 +12,6 @@ internal sealed partial class Executor
     private IReadOnlyList<string>? _resultColumns;
     private readonly List<object?[]> _resultRows = [];
     private Statement? _notFoundHandler;
-    private readonly Dictionary<string, (QueryStmt Query, List<object?[]>? Rows, int Position)> _cursors = new(StringComparer.OrdinalIgnoreCase);
 
     private static RelationalInMemoryException Unsupported(string message) => new(RelationalInMemoryErrorCode.NotSupported, message);
 
@@ -153,71 +152,6 @@ internal sealed partial class Executor
             s.Body);
     }
 
-    private QueryResult DeclareCursor(DeclareCursorStmt s)
-    {
-        _cursors[s.Name] = (s.Query, null, 0);
-        return QueryResult.Empty();
-    }
-
-    private (QueryStmt Query, List<object?[]>? Rows, int Position) Cursor(string name) =>
-        _cursors.TryGetValue(name, out var cursor)
-            ? cursor
-            : throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotFound, $"No cursor named {name}.");
-
-    private QueryResult CursorStatement(CursorStmt s)
-    {
-        var cursor = Cursor(s.Name);
-        switch (s.Kind)
-        {
-            case "OPEN":
-                _cursors[s.Name] = (cursor.Query, RunQuery(cursor.Query, outer: null).Rows, 0);
-                break;
-            case "CLOSE":
-                _cursors[s.Name] = (cursor.Query, null, 0);
-                break;
-            default:
-                _cursors.Remove(s.Name);
-                break;
-        }
-
-        return QueryResult.Empty();
-    }
-
-    private QueryResult Fetch(FetchStmt s)
-    {
-        var (query, rows, position) = Cursor(s.Cursor);
-        if (rows is null)
-        {
-            throw new RelationalInMemoryException(RelationalInMemoryErrorCode.InvalidValue, $"Cursor {s.Cursor} is not open.");
-        }
-
-        var found = position < rows.Count;
-        if (s.Bulk)
-        {
-            for (var i = 0; i < s.Into.Count; i++)
-            {
-                Assign(s.Into[i], rows.Skip(position).Select(r => r[i]).ToArray());
-            }
-
-            _cursors[s.Cursor] = (query, rows, rows.Count);
-        }
-        else if (found)
-        {
-            for (var i = 0; i < s.Into.Count; i++)
-            {
-                Assign(s.Into[i], rows[position][i]);
-            }
-
-            _cursors[s.Cursor] = (query, rows, position + 1);
-        }
-
-        Found(found);
-        Assign("@@fetch_status", found ? 0L : -1L);
-        Assign(s.Cursor + "%notfound", found ? 0L : 1L);
-        Assign(s.Cursor + "%found", found ? 1L : 0L);
-        return QueryResult.Empty();
-    }
-
     private void Found(bool found)
     {
         Assign("found", found ? 1L : 0L);
@@ -235,7 +169,8 @@ internal sealed partial class Executor
 
     private QueryResult SelectInto(SelectIntoStmt s)
     {
-        var rows = RunQuery(s.Query, outer: null).Rows;
+        var result = RunQuery(s.Query, outer: null);
+        var rows = result.Rows;
         if (s.Bulk)
         {
             for (var i = 0; i < s.Names.Count; i++)
@@ -247,15 +182,18 @@ internal sealed partial class Executor
             return QueryResult.Empty();
         }
 
-        if (rows.Count == 0 && DialectScope.Current == RelationalInMemoryCompatibility.Oracle)
+        if (rows.Count == 0 && (s.Strict || DialectScope.Current == RelationalInMemoryCompatibility.Oracle))
         {
-            throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotFound, "SELECT INTO found no row.");
+            throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotFound, "SELECT INTO found no row.") { Condition = "no_data_found" };
         }
 
-        for (var i = 0; i < s.Names.Count; i++)
+        if (rows.Count > 1 && (s.Strict || DialectScope.Current is RelationalInMemoryCompatibility.Oracle
+            or RelationalInMemoryCompatibility.MySql or RelationalInMemoryCompatibility.MariaDb))
         {
-            Assign(s.Names[i], rows.Count > 0 ? rows[0][i] : null);
+            throw new RelationalInMemoryException(RelationalInMemoryErrorCode.InvalidValue, "SELECT INTO found more than one row.") { Condition = "too_many_rows" };
         }
+
+        AssignRow(s.Names, result.Columns, rows.Count > 0 ? rows[0] : null);
 
         Found(rows.Count > 0);
         return QueryResult.Empty();

@@ -81,6 +81,12 @@ public sealed class BusyDatabaseSimulation
     /// <summary>The delay for one commit, with jitter applied.</summary>
     internal TimeSpan CommitDelayWithJitter() => Jittered(CommitDelay);
 
+    /// <summary>Statements on cursors, prepared statements and other connection state, which write no data.</summary>
+    private static readonly HashSet<string> ConnectionCommands = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "FETCH", "CLOSE", "PREPARE", "DEALLOCATE", "DESCRIBE", "LISTEN", "UNLISTEN", "PRINT", "WAITFOR", "HANDLER",
+    };
+
     /// <summary>Whether the statement only reads data.</summary>
     internal static bool IsReadStatement(string commandText)
     {
@@ -98,7 +104,8 @@ public sealed class BusyDatabaseSimulation
             || word.Equals("VALUES", StringComparison.OrdinalIgnoreCase)
             || word.Equals("PRAGMA", StringComparison.OrdinalIgnoreCase)
             || word.Equals("EXPLAIN", StringComparison.OrdinalIgnoreCase)
-            || word.Equals("SHOW", StringComparison.OrdinalIgnoreCase);
+            || word.Equals("SHOW", StringComparison.OrdinalIgnoreCase)
+            || ConnectionCommands.Contains(word.ToString());
     }
 
     /// <summary>Blocks the calling thread for the delay.</summary>

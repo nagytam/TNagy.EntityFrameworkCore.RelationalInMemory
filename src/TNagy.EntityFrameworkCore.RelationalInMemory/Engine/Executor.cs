@@ -146,7 +146,7 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
         InsertStmt insert => Statement(() => Insert(insert)),
         UpdateStmt update => Statement(() => Update(update)),
         DeleteStmt delete => Statement(() => Delete(delete)),
-        CreateTableStmt create => CreateTable(create),
+        CreateTableStmt create => CreateTable(WithoutObjectColumns(create)),
         CreateIndexStmt index => CreateIndex(index),
         CreateTempStmt temporary => CreateTemp(temporary),
         CreateExclusionStmt exclusion => CreateExclusion(exclusion),
@@ -155,7 +155,7 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
         RenameIndexStmt renameIndex => RenameIndex(renameIndex),
         AlterTableStmt alter => AlterTable(alter),
         PragmaStmt pragma => Pragma(pragma),
-        _ => throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotSupported, "Statement not supported here."),
+        _ => Command(statement),
     };
 
     QueryResult ISubqueryRunner.RunSubquery(QueryStmt query, EvalContext outer) => RunQuery(query, outer);
@@ -273,6 +273,7 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
             throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotFound, $"No procedure named {s.Name}.");
         }
 
+        EnsurePackageOf(s.Name);
         var constant = new EvalContext(new Scope([]), EvalContext.NoRow, _parameters, this);
         var supplied = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
         var position = 0;
@@ -2864,6 +2865,7 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
             _catalog.Remove(dropping.HistoryTable);
         }
 
+        Recycle(s);
         _catalog.Remove(s.Table);
 
         ForgetTableObjects(s.Table);
