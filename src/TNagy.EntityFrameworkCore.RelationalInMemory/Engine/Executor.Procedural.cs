@@ -326,6 +326,7 @@ internal sealed partial class Executor
             {
                 NestingDepth = NestingDepth + 1,
                 ConnectionState = ConnectionState,
+                _readsTransitionTables = true,
             };
             foreach (var body in trigger.Body)
             {
@@ -393,6 +394,7 @@ internal sealed partial class Executor
 
     private QueryResult InsertInstead(InsertStmt s)
     {
+        Demand(s.Table, "INSERT");
         var (view, _) = ViewRows(s.Table);
         var targets = s.Columns.Count == 0 ? Enumerable.Range(0, view.Columns.Count).ToList() : s.Columns.Select(c => ViewColumn(view, c)).ToList();
         var source = s.Query is null
@@ -419,6 +421,7 @@ internal sealed partial class Executor
 
     private QueryResult UpdateInstead(UpdateStmt s)
     {
+        Demand(s.Table, "UPDATE");
         var (view, rows) = ViewRows(s.Table);
         var scope = RowEvaluator.ScopeOf(view, s.Alias);
         var changes = new List<(object?[]? Old, object?[]? New)>();
@@ -445,6 +448,7 @@ internal sealed partial class Executor
 
     private QueryResult DeleteInstead(DeleteStmt s)
     {
+        Demand(s.Table, "DELETE");
         var (view, rows) = ViewRows(s.Table);
         var scope = RowEvaluator.ScopeOf(view, s.Alias);
         var changes = rows

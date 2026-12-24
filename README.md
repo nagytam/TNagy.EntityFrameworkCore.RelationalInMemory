@@ -347,6 +347,9 @@ you deploy to. `PRAGMA foreign_keys` cannot change inside a transaction, as in S
 | Procedural languages | PL/pgSQL (`$$` bodies, `DO` blocks, trigger functions with `EXECUTE FUNCTION`), PL/SQL anonymous blocks and procedures, and MySQL compound statements: declarations, `:=`, `SELECT … INTO`, `IF`/`ELSIF`, `WHILE`, `FOR` over a range or a query, `LOOP`, `REPEAT`, labels, `EXIT`/`LEAVE`/`CONTINUE`/`ITERATE`, cursors, `NOT FOUND` handlers, `EXCEPTION WHEN`, `RAISE`, and dynamic SQL (`EXECUTE IMMEDIATE`, `EXECUTE '…'`, `EXEC (…)`, `sp_executesql`) |
 | Packages and collections | Oracle `CREATE PACKAGE [BODY]` procedures and functions, `TABLE OF` and `VARRAY` types in blocks, `BULK COLLECT` and `FORALL`, package variables, collection `COUNT`, `FIRST`, `LAST`, `EXISTS`, `EXTEND`, `TRIM` and `DELETE`, function parameter defaults, and `USING` with dynamic SQL |
 | `COPY` | `COPY table TO/FROM 'file'` in CSV or text format, with `HEADER` and `DELIMITER`, and `COPY (query) TO`. Files must be under the system temporary directory |
+| Bulk loading | MySQL `LOAD DATA [LOCAL] INFILE` (`REPLACE` or `IGNORE`, `FIELDS TERMINATED BY` and `ENCLOSED BY '"'`, `IGNORE n LINES`, a column list) and SQL Server `BULK INSERT` (`FIELDTERMINATOR`, `FIRSTROW`, `FORMAT = 'CSV'`). Rows end with a newline. The same temporary-directory rule as `COPY` applies |
+| Roles and privileges | `CREATE`, `ALTER` and `DROP ROLE` or `USER` with `SUPERUSER`, `BYPASSRLS` and `IN ROLE`; role membership; `GRANT` and `REVOKE` of `SELECT`, `INSERT`, `UPDATE`, `DELETE` and `TRUNCATE` on tables and views, on all tables, and to `PUBLIC`. `SET ROLE`, `SET SESSION AUTHORIZATION`, `EXECUTE AS USER` and `REVERT`, `current_user` and `session_user` |
+| Row level security | `CREATE POLICY` (`PERMISSIVE` or `RESTRICTIVE`, `FOR`, `TO`, `USING`, `WITH CHECK`), `DROP POLICY` and `ALTER TABLE … ENABLE` or `DISABLE ROW LEVEL SECURITY`. Settings for policies with `SET app.name = …`, `current_setting`, `set_config` |
 | XML schemas | `CREATE XML SCHEMA COLLECTION` and `XML(collection)` columns, which reject documents that do not validate |
 | Property graphs | `CREATE PROPERTY GRAPH` and `GRAPH_TABLE (… MATCH (a IS person)-[IS knows]->(b IS person) COLUMNS (…))` over one path, with `{m,n}` quantifiers up to 10 and `ANY SHORTEST` |
 | Temporal keys and informational constraints | `UNIQUE (id, period WITHOUT OVERLAPS)` over a `PERIOD FOR` pair. A `NOT ENFORCED` check keeps its name and passes every row; a `NOT ENFORCED` foreign key is not recorded |
@@ -368,6 +371,25 @@ The complete list, with the test that covers each behaviour, is in
 
 The schema can be inspected with `PRAGMA table_info('Table')`, `PRAGMA index_list('Table')` and
 `PRAGMA foreign_key_list('Table')`. `PRAGMA foreign_keys` reads or sets enforcement for the connection.
+
+### Security
+
+A connection starts as the superuser, so nothing is checked until a test switches to a role:
+
+```sql
+CREATE ROLE ann;
+GRANT SELECT, INSERT, UPDATE ON docs TO ann;
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY own_rows ON docs USING (owner = current_user);
+SET ROLE ann;      -- now only ann's rows can be read or written
+RESET ROLE;
+```
+
+`SET ROLE` is how a test takes on an identity; it is not a sandbox, because the same connection can `RESET ROLE`. A
+missing privilege or a row refused by a policy fails with `RelationalInMemoryErrorCode.PermissionDenied`. Views read their
+tables with the superuser's rights, as a PostgreSQL view reads with its owner's. Closing the connection forgets the role
+and settings. Backups include roles, grants and policies. `GRANT` names must exist: a script that grants to a role it did
+not create needs `CREATE ROLE` first.
 
 ## Simulating a busy or full database
 
@@ -866,6 +888,10 @@ or dropping a column is refused while a check, a filtered index or a foreign key
   - Constraints and tables: virtual tables other than FTS5, and updatable (history-keeping) ledger tables. `WITHOUT OVERLAPS` works over a `PERIOD FOR` pair of
     columns, not over a range-typed column. System-versioned tables cannot be backed up (`BackupToXml` refuses them), and
     `TRUNCATE` and `SYSTEM_VERSIONING = OFF` are refused on them.
+  - Security: privileges on columns, `DENY`, `ALTER POLICY`, SQL Server `CREATE SECURITY POLICY`, schema, routine and
+    sequence privileges (their grants are accepted and not checked), object ownership and passwords. A role other than a
+    superuser cannot change the schema, grants or policies, read or write files, back up, or write through a view. A table
+    with row level security cannot be renamed.
   - Procedural code: package types, cursors and initialisation blocks, access to a package variable from outside its
     package or through `INTO`, unqualified calls between members of one package (write `package.member`), record and object
     types, associative arrays with string keys, and exception conditions other than the constraint violations,
@@ -877,7 +903,7 @@ or dropping a column is refused while a check, a filtered index or a foreign key
   - Behaviour: fuzzy matching is ordinal and case-sensitive; collations have only their case rule; date functions read
     and write UTC, with no time zone conversion of stored `DATETIMEOFFSET` values; `DATEPART(weekday)` assumes Sunday is
     day 1; regular expressions use .NET syntax; `SKIP LOCKED` and `OF` row locks are refused (the lock is
-    database-wide); locking and table hints change nothing; `GRANT`, `REVOKE`, `ANALYZE`, `VACUUM` and similar
+    database-wide); locking and table hints change nothing; `ANALYZE`, `VACUUM` and similar
     statements are accepted and do nothing; `EXPLAIN` only reports whether an index is used.
 - Query plans are not computed. An equality lookup on the key of the primary key or of an unfiltered index (`WHERE col = value`,
   ANDed with other conditions) reads only the matching rows; every other query scans the table. Filtered indexes are not used

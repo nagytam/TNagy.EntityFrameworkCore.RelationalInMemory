@@ -233,6 +233,13 @@ internal sealed class Lexer
             }
         }
 
+        // MySQL's 'user'@'host'.
+        if (c == '@' && _pos + 1 < _sql.Length && _sql[_pos + 1] is '\'' or '`')
+        {
+            _pos++;
+            return new Token(TokenKind.Symbol, "@", null, start, _pos);
+        }
+
         if ("()+-*/%=<>,.;|&^~!#?[]:{}".Contains(c))
         {
             _pos++;

@@ -98,6 +98,24 @@ internal sealed record ColumnDef(
 /// </summary>
 internal sealed record UserTypeDef(string Name, string BaseType, bool NotNull, string? CheckSql, string? DefaultSql, string Sql, long Ordinal = 0);
 
+/// <summary>A role or user; there is no difference between them.</summary>
+internal sealed record RoleDef(string Name, bool Superuser, bool BypassRls, IReadOnlyList<string> MemberOf, long Ordinal = 0);
+
+/// <summary>The privileges one grantee holds on one table or view.</summary>
+internal sealed record PermissionDef(string Object, string Grantee, IReadOnlyList<string> Privileges, long Ordinal = 0)
+{
+    /// <summary>The object name of a grant on every table, including tables created later.</summary>
+    public const string AllTables = "*";
+}
+
+/// <summary>A row level security policy.</summary>
+internal sealed record PolicyDef(
+    string Name, string Table, bool Permissive, string Command, IReadOnlyList<string> Roles, Sql.Expr? Using, Sql.Expr? Check, string Sql,
+    long Ordinal = 0);
+
+/// <summary>Marks a table with row level security enabled.</summary>
+internal sealed record RowSecurityDef(string Table, long Ordinal = 0);
+
 /// <summary>A package's variables. Their values belong to a connection, as they belong to a session in Oracle.</summary>
 internal sealed record PackageDef(string Name, IReadOnlyList<(string Name, Sql.Expr? Default)> Variables, long Ordinal = 0);
 

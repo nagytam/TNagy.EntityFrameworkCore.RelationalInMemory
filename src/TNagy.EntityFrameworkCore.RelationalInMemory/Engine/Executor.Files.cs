@@ -73,6 +73,7 @@ internal sealed partial class Executor
 
     private QueryResult Copy(CopyStmt s)
     {
+        DemandSuperuser("read or write files");
         // SQL run against a test database must not reach the rest of the machine's files.
         var temporary = Path.GetFullPath(Path.GetTempPath());
         var path = Path.GetFullPath(s.Path);
@@ -134,10 +135,14 @@ internal sealed partial class Executor
 
     private QueryResult CopyFrom(CopyStmt s)
     {
-        var rows = Read(File.ReadAllText(s.Path), s.Csv, s.Delimiter).Skip(s.Header ? 1 : 0).ToList();
+        var rows = Read(File.ReadAllText(s.Path), s.Csv, s.Delimiter, s.Escapes ?? !s.Csv, s.EmptyIsNull ?? s.Csv).Skip(s.Header ? 1 : s.Skip).ToList();
         var columns = s.Columns ?? _catalog.Get(s.Table!).Def.Columns.Where(c => c.Generated is null).Select(c => c.Name).ToList();
         var insert = Parser.ParseStatement(
             $"INSERT INTO {s.Table} ({string.Join(", ", columns)}) VALUES ({string.Join(", ", columns.Select((_, i) => "@c" + i))})", DialectScope.Current);
+        if (s.Conflict is { } conflict && insert is InsertStmt statement)
+        {
+            insert = statement with { IgnoreConflicts = conflict == "IGNORE", ReplaceConflicts = conflict == "REPLACE" };
+        }
         foreach (var row in rows)
         {
             if (row.Count != columns.Count)
@@ -152,7 +157,7 @@ internal sealed partial class Executor
     }
 
     /// <summary>The rows of a CSV file, or of PostgreSQL's text format with backslash escapes and \N for NULL.</summary>
-    private static IEnumerable<List<string?>> Read(string text, bool csv, char delimiter)
+    private static IEnumerable<List<string?>> Read(string text, bool csv, char delimiter, bool escapes, bool emptyIsNull)
     {
         var row = new List<string?>();
         var field = new StringBuilder();
@@ -160,7 +165,7 @@ internal sealed partial class Executor
 
         void End()
         {
-            row.Add(isNull || (csv && !wasQuoted && field.Length == 0) ? null : field.ToString());
+            row.Add(isNull || (emptyIsNull && !wasQuoted && field.Length == 0) ? null : field.ToString());
             field.Clear();
             (wasQuoted, isNull) = (false, false);
         }
@@ -169,7 +174,13 @@ internal sealed partial class Executor
         {
             var c = text[i];
             started = true;
-            if (quoted)
+            if (escapes && c == '\\' && i + 1 < text.Length)
+            {
+                var next = text[++i];
+                isNull |= next == 'N' && field.Length == 0 && !quoted;
+                field.Append(next switch { 'n' => '\n', 'r' => '\r', 't' => '\t', _ => next });
+            }
+            else if (quoted)
             {
                 if (c != '"')
                 {
@@ -187,12 +198,6 @@ internal sealed partial class Executor
             else if (csv && c == '"')
             {
                 (quoted, wasQuoted) = (true, true);
-            }
-            else if (!csv && c == '\\' && i + 1 < text.Length)
-            {
-                var next = text[++i];
-                isNull |= next == 'N' && field.Length == 0;
-                field.Append(next switch { 'n' => '\n', 'r' => '\r', 't' => '\t', _ => next });
             }
             else if (c == delimiter)
             {

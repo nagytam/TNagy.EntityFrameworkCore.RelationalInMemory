@@ -74,6 +74,7 @@ public class QueryClauseTests : SqlFeatureTestBase
     public void JsonAggregates_AndSystemViews_AndNoEffectStatements()
     {
         using var context = OpenItems(Pg);
+        Exec(context, "CREATE ROLE someone");
         Exec(context, "GRANT SELECT ON t TO someone");
         Exec(context, "VACUUM");
 

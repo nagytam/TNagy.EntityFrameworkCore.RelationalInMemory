@@ -35,6 +35,11 @@ internal static class RelationalInMemoryBackup
     {
         var session = ((RelationalInMemoryConnection)connection).Session;
 
+        if (!session.IsSuperuser)
+        {
+            throw new RelationalInMemoryException(RelationalInMemoryErrorCode.PermissionDenied, "Only the superuser may back up the database.");
+        }
+
         if (session.HasPackageVariables())
         {
             throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotSupported, "Backup does not yet include packages with variables.");
@@ -147,6 +152,10 @@ internal static class RelationalInMemoryBackup
         }
 
         var session = ((RelationalInMemoryConnection)connection).Session;
+        if (!session.IsSuperuser)
+        {
+            throw new RelationalInMemoryException(RelationalInMemoryErrorCode.PermissionDenied, "Only the superuser may restore the database.");
+        }
 
         // Disposing an uncommitted transaction rolls it back, so any failure below leaves the database unchanged.
         using var transaction = beginTransaction();

@@ -12,6 +12,34 @@ internal sealed class SqliteConnectionState
 
     public long LastInsertRowId { get; set; }
 
+    /// <summary>The role statements run as; null is the superuser.</summary>
+    public string? Role { get; set; }
+
+    /// <summary>The role set by SET SESSION AUTHORIZATION, which SET ROLE returns to.</summary>
+    public string? SessionRole { get; set; }
+
+    private readonly Dictionary<string, string?> _settings = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, string?> _localSettings = new(StringComparer.OrdinalIgnoreCase);
+
+    public string? Get(string name, out bool found)
+    {
+        found = _localSettings.TryGetValue(name, out var value) || _settings.TryGetValue(name, out value);
+        return value;
+    }
+
+    public void Set(string name, string? value, bool local)
+    {
+        if (!local)
+        {
+            _localSettings.Remove(name);
+        }
+
+        (local ? _localSettings : _settings)[name] = value;
+    }
+
+    /// <summary>SET LOCAL lasts until the transaction ends.</summary>
+    public void EndTransaction() => _localSettings.Clear();
+
     /// <summary>Package variables, by name and the ordinal of the package body, so that replacing the body resets them.</summary>
     public Dictionary<string, object?> PackageValues { get; } = new(StringComparer.OrdinalIgnoreCase);
 }

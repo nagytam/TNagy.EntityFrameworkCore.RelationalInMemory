@@ -56,6 +56,9 @@ public enum RelationalInMemoryErrorCode
 
     /// <summary>The server has no free connection for this client. Raised by <see cref="ConnectionLimit"/> when a connection opens.</summary>
     TooManyConnections = 17,
+
+    /// <summary>The current role lacks a privilege, or a row level security policy refused a row.</summary>
+    PermissionDenied = 18,
 }
 
 /// <summary>An error raised by the in-memory engine. Derives from <see cref="DbException"/> so EF Core wraps it in <c>DbUpdateException</c>.</summary>
