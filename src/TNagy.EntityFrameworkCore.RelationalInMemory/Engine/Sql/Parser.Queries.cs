@@ -222,7 +222,7 @@ internal sealed partial class Parser
 
         var alias = name.ToLowerInvariant();
         var hasAs = AcceptWord("AS");
-        if (hasAs || Peek().Kind == TokenKind.QuotedIdentifier || Peek().Kind == TokenKind.Word && !ClauseWords.Contains(Peek().Text))
+        if (hasAs || Peek().Kind == TokenKind.QuotedIdentifier || Peek().Kind == TokenKind.Word && !ClauseWords.Contains(Peek().Text) && !StartsNextBatchStatement())
         {
             alias = Identifier();
         }
@@ -376,7 +376,7 @@ internal sealed partial class Parser
 
             ExpectSymbol(")");
             var alias = source.Alias;
-            if (AcceptWord("AS") || Peek().Kind == TokenKind.QuotedIdentifier || Peek().Kind == TokenKind.Word && !ClauseWords.Contains(Peek().Text))
+            if (AcceptWord("AS") || Peek().Kind == TokenKind.QuotedIdentifier || Peek().Kind == TokenKind.Word && !ClauseWords.Contains(Peek().Text) && !StartsNextBatchStatement())
             {
                 alias = Identifier();
             }
@@ -525,7 +525,8 @@ internal sealed partial class Parser
         {
             if (AcceptWord(word))
             {
-                while (Peek().Kind != TokenKind.End && !IsSymbol(";"))
+                // T-SQL needs no semicolon after SET NOCOUNT ON, so the next statement ends it.
+                while (Peek().Kind != TokenKind.End && !IsSymbol(";") && !(word == "SET" && !IsWord("SET", -1) && StartsNextBatchStatement()))
                 {
                     _index++;
                 }

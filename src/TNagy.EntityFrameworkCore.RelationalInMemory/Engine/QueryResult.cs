@@ -1,6 +1,6 @@
 namespace TNagy.EntityFrameworkCore.RelationalInMemory.Engine;
 
-/// <summary>The result of one statement: the column names and rows of a query, and the rows changed by a write.</summary>
+/// <summary>The result of one command: the column names and rows of a query, and the rows changed by a write.</summary>
 internal sealed class QueryResult
 {
     public static readonly string[] NoColumns = [];
@@ -24,6 +24,12 @@ internal sealed class QueryResult
 
     /// <summary>The values a procedure left in its OUTPUT arguments, by parameter name.</summary>
     public IReadOnlyDictionary<string, object?>? Outputs { get; init; }
+
+    /// <summary>The further result sets of a command with several statements. Null when there are none.</summary>
+    public IReadOnlyList<QueryResult>? Following { get; init; }
+
+    /// <summary>The rows of every result set together.</summary>
+    public long TotalRows => Rows.Count + (Following?.Sum(r => (long)r.Rows.Count) ?? 0);
 
     public static QueryResult Empty(long rowsAffected = 0) => new(NoColumns, [], rowsAffected);
 }

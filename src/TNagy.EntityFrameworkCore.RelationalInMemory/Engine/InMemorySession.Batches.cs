@@ -1,0 +1,109 @@
+using System.Data;
+using TNagy.EntityFrameworkCore.RelationalInMemory.Engine.Sql;
+
+namespace TNagy.EntityFrameworkCore.RelationalInMemory.Engine;
+
+/// <summary>Commands with several statements.</summary>
+internal sealed partial class InMemorySession
+{
+    // Set when the last statement ran RETURN, which ends a batch.
+    private bool _returned;
+
+    private QueryResult ExecuteCommand(string sql, IReadOnlyDictionary<string, object?> parameters)
+    {
+        // The whole command is parsed first, so that a syntax error leaves nothing done.
+        var statements = Parser.ParseBatch(sql, _compatibility, UserType, FindObject);
+        return statements.Count == 1 ? ExecuteStatement(statements[0].Statement, parameters) : ExecuteBatch(statements, parameters);
+    }
+
+    private UserTypeDef? UserType(string name) => ReadCatalog().FindObject("type:" + name) as UserTypeDef;
+
+    private object? FindObject(string key) => ReadCatalog().FindObject(key);
+
+    /// <summary>
+    /// Runs the statements in order, sharing their variables. A failing statement stops the batch. PostgreSQL runs a batch
+    /// outside a transaction as one implicit transaction; the other databases commit each statement by itself.
+    /// </summary>
+    private QueryResult ExecuteBatch(List<(Statement Statement, string Text)> statements, IReadOnlyDictionary<string, object?> parameters)
+    {
+        var variables = new Dictionary<string, object?>(parameters, StringComparer.OrdinalIgnoreCase);
+        var atomic = !InTransaction
+            && _compatibility is RelationalInMemoryCompatibility.PostgreSql or RelationalInMemoryCompatibility.CockroachDb
+                or RelationalInMemoryCompatibility.Redshift
+            && !statements.Any(s => s.Statement is TransactionStmt);
+        if (!atomic)
+        {
+            return RunBatch(statements, variables);
+        }
+
+        Begin(IsolationLevel.ReadCommitted);
+        _transaction!.ImmediateForeignKeys = true;
+        try
+        {
+            var result = RunBatch(statements, variables);
+            Commit();
+            return result;
+        }
+        finally
+        {
+            // Does nothing after a commit.
+            Rollback();
+        }
+    }
+
+    private QueryResult RunBatch(List<(Statement Statement, string Text)> statements, Dictionary<string, object?> variables)
+    {
+        var results = new List<QueryResult>();
+        var outputs = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
+        var assigned = false;
+        long affected = 0;
+        for (var i = 0; i < statements.Count; i++)
+        {
+            // A later statement is read again when its turn comes: an earlier one may have made a type or a package it names.
+            var statement = i == 0
+                ? statements[0].Statement
+                : Parser.ParseStatement(statements[i].Text, _compatibility, UserType, find: FindObject);
+            _returned = false;
+            var result = ExecuteStatement(statement, variables);
+            affected += result.RowsAffected;
+            if (result.Columns.Length > 0)
+            {
+                results.Add(result);
+            }
+
+            if (statement is DeclareStmt or SetVariableStmt or AssignSelectStmt)
+            {
+                assigned = true;
+            }
+            else if (result.Outputs is { } returned)
+            {
+                foreach (var (name, value) in returned)
+                {
+                    outputs[name] = variables[name] = value;
+                }
+            }
+
+            if (_returned)
+            {
+                break;
+            }
+        }
+
+        // An output parameter of the command takes the value the batch left in the variable of its name.
+        if (assigned)
+        {
+            foreach (var (name, value) in variables)
+            {
+                outputs[name] = value;
+            }
+        }
+
+        var first = results.Count > 0 ? results[0] : null;
+        return new QueryResult(first?.Columns ?? QueryResult.NoColumns, first?.Rows ?? [], affected)
+        {
+            Decimals = first?.Decimals,
+            Outputs = outputs.Count > 0 ? outputs : null,
+            Following = results.Count > 1 ? results.GetRange(1, results.Count - 1) : null,
+        };
+    }
+}

@@ -58,6 +58,13 @@ internal sealed partial class Parser
         var statement = parser.Statement();
         parser.AcceptSymbol(";");
         parser.ExpectEnd();
+        return parser.Finish(statement);
+    }
+
+    /// <summary>Applies what the parser noted while it read the statement: windows, INTO targets and temporary names.</summary>
+    private Statement Finish(Statement statement)
+    {
+        var parser = this;
         parser.ResolveNamedWindows(0, final: true);
         if (statement is QueryStmt selected && parser._intoVariables is { } targets)
         {
@@ -325,7 +332,7 @@ internal sealed partial class Parser
             AcceptWord("DEFERRED");
             AcceptWord("IMMEDIATE");
             AcceptWord("EXCLUSIVE");
-            AcceptWord("TRANSACTION");
+            _ = AcceptWord("TRANSACTION") || AcceptWord("TRAN");
             string? isolation = null;
             if (AcceptWord("ISOLATION"))
             {
@@ -343,13 +350,13 @@ internal sealed partial class Parser
 
         if (AcceptWord("COMMIT") || AcceptWord("END"))
         {
-            AcceptWord("TRANSACTION");
+            _ = AcceptWord("TRANSACTION") || AcceptWord("TRAN");
             return new TransactionStmt("COMMIT", null, null);
         }
 
         if (AcceptWord("ROLLBACK"))
         {
-            AcceptWord("TRANSACTION");
+            _ = AcceptWord("TRANSACTION") || AcceptWord("TRAN");
             if (AcceptWord("TO"))
             {
                 AcceptWord("SAVEPOINT");
@@ -976,7 +983,7 @@ internal sealed partial class Parser
         {
             alias = Identifier();
         }
-        else if (Peek().Kind == TokenKind.QuotedIdentifier || (Peek().Kind == TokenKind.Word && !ClauseWords.Contains(Peek().Text)))
+        else if (Peek().Kind == TokenKind.QuotedIdentifier || (Peek().Kind == TokenKind.Word && !ClauseWords.Contains(Peek().Text) && !StartsNextBatchStatement()))
         {
             alias = Identifier();
         }
@@ -1097,7 +1104,7 @@ internal sealed partial class Parser
         {
             alias = Identifier();
         }
-        else if (!StartsSourceClause() && (Peek().Kind == TokenKind.QuotedIdentifier || (Peek().Kind == TokenKind.Word && !ClauseWords.Contains(Peek().Text))))
+        else if (!StartsSourceClause() && !StartsNextBatchStatement() && (Peek().Kind == TokenKind.QuotedIdentifier || (Peek().Kind == TokenKind.Word && !ClauseWords.Contains(Peek().Text))))
         {
             alias = Identifier();
         }
@@ -1819,7 +1826,7 @@ internal sealed partial class Parser
                 AcceptSymbol(",");
             }
         }
-        else if (Peek().Kind != TokenKind.End && !IsSymbol(";"))
+        else if (Peek().Kind != TokenKind.End && !IsSymbol(";") && !StartsNextBatchStatement())
         {
             do
             {
@@ -2546,7 +2553,7 @@ internal sealed partial class Parser
         }
 
         var words = new List<string>();
-        while (Peek().Kind == TokenKind.Word && !IsColumnConstraintWord())
+        while (Peek().Kind == TokenKind.Word && !IsColumnConstraintWord() && !(words.Count > 0 && StartsNextBatchStatement()))
         {
             words.Add(Advance().Text);
         }

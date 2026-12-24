@@ -10,6 +10,9 @@ internal sealed partial class Executor
     /// <summary>BREAK, CONTINUE or RETURN, until the loop or procedure it leaves has seen it.</summary>
     private string? _flow;
 
+    /// <summary>True when the statement ran RETURN, which ends a batch.</summary>
+    public bool RanReturn => _flow == "RETURN";
+
     /// <summary>The row a BEFORE trigger may change with SET NEW.column.</summary>
     private (TableDef Def, object?[] Row)? _triggerRow;
 

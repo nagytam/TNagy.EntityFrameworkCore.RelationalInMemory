@@ -422,7 +422,7 @@ internal sealed partial class Parser
         ExpectSymbol(")");
         AcceptIndexMethod();
         var filter = AcceptWord("WHERE") ? Expression() : null;
-        return new CreateExclusionStmt(new ExclusionDef(name, table, elements, filter, _sql.Trim().TrimEnd(';')), ifNotExists);
+        return new CreateExclusionStmt(new ExclusionDef(name, table, elements, filter, _sql[_statementStart.._tokens[_index - 1].End].Trim()), ifNotExists);
     }
 
     /// <summary>EXCLUDE [USING method] (element WITH operator, ...) [WHERE (condition)].</summary>
