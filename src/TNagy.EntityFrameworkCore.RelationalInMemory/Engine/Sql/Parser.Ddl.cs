@@ -85,14 +85,13 @@ internal sealed partial class Parser
             else if (IsWord("TABLESPACE") || IsWord("TEXTIMAGE_ON") || (IsWord("ON") && !IsWord("COMMIT", 1) && Peek(1).Kind != TokenKind.End))
             {
                 _index += 2;
-            }
-            else if (IsWord("PARTITION") && IsWord("BY", 1))
-            {
-                if (_compatibility == RelationalInMemoryCompatibility.PostgreSql)
+                if (SqlServerSyntax && IsSymbol("("))
                 {
-                    throw NotSupported("PostgreSQL partitioned tables are not supported.");
+                    SkipParentheses();
                 }
-
+            }
+            else if (IsWord("PARTITION") && IsWord("BY", 1) && !PostgresSyntax)
+            {
                 // The inline partitions of other databases only say where rows are stored.
                 while (Peek().Kind != TokenKind.End && !IsSymbol(";"))
                 {

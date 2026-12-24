@@ -430,11 +430,16 @@ internal sealed partial class Executor
             "information_schema.views" => (["table_catalog", "table_schema", "table_name", "view_definition"],
                 views.Select(v => new object?[] { "main", "public", v.Name, v.Sql })),
             "pg_catalog.pg_tables" or "pg_tables" => (["schemaname", "tablename"], tables.Select(t => new object?[] { "public", t.Name })),
-            "sys.tables" => (["name", "object_id"], tables.Select((t, i) => new object?[] { t.Name, (long)(i + 1) })),
-            "sys.columns" => (["name", "object_id", "column_id"],
-                tables.SelectMany((t, i) => t.Columns.Select((c, j) => new object?[] { c.Name, (long)(i + 1), (long)(j + 1) }))),
+            "sys.tables" => (["name", "object_id", "type", "is_node", "is_edge"], tables.Select((t, i) => new object?[]
+            {
+                t.Name, (long)(i + 1), "U",
+                _catalog.FindObject("graphtable:" + t.Name) is GraphTableDef { Edge: false } ? 1L : 0L,
+                _catalog.FindObject("graphtable:" + t.Name) is GraphTableDef { Edge: true } ? 1L : 0L,
+            })),
+            "sys.columns" => (["name", "object_id", "column_id", "is_nullable", "is_identity"],
+                tables.SelectMany((t, i) => t.Columns.Select((c, j) => new object?[] { c.Name, (long)(i + 1), (long)(j + 1), c.NotNull ? 0L : 1L, c.Autoincrement ? 1L : 0L }))),
             "user_tables" => (["table_name"], tables.Select(t => new object?[] { t.Name })),
-            _ => null,
+            var other => ObjectView(other, tables, views),
         };
         if (view is not { } found)
         {

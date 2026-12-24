@@ -157,6 +157,12 @@ internal sealed partial class Parser
     private string Identifier()
     {
         var token = Peek();
+        if (token.Kind == TokenKind.Parameter && _tableVariables.Contains("@" + token.Text))
+        {
+            _index++;
+            return "@" + token.Text;
+        }
+
         if (token.Kind == TokenKind.QuotedIdentifier || (token.Kind == TokenKind.Word && !ClauseWords.Contains(token.Text)))
         {
             _index++;
@@ -178,6 +184,11 @@ internal sealed partial class Parser
 
     private Statement Statement()
     {
+        if (SchemaObjectStatement() is { } schemaObject)
+        {
+            return schemaObject;
+        }
+
         if (Procedural() is { } procedural)
         {
             return procedural;
@@ -1084,6 +1095,13 @@ internal sealed partial class Parser
             throw NotSupported("LATERAL and APPLY need a parenthesised subquery or a table function.");
         }
 
+        var only = PostgresSyntax && IsWord("ONLY") && Peek(1).Kind is TokenKind.Word or TokenKind.QuotedIdentifier
+            && !ClauseWords.Contains(Peek(1).Text);
+        if (only)
+        {
+            _index++;
+        }
+
         var table = Identifier();
         TemporalSpec? systemTime = null;
         if (IsWord("FOR") && IsWord("SYSTEM_TIME", 1))
@@ -1105,7 +1123,7 @@ internal sealed partial class Parser
         TableHints();
         var sample = Sample();
         TableHints();
-        return new FromSource(table, null, alias, SystemTime: systemTime, Sample: sample);
+        return new FromSource(table, null, alias, SystemTime: systemTime, Sample: sample) { Only = only };
     }
 
     /// <summary>
@@ -1599,6 +1617,7 @@ internal sealed partial class Parser
             created = new BlockStmt([created, new AppendOnlyStmt(table, $"ALTER TABLE {table} ENABLE APPEND_ONLY")]);
         }
 
+        created = TableSuffix(created);
         return _exclusions.Count == 0 ? created : new BlockStmt([created, .. _exclusions]);
     }
 
@@ -1652,7 +1671,18 @@ internal sealed partial class Parser
                 _ = AcceptWord("IN");
                 output |= AcceptWord("OUT");
 
+                if (IsWord("dbo") && IsSymbol(".", 1))
+                {
+                    _index += 2;
+                }
+
                 var type = TypeName();
+                if (type.EndsWith(" READONLY", StringComparison.OrdinalIgnoreCase))
+                {
+                    type = type[..type.LastIndexOf(' ')];
+                }
+
+                DeclareTableParameter(parameter, type);
                 if (type.EndsWith(" OUTPUT", StringComparison.OrdinalIgnoreCase) || type.EndsWith(" OUT", StringComparison.OrdinalIgnoreCase))
                 {
                     output = true;
@@ -3747,10 +3777,17 @@ internal sealed partial class Parser
                 }
 
                 ExpectSymbol(")");
+                // PostgreSQL reads a field of a composite value as (value).field.
+                if (PostgresSyntax && IsSymbol(".") && Peek(1).Kind is TokenKind.Word or TokenKind.QuotedIdentifier)
+                {
+                    _index++;
+                    return new Call("#FIELD", [inner, new Literal(Advance().Text)], false, false);
+                }
+
                 return inner;
 
             case TokenKind.Word:
-                return WordPrimary();
+                return UserAggregate(WordPrimary());
 
             case TokenKind.QuotedIdentifier:
                 return ColumnOrCall();

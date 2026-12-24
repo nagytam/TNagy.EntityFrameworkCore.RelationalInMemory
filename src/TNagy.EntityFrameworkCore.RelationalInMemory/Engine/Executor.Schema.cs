@@ -12,7 +12,7 @@ internal sealed partial class Executor
 
     bool ISubqueryRunner.TryCallFunction(string name, object?[] args, out object? result)
     {
-        if (TrySessionFunction(name, args, out result))
+        if (TrySessionFunction(name, args, out result) || TrySchemaObjectFunction(name, args, out result))
         {
             return true;
         }
@@ -45,9 +45,7 @@ internal sealed partial class Executor
             case "OBJECT_ID" when args.Length > 0 && args[0] is string target:
                 var plain = target.Replace("[", string.Empty, StringComparison.Ordinal).Replace("]", string.Empty, StringComparison.Ordinal);
                 plain = plain.StartsWith("dbo.", StringComparison.OrdinalIgnoreCase) ? plain[4..] : plain;
-                result = _catalog.Contains(plain) || _catalog.FindObject("view:" + plain) is not null || _catalog.FindObject("procedure:" + plain) is not null
-                    ? 1L
-                    : null;
+                result = ObjectId(plain);
                 return true;
         }
 
@@ -476,6 +474,10 @@ internal sealed partial class Executor
         ForgetSecurity(table);
         _catalog.SetObject("appendonly:" + table, null);
         _catalog.SetObject("fts:" + table, null);
+        foreach (var owned in Defined<ScriptedDef>(string.Empty).Where(d => d.Table?.Equals(table, StringComparison.OrdinalIgnoreCase) == true))
+        {
+            _catalog.SetObject(owned.Key, null);
+        }
     }
 
     // Expression indexes and temporary markers are kept by name, which these changes would leave behind.

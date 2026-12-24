@@ -38,7 +38,20 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
     public QueryResult Run(Statement statement)
     {
         DemandFor(statement);
-        return Dispatch(statement);
+        _runDepth++;
+        try
+        {
+            return Intercept(statement) ?? Dispatch(statement);
+        }
+        finally
+        {
+            // Table variables last for the batch that declares them.
+            if (--_runDepth == 0)
+            {
+                DropTableVariables(_tableVariableNames);
+                _tableVariableNames.Clear();
+            }
+        }
     }
 
     private QueryResult Dispatch(Statement statement) => statement switch
@@ -244,6 +257,7 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
         var constant = new EvalContext(new Scope([]), EvalContext.NoRow, _parameters, this);
         var supplied = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
         var position = 0;
+        var tables = new Dictionary<ProcedureParam, Expr>();
         foreach (var (name, expr) in s.Args)
         {
             ProcedureParam? parameter;
@@ -263,6 +277,12 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
                     $"{s.Name} has no parameter {name ?? $"at position {position}"}.");
             }
 
+            if (TableType(parameter.Type) is not null)
+            {
+                tables[parameter] = expr;
+                continue;
+            }
+
             // A variable that only receives an OUTPUT value need not exist yet.
             var unset = parameter.Output && expr is Parameter variable && !_parameters.ContainsKey(variable.Name);
             if (!supplied.TryAdd(parameter.Name, unset ? null : Evaluator.Eval(expr, constant)))
@@ -274,6 +294,11 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
         var bound = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
         foreach (var parameter in procedure.Params)
         {
+            if (TableType(parameter.Type) is not null)
+            {
+                continue;
+            }
+
             if (supplied.TryGetValue(parameter.Name, out var value))
             {
                 bound[parameter.Name] = value;
@@ -300,7 +325,11 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
         }
 
         var inner = new Executor(_catalog, bound, _foreignKeys) { NestingDepth = NestingDepth + 1, ConnectionState = ConnectionState };
-        var result = inner.RunBlock(procedure.Body);
+        var bindings = procedure.Params.Where(p => TableType(p.Type) is not null)
+            .Select(p => BindTableParameter(p, TableType(p.Type)!, tables.GetValueOrDefault(p)))
+            .ToList();
+        var result = inner.Run(new BlockStmt(procedure.Body));
+        DropTableVariables(bindings);
         var outputs = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
         for (var i = 0; i < s.Args.Count; i++)
         {
@@ -1481,6 +1510,11 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
             return (new Scope(catalogColumns.Select(c => new ScopeColumn(source.Alias, c)).ToList()), catalogRows);
         }
 
+        if (!source.Only && HierarchyRows(source) is { } hierarchy)
+        {
+            return hierarchy;
+        }
+
         var table = _catalog.Get(source.Table!);
         var scope = RowEvaluator.RowIdScope(table.Def, source.Alias);
         Demand(table.Def.Name, "SELECT");
@@ -1553,27 +1587,29 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
             }
 
             var row = NewRow(def, targets, values, constant);
+            AssignRootSequence(def, row);
             table.AssignSequence(row);
+            var into = Route(table, row);
             if (s.ReplaceConflicts)
             {
                 // REPLACE deletes each existing row that holds a key the new row takes, then inserts the new row.
-                while (table.FindConflict(row, null) is long replaced)
+                while (into.FindConflict(row, null) is long replaced)
                 {
-                    if (Visible(table, [replaced], "DELETE").Count == 0)
+                    if (Visible(into, [replaced], "DELETE").Count == 0)
                     {
                         throw Denied($"The row to replace is hidden by the row level security policy of table {def.Name}.");
                     }
 
-                    DeleteRow(def.Name, replaced);
+                    DeleteRow(into.Def.Name, replaced);
                 }
             }
             else if (s.Upsert is not null || s.IgnoreConflicts)
             {
-                var conflict = table.FindConflict(row, target);
+                var conflict = into.FindConflict(row, target);
                 if (conflict is long existing)
                 {
                     // DO UPDATE changes the existing row; DO NOTHING and OR IGNORE leave it, and skip the new row.
-                    if (s.Upsert is { DoNothing: false } update && UpdateExisting(table, existing, row, update) is { } updated)
+                    if (s.Upsert is { DoNothing: false } update && UpdateExisting(into, existing, row, update) is { } updated)
                     {
                         inserted.Add(updated);
                     }
@@ -1582,25 +1618,25 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
                 }
 
                 // OR IGNORE also skips a row that breaks a NOT NULL or CHECK constraint.
-                if (s.IgnoreConflicts && !ConstraintsHold(def, row))
+                if (s.IgnoreConflicts && !ConstraintsHold(into.Def, row))
                 {
                     continue;
                 }
             }
 
-            CheckRow(def, row);
+            CheckRow(into.Def, row);
             if (s.Returning is not null && Policies(def, "SELECT", newRow: false) is { } shown && !shown(row))
             {
                 throw Denied($"The new row would be hidden by the row level security policy of table {def.Name}.");
             }
 
-            if (!WriteInsert(table, row))
+            if (!WriteInsert(into, row))
             {
                 continue;
             }
 
             inserted.Add(row);
-            _writtenRows.Add((def, row));
+            _writtenRows.Add((into.Def, row));
         }
 
         return Returning(s.Returning, def, inserted.Select(r => ((object?[]?)null, (object?[]?)r, "INSERT")), inserted.Count);
@@ -1715,6 +1751,11 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
                 var column = def.Columns[setColumns[k]];
                 var value = Evaluator.Eval(s.Sets[k].Value, context);
                 row[setColumns[k]] = SqlValue.Coerce(value, column.Affinity, column.Name, column.MaxLength);
+            }
+
+            if (MoveRow(table, rowId, row))
+            {
+                continue;
             }
 
             CheckRow(def, row);
@@ -2543,6 +2584,7 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
     /// <summary>Checks NOT NULL, CHECK and the foreign keys of one row before it is written.</summary>
     private void CheckRow(TableDef def, object?[] row)
     {
+        ApplyTableKind(def, row);
         // A system-versioned row's period starts now and is open-ended until it is replaced or deleted.
         if (def.Versioning is { } versioning)
         {

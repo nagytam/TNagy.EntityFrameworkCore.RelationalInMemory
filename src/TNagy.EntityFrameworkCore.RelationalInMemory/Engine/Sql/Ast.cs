@@ -133,6 +133,9 @@ internal sealed record FromSource(
     PivotSpec? Pivot = null,
     UnpivotSpec? Unpivot = null)
 {
+    /// <summary>FROM ONLY table: the rows of child tables are left out.</summary>
+    public bool Only { get; init; }
+
     /// <summary>A table function's WITH ORDINALITY column.</summary>
     public bool Ordinality { get; init; }
 }

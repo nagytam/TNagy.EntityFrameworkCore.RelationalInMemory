@@ -55,7 +55,7 @@ public sealed class SchemaChangeAndSecurityPolicyTests : SqlFeatureTestBase
     {
         using var context = Open();
         Exec(context, "CREATE TABLE a (id integer, CONSTRAINT a_pk PRIMARY KEY (id) DEFERRABLE INITIALLY DEFERRED) WITH (fillfactor=70)");
-        Refused(context, RelationalInMemoryErrorCode.NotSupported, "CREATE TABLE b (d date) PARTITION BY RANGE (d)");
+        Refused(context, RelationalInMemoryErrorCode.NotSupported, "CREATE TABLE b (d date) PARTITION BY HASH (d)");
 
         using var mySql = Open(MySql, "my");
         Exec(mySql, "CREATE TABLE q (id int) PARTITION BY HASH(id) PARTITIONS 4");

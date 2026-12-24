@@ -19,6 +19,9 @@ internal sealed class AlterTableRunner
     private readonly Catalog _catalog;
     private readonly bool _foreignKeys;
 
+    private static bool SeveralIdentities =>
+        DialectScope.Current is RelationalInMemoryCompatibility.PostgreSql or RelationalInMemoryCompatibility.CockroachDb;
+
     public AlterTableRunner(Catalog catalog, bool foreignKeys)
     {
         _catalog = catalog;
@@ -80,7 +83,7 @@ internal sealed class AlterTableRunner
 
         if (column.Autoincrement)
         {
-            if (def.Columns.Any(c => c.Autoincrement))
+            if (def.Columns.Any(c => c.Autoincrement) && !SeveralIdentities)
             {
                 throw NotSupported($"Table {table} already has an identity column.");
             }
@@ -88,7 +91,10 @@ internal sealed class AlterTableRunner
             // The existing rows are numbered in the order they were inserted.
             long next = 0;
             Install(Rebuild(current, Define(def, columns: def.Columns.Append(column with { NotNull = true }).ToList()), row => [.. row, ++next]));
-            _catalog.GetForWrite(table).SetSequence(next);
+            if (def.Columns.All(c => !c.Autoincrement))
+            {
+                _catalog.GetForWrite(table).SetSequence(next);
+            }
             return;
         }
 
@@ -258,7 +264,7 @@ internal sealed class AlterTableRunner
             return;
         }
 
-        if (action.Identity && def.Columns.Any(c => c.Autoincrement))
+        if (action.Identity && def.Columns.Any(c => c.Autoincrement) && !SeveralIdentities)
         {
             throw NotSupported($"Table {table} already has an identity column.");
         }

@@ -29,6 +29,17 @@ internal sealed class SequenceStore
     private readonly Dictionary<string, State> _sequences = new(StringComparer.OrdinalIgnoreCase);
     private readonly object _gate = new();
 
+    public IReadOnlyList<string> Names
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _sequences.Keys.Order(StringComparer.OrdinalIgnoreCase).ToList();
+            }
+        }
+    }
+
     public bool Contains(string name)
     {
         lock (_gate)

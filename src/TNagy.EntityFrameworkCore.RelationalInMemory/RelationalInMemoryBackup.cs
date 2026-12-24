@@ -45,6 +45,13 @@ internal static class RelationalInMemoryBackup
             throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotSupported, "Backup does not yet include packages with variables.");
         }
 
+        if (session.HasUnscriptableObjects())
+        {
+            throw new RelationalInMemoryException(
+                RelationalInMemoryErrorCode.NotSupported,
+                "Backup does not yet include partitioned, inherited or graph tables, or disabled indexes.");
+        }
+
         if (session.HasSystemVersionedTables())
         {
             throw new RelationalInMemoryException(
