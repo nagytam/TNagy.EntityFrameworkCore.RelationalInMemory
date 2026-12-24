@@ -67,6 +67,43 @@ public class CompatibilityTests : RelationalInMemoryTestBase
         throw new InvalidOperationException();
     }
 
+    /// <summary>
+    /// Runs the entity workflow in every value of the enum, so a dialect added to the enum is covered without a new DataRow.
+    /// A failure names the dialect.
+    /// </summary>
+    [TestMethod]
+    public void AllDialects_RunTheSameEntityWorkflow()
+    {
+        foreach (var compatibility in AllDialects)
+        {
+            try
+            {
+                EveryDialect_RunsTheSameEntityWorkflow(compatibility);
+            }
+            catch (Exception exception)
+            {
+                throw new AssertFailedException($"{compatibility}: {exception.Message}", exception);
+            }
+        }
+    }
+
+    /// <summary>Round-trips a backup in every value of the enum. A failure names the dialect.</summary>
+    [TestMethod]
+    public void AllDialects_RoundTripBackups()
+    {
+        foreach (var compatibility in AllDialects)
+        {
+            try
+            {
+                Backup_RoundTrips_InEveryDialect(compatibility);
+            }
+            catch (Exception exception)
+            {
+                throw new AssertFailedException($"{compatibility}: {exception.Message}", exception);
+            }
+        }
+    }
+
     [TestMethod]
     [DataRow(RelationalInMemoryCompatibility.PostgreSql)]
     [DataRow(RelationalInMemoryCompatibility.SqlServer)]
@@ -94,7 +131,7 @@ public class CompatibilityTests : RelationalInMemoryTestBase
     [DataRow(RelationalInMemoryCompatibility.Doris)]
     public void EveryDialect_RunsTheSameEntityWorkflow(RelationalInMemoryCompatibility compatibility)
     {
-        using var context = ContextFor(compatibility);
+        using var context = ContextFor(compatibility, $"{DatabaseName}-{compatibility}");
         var customer = new Customer { Name = "Alice" };
         context.Customers.Add(customer);
         context.SaveChanges();
@@ -368,14 +405,14 @@ public class CompatibilityTests : RelationalInMemoryTestBase
         var file = Path.Combine(Path.GetTempPath(), $"compat-{Guid.NewGuid():N}.xml");
         try
         {
-            using (var source = ContextFor(compatibility))
+            using (var source = ContextFor(compatibility, $"{DatabaseName}-source-{compatibility}"))
             {
                 source.Customers.Add(new Customer { Name = "Backed up" });
                 source.SaveChanges();
                 source.Database.BackupToXml(file);
             }
 
-            using var target = ContextFor(compatibility, $"{DatabaseName}-restored");
+            using var target = ContextFor(compatibility, $"{DatabaseName}-restored-{compatibility}");
             target.Database.RestoreFromXml(file);
 
             Assert.AreEqual("Backed up", target.Customers.Single().Name);
