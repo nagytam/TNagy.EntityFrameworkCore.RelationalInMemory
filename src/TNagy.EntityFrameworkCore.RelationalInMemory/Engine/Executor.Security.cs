@@ -72,7 +72,7 @@ internal sealed partial class Executor
     private void DemandFor(Statement statement)
     {
         if (statement is not (QueryStmt or InsertStmt or UpdateStmt or DeleteStmt or MergeStmt or TruncateStmt or WithWriteStmt
-            or ExecStmt or DynamicStmt or OutputIntoStmt or SetRoleStmt or SetSettingStmt or NoOpStmt or BlockStmt or IfStmt or WhileStmt
+            or ExecStmt or DynamicStmt or OutputIntoStmt or SessionContextStmt or SetRoleStmt or SetSettingStmt or NoOpStmt or BlockStmt or IfStmt or WhileStmt
             or TryStmt or ReturnStmt or ReturnRowsStmt or ForRangeStmt or ForQueryStmt or LoopStmt or LabelStmt or DeclareCursorStmt
             or CursorStmt or FetchStmt or HandlerStmt or SelectIntoStmt or DeclareStmt or SetVariableStmt or SetRowStmt or AssignSelectStmt
             or FlowStmt or RaiseStmt or PackageSetStmt))
@@ -130,7 +130,9 @@ internal sealed partial class Executor
     {
         var select = Policies(table.Def, "SELECT", newRow: false);
         var own = command is null ? null : Policies(table.Def, command, newRow: false);
-        return rowIds.Where(id => (select is null || select(table.Rows[id])) && (own is null || own(table.Rows[id]))).ToList();
+        var filter = FilterPredicates(table.Def);
+        return rowIds.Where(id => (select is null || select(table.Rows[id])) && (own is null || own(table.Rows[id]))
+            && (filter is null || filter(table.Rows[id]))).ToList();
     }
 
     private void CheckPolicies(TableDef def, object?[] row, string command)
@@ -360,6 +362,7 @@ internal sealed partial class Executor
         {
             PolicyDef policy => policy.Table.Equals(table, StringComparison.OrdinalIgnoreCase),
             RowSecurityDef security => security.Table.Equals(table, StringComparison.OrdinalIgnoreCase),
+            SecurityPolicyDef policy => policy.Predicates.Any(p => p.Table.Equals(table, StringComparison.OrdinalIgnoreCase)),
             _ => false,
         });
 
@@ -445,6 +448,9 @@ internal sealed partial class Executor
                 return found || (args.Length == 2 && args[1] is { } missing && Convert.ToInt64(missing) != 0)
                     ? true
                     : throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotFound, $"No setting named {Text(0)}.");
+            case "SESSION_CONTEXT" when args.Length == 1 && args[0] is not null:
+                result = Session.Context.GetValueOrDefault(Text(0));
+                return true;
             case "SET_CONFIG" when args.Length == 3 && args[0] is not null:
                 result = args[1] is null ? null : Text(1);
                 Session.Set(Text(0), (string?)result, args[2] is { } local && Convert.ToInt64(local) != 0);

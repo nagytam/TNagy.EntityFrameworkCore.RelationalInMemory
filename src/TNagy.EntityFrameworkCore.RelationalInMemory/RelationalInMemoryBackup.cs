@@ -51,6 +51,8 @@ internal static class RelationalInMemoryBackup
                 RelationalInMemoryErrorCode.NotSupported,
                 "Backup does not yet include the history of system-versioned tables.");
         }
+        // A backup holds every row, whatever security policies hide.
+        using var unfiltered = session.IgnoringSecurityPolicies();
         var settings = new XmlWriterSettings
         {
             Indent = true,
@@ -156,6 +158,8 @@ internal static class RelationalInMemoryBackup
         {
             throw new RelationalInMemoryException(RelationalInMemoryErrorCode.PermissionDenied, "Only the superuser may restore the database.");
         }
+
+        using var unfiltered = session.IgnoringSecurityPolicies();
 
         // Disposing an uncommitted transaction rolls it back, so any failure below leaves the database unchanged.
         using var transaction = beginTransaction();

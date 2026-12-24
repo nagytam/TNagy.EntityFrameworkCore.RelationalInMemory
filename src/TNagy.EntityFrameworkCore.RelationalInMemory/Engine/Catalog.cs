@@ -69,6 +69,12 @@ internal sealed class Catalog
         FunctionDef f => f.Ordinal,
         UserTypeDef u => u.Ordinal,
         MaterializedViewDef m => m.Ordinal,
+        RoleDef r => r.Ordinal,
+        PermissionDef g => g.Ordinal,
+        PolicyDef p => p.Ordinal,
+        RowSecurityDef s => s.Ordinal,
+        // Last, because the functions its predicates name may have been replaced after it was created.
+        SecurityPolicyDef => long.MaxValue,
         _ => 0,
     });
 

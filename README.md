@@ -350,6 +350,8 @@ you deploy to. `PRAGMA foreign_keys` cannot change inside a transaction, as in S
 | Bulk loading | MySQL `LOAD DATA [LOCAL] INFILE` (`REPLACE` or `IGNORE`, `FIELDS TERMINATED BY` and `ENCLOSED BY '"'`, `IGNORE n LINES`, a column list) and SQL Server `BULK INSERT` (`FIELDTERMINATOR`, `FIRSTROW`, `FORMAT = 'CSV'`). Rows end with a newline. The same temporary-directory rule as `COPY` applies |
 | Roles and privileges | `CREATE`, `ALTER` and `DROP ROLE` or `USER` with `SUPERUSER`, `BYPASSRLS` and `IN ROLE`; role membership; `GRANT` and `REVOKE` of `SELECT`, `INSERT`, `UPDATE`, `DELETE` and `TRUNCATE` on tables and views, on all tables, and to `PUBLIC`. `SET ROLE`, `SET SESSION AUTHORIZATION`, `EXECUTE AS USER` and `REVERT`, `current_user` and `session_user` |
 | Row level security | `CREATE POLICY` (`PERMISSIVE` or `RESTRICTIVE`, `FOR`, `TO`, `USING`, `WITH CHECK`), `DROP POLICY` and `ALTER TABLE … ENABLE` or `DISABLE ROW LEVEL SECURITY`. Settings for policies with `SET app.name = …`, `current_setting`, `set_config` |
+| Changing tables and schemas | `CREATE TABLE … LIKE` (PostgreSQL `INCLUDING` options and MySQL's form). `ALTER TABLE` with `IF EXISTS`, several columns in one `ADD` or `DROP`, MySQL `MODIFY` and `CHANGE`, Oracle `ADD (…)` and `MODIFY`, adding, dropping and restarting an identity column, `RENAME CONSTRAINT` and `SET SCHEMA`. `ALTER SCHEMA … RENAME TO` and SQL Server's `TRANSFER`. Storage, ownership and locking options are accepted and do nothing |
+| Security policies | `ALTER POLICY`. SQL Server `CREATE`, `ALTER` and `DROP SECURITY POLICY` with `FILTER` and `BLOCK` predicates on inline table functions, `sp_set_session_context` and `SESSION_CONTEXT`. As in SQL Server, the predicates apply to every user. Backups hold every row |
 | XML schemas | `CREATE XML SCHEMA COLLECTION` and `XML(collection)` columns, which reject documents that do not validate |
 | Property graphs | `CREATE PROPERTY GRAPH` and `GRAPH_TABLE (… MATCH (a IS person)-[IS knows]->(b IS person) COLUMNS (…))` over one path, with `{m,n}` quantifiers up to 10 and `ANY SHORTEST` |
 | Temporal keys and informational constraints | `UNIQUE (id, period WITHOUT OVERLAPS)` over a `PERIOD FOR` pair. A `NOT ENFORCED` check keeps its name and passes every row; a `NOT ENFORCED` foreign key is not recorded |
@@ -888,10 +890,14 @@ or dropping a column is refused while a check, a filtered index or a foreign key
   - Constraints and tables: virtual tables other than FTS5, and updatable (history-keeping) ledger tables. `WITHOUT OVERLAPS` works over a `PERIOD FOR` pair of
     columns, not over a range-typed column. System-versioned tables cannot be backed up (`BackupToXml` refuses them), and
     `TRUNCATE` and `SYSTEM_VERSIONING = OFF` are refused on them.
-  - Security: privileges on columns, `DENY`, `ALTER POLICY`, SQL Server `CREATE SECURITY POLICY`, schema, routine and
+  - Tables: `INHERITS`, PostgreSQL partitioned tables, graph `AS NODE` and `AS EDGE`, disabling a constraint, and more
+    than one identity column. The partitions of other databases are accepted and ignored. `NOT VALID` and `WITH NOCHECK`
+    check the existing rows anyway, a deferrable primary or unique key is checked at once, and a default added as a named
+    constraint cannot be dropped by that name. `CREATE SCHEMA` records nothing.
+  - Security: privileges on columns, `DENY`, schema, routine and
     sequence privileges (their grants are accepted and not checked), object ownership and passwords. A role other than a
     superuser cannot change the schema, grants or policies, read or write files, back up, or write through a view. A table
-    with row level security cannot be renamed.
+    with row level security or a security policy cannot be renamed.
   - Procedural code: package types, cursors and initialisation blocks, access to a package variable from outside its
     package or through `INTO`, unqualified calls between members of one package (write `package.member`), record and object
     types, associative arrays with string keys, and exception conditions other than the constraint violations,

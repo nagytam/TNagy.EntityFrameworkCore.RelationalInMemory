@@ -171,6 +171,12 @@ internal sealed partial class Parser
             ExpectWord("RETURNS");
         }
 
+        if (IsWord("TABLE") && !IsSymbol("(", 1))
+        {
+            _index++;
+            return InlineTableFunction(startToken, name, parameters, orReplace);
+        }
+
         List<string>? columns = null;
         if (IsWord("TABLE") && IsSymbol("(", 1))
         {

@@ -43,6 +43,11 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
 
     private QueryResult Dispatch(Statement statement) => statement switch
     {
+        AlterSchemaStmt schema => AlterSchema(schema),
+        AlterPolicyStmt policy => AlterPolicy(policy),
+        SecurityPolicyStmt policy => ChangeSecurityPolicy(policy),
+        DropSecurityPolicyStmt policy => DropSecurityPolicy(policy),
+        SessionContextStmt context => SetSessionContext(context),
         RoleStmt role => ChangeRole(role),
         DropRoleStmt role => DropRole(role),
         MembershipStmt membership => Membership(membership),
@@ -512,6 +517,11 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
     {
         var current = _catalog.Get(s.Table);
         Demand(current.Def.Name, "TRUNCATE");
+        if (HasSecurityPredicate(current.Def.Name))
+        {
+            throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotSupported, $"Table {s.Table} has a security policy, so it cannot be truncated.");
+        }
+
         RefuseIfAppendOnly(current.Def.Name);
         if (current.Def.Versioning is not null)
         {
@@ -2148,6 +2158,8 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
 
         CheckRow(table.Def, row);
         CheckPolicies(table.Def, row, "UPDATE");
+        CheckBlockPredicates(table.Def, row, "AFTER UPDATE");
+        CheckBlockPredicates(table.Def, table.Rows[rowId], "BEFORE UPDATE");
         CheckExclusions(table, row, rowId);
         _capture?.Add(table.Def.Name, "UPDATE", old, row);
         ArchiveVersion(table, rowId);
@@ -2166,6 +2178,7 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
 
         CheckRow(table.Def, row);
         CheckPolicies(table.Def, row, "INSERT");
+        CheckBlockPredicates(table.Def, row, "AFTER INSERT");
         CheckExclusions(table, row, null);
         _capture?.Add(table.Def.Name, "INSERT", null, row);
         var rowId = table.Insert(row);
@@ -2183,6 +2196,7 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
     /// <summary>Deletes a row. In a system-versioned table the deleted version moves to the history table.</summary>
     private bool WriteDelete(TableData table, long rowId)
     {
+        CheckBlockPredicates(table.Def, table.Rows[rowId], "BEFORE DELETE");
         RefuseIfAppendOnly(table.Def.Name);
         var old = (object?[])table.Rows[rowId].Clone();
         if (!FireTriggers(table, "DELETE", before: true, old, newRow: null))
@@ -2232,9 +2246,11 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
 
         Demand(table.Def.Name, "SELECT");
         var readable = Policies(table.Def, "SELECT", newRow: false);
+        var filtered = FilterPredicates(table.Def);
         var versions = table.Rows.Select(kv => kv.Value)
             .Concat(_catalog.Get(versioning.HistoryTable).Rows.OrderBy(kv => kv.Key).Select(kv => kv.Value))
-            .Where(row => readable is null || readable(row));
+            .Where(row => readable is null || readable(row))
+            .Where(row => filtered is null || filtered(row));
         var rows = versions
             .Where(row => Visible(spec.Kind, PeriodTime(row[startIndex]), PeriodTime(row[endIndex]), from, to))
             .ToList();
@@ -2665,7 +2681,7 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
                 $"Table {s.Definition.Name} already exists.");
         }
 
-        var definition = Validate(s.Definition);
+        var definition = Validate(s.Like.Count > 0 ? ExpandLike(s) : s.Definition);
         if (definition.Versioning is { } versioning)
         {
             if (_catalog.Contains(versioning.HistoryTable))
@@ -2722,6 +2738,11 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
 
     private QueryResult DropTable(DropTableStmt s)
     {
+        if (HasSecurityPredicate(s.Table))
+        {
+            throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotSupported, $"Table {s.Table} is used by a security policy.");
+        }
+
         if (!_catalog.Contains(s.Table))
         {
             if (s.IfExists)
@@ -2773,6 +2794,11 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
         if (s.Actions is [AddExclusionAction add])
         {
             return CreateExclusion(add.Create);
+        }
+
+        if (s.IfExists && !_catalog.Contains(s.Table))
+        {
+            return QueryResult.Empty();
         }
 
         RefuseUnsafeAlter(s);

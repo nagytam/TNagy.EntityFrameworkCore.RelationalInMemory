@@ -69,7 +69,7 @@ internal sealed class InMemorySession : IDisposable
                 return QueryResult.Empty();
 
             // Changing the identity or a setting writes nothing, so a read-only database allows it.
-            case SetRoleStmt or SetSettingStmt:
+            case SetRoleStmt or SetSettingStmt or SessionContextStmt:
                 return new Executor(ReadCatalog(), parameters, ForeignKeys) { ConnectionState = _sqliteState }.Run(statement);
 
             case QueryStmt query when Writes(query):
@@ -361,6 +361,9 @@ internal sealed class InMemorySession : IDisposable
                 case RowSecurityDef security:
                     objects.Add(new SchemaObject("index", "rls " + security.Table, $"ALTER TABLE {security.Table} ENABLE ROW LEVEL SECURITY", security.Table) { Security = true });
                     break;
+                case SecurityPolicyDef security:
+                    objects.Add(new SchemaObject("index", "securitypolicy " + security.Name, security.Sql) { Security = true });
+                    break;
                 case PolicyDef policy:
                     objects.Add(new SchemaObject("index", $"policy {policy.Table} {policy.Name}", policy.Sql, policy.Table) { Security = true });
                     break;
@@ -394,6 +397,18 @@ internal sealed class InMemorySession : IDisposable
         new HashSet<string>(
             ReadCatalog().Find(table)?.Def.Columns.Where(c => c.Generated is not null).Select(c => c.Name) ?? [],
             StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Lets a backup or restore see and write rows that security predicates would hide or refuse, until disposed.</summary>
+    internal IDisposable IgnoringSecurityPolicies()
+    {
+        _sqliteState.IgnoreSecurityPolicies = true;
+        return new Restored(_sqliteState);
+    }
+
+    private sealed class Restored(SqliteConnectionState state) : IDisposable
+    {
+        public void Dispose() => state.IgnoreSecurityPolicies = false;
+    }
 
     /// <summary>True when statements run without privilege checks.</summary>
     internal bool IsSuperuser => _sqliteState.Role is not { } name || ReadCatalog().FindObject("role:" + name) is RoleDef { Superuser: true };

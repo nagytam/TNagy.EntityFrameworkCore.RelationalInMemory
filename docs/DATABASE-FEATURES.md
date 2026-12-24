@@ -276,6 +276,7 @@ expression is an array operator; EF Core mapping of array and JSON properties; c
 | Triggers that skip rows, set-returning functions, `age()`, append-only and FTS5 tables | `RowsAndTableKindTests` |
 | Package variables, collection methods, English stemming and quantified graph paths | `PackageAndPathTests` |
 | Property graphs, `COPY`, XML schema collections, temporal keys and `NOT ENFORCED` constraints | `SpecialisedFeatureTests` |
+| `CREATE TABLE … LIKE`, further `ALTER TABLE` forms, `ALTER SCHEMA`, `ALTER POLICY` and security policies | `SchemaChangeAndSecurityPolicyTests` |
 | Roles, `GRANT` and `REVOKE`, row level security, `LOAD DATA` and `BULK INSERT` | `SecurityAndBulkLoadTests` |
 
 ## Backup and restore

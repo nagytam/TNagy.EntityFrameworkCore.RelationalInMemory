@@ -268,6 +268,8 @@ internal sealed partial class Executor
             NestingDepth = NestingDepth + 1,
             ConnectionState = ConnectionState,
             _readsTransitionTables = _readsTransitionTables,
+            _elevated = _elevated,
+            _inPredicate = _inPredicate,
         };
 
     private QueryResult Dynamic(DynamicStmt s)

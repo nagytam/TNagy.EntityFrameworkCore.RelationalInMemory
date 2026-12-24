@@ -59,6 +59,11 @@ internal sealed partial class Parser
             return new DropPolicyStmt(name, ObjectName(), ifExists);
         }
 
+        if (SchemaAndPolicyStatement() is { } other)
+        {
+            return other;
+        }
+
         if (RowSecurityAhead())
         {
             _index += 2;
@@ -275,17 +280,21 @@ internal sealed partial class Parser
         return ignored ? new NoOpStmt("GRANT") : new PermissionStmt(privileges, objects, grantees, grant);
     }
 
-    /// <summary>A table or view, with a schema or database qualifier dropped; *.* and db.* name every table.</summary>
+    /// <summary>A table or view. A default schema is dropped, another one is part of the name; *.* and db.* name every table.</summary>
     private string ObjectName()
     {
         var name = AcceptSymbol("*") ? "*" : Identifier();
         while (AcceptSymbol("."))
         {
-            name = AcceptSymbol("*") ? "*" : Identifier();
+            name += "." + (AcceptSymbol("*") ? "*" : Identifier());
         }
 
-        name = name[(name.LastIndexOf('.') + 1)..];
-        return name == "*" ? PermissionDef.AllTables : name;
+        while (name.IndexOf('.') is var dot and > 0 && IsDefaultSchema(name[..dot]))
+        {
+            name = name[(dot + 1)..];
+        }
+
+        return name.EndsWith('*') ? PermissionDef.AllTables : name;
     }
 
     private void SkipGrantTail()
@@ -297,7 +306,6 @@ internal sealed partial class Parser
 
     private Statement Policy()
     {
-        var from = Peek().Start;
         _index += 2;
         var name = Identifier();
         ExpectWord("ON");
@@ -316,24 +324,16 @@ internal sealed partial class Parser
         }
 
         var roles = AcceptWord("TO") ? NameList() : [];
-        Expr? visible = null;
+        var (visible, visibleSql) = AcceptWord("USING") ? ParenthesisedCondition() : (null, null);
         Expr? check = null;
-        if (AcceptWord("USING"))
-        {
-            ExpectSymbol("(");
-            visible = Expression();
-            ExpectSymbol(")");
-        }
-
+        string? checkSql = null;
         if (AcceptWord("WITH"))
         {
             ExpectWord("CHECK");
-            ExpectSymbol("(");
-            check = Expression();
-            ExpectSymbol(")");
+            (check, checkSql) = ParenthesisedCondition();
         }
 
-        return new CreatePolicyStmt(new PolicyDef(name, table, permissive, command, roles, visible, check, TextFrom(from)));
+        return new CreatePolicyStmt(new PolicyDef(name, table, permissive, command, roles, visible, check, visibleSql, checkSql));
     }
 
     /// <summary>SET ROLE and its relatives, EXECUTE AS USER, REVERT, and SET name.setting = value.</summary>

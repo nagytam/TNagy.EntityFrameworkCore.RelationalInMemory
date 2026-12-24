@@ -37,6 +37,14 @@ internal sealed class SqliteConnectionState
         (local ? _localSettings : _settings)[name] = value;
     }
 
+    /// <summary>What sp_set_session_context stored.</summary>
+    public Dictionary<string, object?> Context { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+    public HashSet<string> ReadOnlyContext { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Set while a backup or restore runs, which must see and write every row.</summary>
+    public bool IgnoreSecurityPolicies { get; set; }
+
     /// <summary>SET LOCAL lasts until the transaction ends.</summary>
     public void EndTransaction() => _localSettings.Clear();
 

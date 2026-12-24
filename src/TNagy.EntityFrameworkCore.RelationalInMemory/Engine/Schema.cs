@@ -110,8 +110,29 @@ internal sealed record PermissionDef(string Object, string Grantee, IReadOnlyLis
 
 /// <summary>A row level security policy.</summary>
 internal sealed record PolicyDef(
-    string Name, string Table, bool Permissive, string Command, IReadOnlyList<string> Roles, Sql.Expr? Using, Sql.Expr? Check, string Sql,
-    long Ordinal = 0);
+    string Name, string Table, bool Permissive, string Command, IReadOnlyList<string> Roles, Sql.Expr? Using, Sql.Expr? Check,
+    string? UsingSql, string? CheckSql, long Ordinal = 0)
+{
+    /// <summary>The CREATE POLICY statement that makes this policy, for a backup.</summary>
+    public string Sql =>
+        $"CREATE POLICY {Name} ON {Table} AS {(Permissive ? "PERMISSIVE" : "RESTRICTIVE")} FOR {Command}"
+        + (Roles.Count > 0 ? " TO " + string.Join(", ", Roles) : "")
+        + (UsingSql is null ? "" : $" USING ({UsingSql})")
+        + (CheckSql is null ? "" : $" WITH CHECK ({CheckSql})");
+}
+
+/// <summary>One FILTER or BLOCK predicate of a SQL Server security policy.</summary>
+internal sealed record SecurityPredicate(
+    bool Filter, string Function, IReadOnlyList<Sql.Expr> Arguments, IReadOnlyList<string> ArgumentSql, string Table, string? Operation);
+
+internal sealed record SecurityPolicyDef(string Name, IReadOnlyList<SecurityPredicate> Predicates, bool Enabled, long Ordinal = 0)
+{
+    public string Sql =>
+        $"CREATE SECURITY POLICY {Name} "
+        + string.Join(", ", Predicates.Select(p =>
+            $"ADD {(p.Filter ? "FILTER" : "BLOCK")} PREDICATE {p.Function}({string.Join(", ", p.ArgumentSql)}) ON {p.Table} {p.Operation}"))
+        + $" WITH (STATE = {(Enabled ? "ON" : "OFF")})";
+}
 
 /// <summary>Marks a table with row level security enabled.</summary>
 internal sealed record RowSecurityDef(string Table, long Ordinal = 0);
