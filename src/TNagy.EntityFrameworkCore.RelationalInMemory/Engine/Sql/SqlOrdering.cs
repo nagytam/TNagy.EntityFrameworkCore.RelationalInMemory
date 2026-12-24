@@ -11,6 +11,7 @@ internal static class SqlOrdering
     public static List<T> SortRows<T>(List<T> items, Func<T, object?[]> keys, IReadOnlyList<OrderItem> order, bool?[] ignoreCase)
     {
         var nullIsLowest = Dialect.NullsSortFirst(DialectScope.Current);
+        var nullsAlwaysLast = Dialect.NullsAlwaysLast(DialectScope.Current);
         var indexed = items.Select((item, index) => (Item: item, Index: index)).ToList();
         indexed.Sort((x, y) =>
         {
@@ -18,7 +19,7 @@ internal static class SqlOrdering
             var right = keys(y.Item);
             for (var k = 0; k < order.Count; k++)
             {
-                var c = CompareKey(left[k], right[k], order[k], ignoreCase[k], nullIsLowest);
+                var c = CompareKey(left[k], right[k], order[k], ignoreCase[k], nullIsLowest, nullsAlwaysLast);
                 if (c != 0)
                 {
                     return c;
@@ -30,7 +31,7 @@ internal static class SqlOrdering
         return indexed.Select(x => x.Item).ToList();
     }
 
-    private static int CompareKey(object? a, object? b, OrderItem term, bool? ignoreCase, bool nullIsLowest)
+    private static int CompareKey(object? a, object? b, OrderItem term, bool? ignoreCase, bool nullIsLowest, bool nullsAlwaysLast)
     {
         if (a is null || b is null)
         {
@@ -39,7 +40,7 @@ internal static class SqlOrdering
                 return 0;
             }
 
-            var nullsFirst = term.NullsFirst ?? (nullIsLowest != term.Descending);
+            var nullsFirst = term.NullsFirst ?? (!nullsAlwaysLast && nullIsLowest != term.Descending);
             return (a is null) == nullsFirst ? -1 : 1;
         }
 

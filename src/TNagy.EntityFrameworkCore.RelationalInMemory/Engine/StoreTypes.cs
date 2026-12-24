@@ -5,7 +5,8 @@ namespace TNagy.EntityFrameworkCore.RelationalInMemory.Engine;
 /// <summary>
 /// Reads the store type names of every emulated dialect: which storage class a name stores, how long a text
 /// column may be, and whether the engine knows the name at all. Names are the ones the dialects write, and the
-/// names their documentation lists (SQL Server, PostgreSQL, MySQL, MariaDB, Oracle, Db2 and SQLite).
+/// names their documentation lists (SQL Server, PostgreSQL, MySQL, MariaDB, Oracle, Db2, SQLite, Firebird, DuckDB, H2,
+/// HSQLDB, Redshift and Snowflake).
 /// </summary>
 internal static class StoreTypes
 {
@@ -22,7 +23,7 @@ internal static class StoreTypes
 
     private static readonly HashSet<string> BlobNames = new(StringComparer.OrdinalIgnoreCase)
     {
-        "binary", "varbinary", "bytea", "blob", "longblob", "mediumblob", "tinyblob", "raw", "image", "rowversion",
+        "binary", "varbinary", "bytea", "blob", "longblob", "mediumblob", "tinyblob", "raw", "image", "rowversion", "varbyte",
     };
 
     private static readonly HashSet<string> SizedTextNames = new(StringComparer.OrdinalIgnoreCase)
@@ -39,8 +40,8 @@ internal static class StoreTypes
         // Exact decimals and money: stored as exact text.
         "decimal", "dec", "numeric", "fixed", "number", "money", "smallmoney",
         // Date and time.
-        "date", "time", "timetz", "timestamp", "timestamptz", "datetime", "datetime2", "smalldatetime", "datetimeoffset",
-        "interval",
+        "date", "time", "timetz", "timestamp", "timestamptz", "timestamp_ntz", "timestamp_tz", "datetime", "datetime2",
+        "smalldatetime", "datetimeoffset", "interval",
         // Identifiers, structured and document types.
         "uuid", "uniqueidentifier", "xml", "xmltype", "json", "jsonb", "enum", "set", "sql_variant", "inet4", "inet6",
         "inet", "cidr", "macaddr", "macaddr8", "rowid", "urowid", "bfile",

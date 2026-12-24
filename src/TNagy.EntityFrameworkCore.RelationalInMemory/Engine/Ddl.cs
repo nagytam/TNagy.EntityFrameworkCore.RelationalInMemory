@@ -136,11 +136,19 @@ internal static class Ddl
     /// <summary>The ON DELETE clause. Oracle has no NO ACTION or RESTRICT, so its default (no clause) is written.</summary>
     private static string ActionText(RelationalInMemoryCompatibility compatibility, ReferentialAction action)
     {
+        // Redshift and Snowflake declare a foreign key without its ON DELETE action, and do not enforce it either.
+        if (!Dialect.EnforcesForeignKeys(compatibility))
+        {
+            return string.Empty;
+        }
+
         var text = action switch
         {
             ReferentialAction.Cascade => "CASCADE",
             ReferentialAction.SetNull => "SET NULL",
-            ReferentialAction.Restrict => compatibility == RelationalInMemoryCompatibility.SqlServer ? "NO ACTION" : "RESTRICT",
+            ReferentialAction.Restrict => compatibility is RelationalInMemoryCompatibility.SqlServer or RelationalInMemoryCompatibility.Firebird
+                ? "NO ACTION"
+                : "RESTRICT",
             _ => "NO ACTION",
         };
 

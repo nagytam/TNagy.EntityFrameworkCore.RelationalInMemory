@@ -74,6 +74,12 @@ public class CompatibilityTests : RelationalInMemoryTestBase
     [DataRow(RelationalInMemoryCompatibility.Oracle)]
     [DataRow(RelationalInMemoryCompatibility.Db2)]
     [DataRow(RelationalInMemoryCompatibility.Sqlite)]
+    [DataRow(RelationalInMemoryCompatibility.Firebird)]
+    [DataRow(RelationalInMemoryCompatibility.DuckDb)]
+    [DataRow(RelationalInMemoryCompatibility.H2)]
+    [DataRow(RelationalInMemoryCompatibility.HsqlDb)]
+    [DataRow(RelationalInMemoryCompatibility.Redshift)]
+    [DataRow(RelationalInMemoryCompatibility.Snowflake)]
     public void EveryDialect_RunsTheSameEntityWorkflow(RelationalInMemoryCompatibility compatibility)
     {
         using var context = ContextFor(compatibility);
@@ -88,8 +94,17 @@ public class CompatibilityTests : RelationalInMemoryTestBase
         Assert.IsTrue(customer.Id > 0, "identity values are generated");
         Assert.AreEqual("Alice", context.Customers.Include(c => c.Orders).Single().Name);
 
-        // The order references the customer with ON DELETE RESTRICT, so the raw delete is rejected in every dialect.
-        Assert.AreEqual(RelationalInMemoryErrorCode.ForeignKeyViolation, EngineError(FailureOf(context, "DELETE FROM Customers")).Code);
+        // The order references the customer with ON DELETE RESTRICT, so the raw delete is rejected where keys are enforced.
+        // Redshift and Snowflake declare the foreign key without enforcing it, so the delete goes through there.
+        var failure = FailureOf(context, "DELETE FROM Customers");
+        if (compatibility is RelationalInMemoryCompatibility.Redshift or RelationalInMemoryCompatibility.Snowflake)
+        {
+            Assert.IsNull(failure, "the foreign key is declared but not enforced");
+        }
+        else
+        {
+            Assert.AreEqual(RelationalInMemoryErrorCode.ForeignKeyViolation, EngineError(failure).Code);
+        }
     }
 
     [TestMethod]
@@ -100,6 +115,12 @@ public class CompatibilityTests : RelationalInMemoryTestBase
     [DataRow(RelationalInMemoryCompatibility.Oracle, @"OFFSET [@:]p\d* ROWS\s+FETCH NEXT [@:]p\d* ROWS ONLY", "\"Customers\"")]
     [DataRow(RelationalInMemoryCompatibility.Db2, @"OFFSET @p\d* ROWS\s+FETCH FIRST @p\d* ROWS ONLY", "\"Customers\"")]
     [DataRow(RelationalInMemoryCompatibility.Sqlite, @"LIMIT @p\d*\s+OFFSET @p\d*", "\"Customers\"")]
+    [DataRow(RelationalInMemoryCompatibility.Firebird, @"OFFSET @p\d* ROWS\s+FETCH FIRST @p\d* ROWS ONLY", "\"Customers\"")]
+    [DataRow(RelationalInMemoryCompatibility.DuckDb, @"LIMIT @p\d*\s+OFFSET @p\d*", "\"Customers\"")]
+    [DataRow(RelationalInMemoryCompatibility.H2, @"LIMIT @p\d*\s+OFFSET @p\d*", "\"Customers\"")]
+    [DataRow(RelationalInMemoryCompatibility.HsqlDb, @"LIMIT @p\d*\s+OFFSET @p\d*", "\"Customers\"")]
+    [DataRow(RelationalInMemoryCompatibility.Redshift, @"LIMIT @p\d*\s+OFFSET @p\d*", "\"Customers\"")]
+    [DataRow(RelationalInMemoryCompatibility.Snowflake, @"LIMIT @p\d*\s+OFFSET @p\d*", "\"Customers\"")]
     public void Paging_And_Identifiers_UseTheDialectSyntax(RelationalInMemoryCompatibility compatibility, string paging, string quotedTable)
     {
         using var context = ContextFor(compatibility);
@@ -132,6 +153,12 @@ public class CompatibilityTests : RelationalInMemoryTestBase
     [DataRow(RelationalInMemoryCompatibility.Oracle, 0)]
     [DataRow(RelationalInMemoryCompatibility.Db2, 0)]
     [DataRow(RelationalInMemoryCompatibility.Sqlite, 1)]
+    [DataRow(RelationalInMemoryCompatibility.Firebird, 1)]
+    [DataRow(RelationalInMemoryCompatibility.DuckDb, 0)]
+    [DataRow(RelationalInMemoryCompatibility.H2, 1)]
+    [DataRow(RelationalInMemoryCompatibility.HsqlDb, 1)]
+    [DataRow(RelationalInMemoryCompatibility.Redshift, 0)]
+    [DataRow(RelationalInMemoryCompatibility.Snowflake, 0)]
     public void NullsSort_FirstOrLast_AsTheDialect(RelationalInMemoryCompatibility compatibility, int nullFirst)
     {
         using var context = ContextFor(compatibility);
@@ -152,6 +179,12 @@ public class CompatibilityTests : RelationalInMemoryTestBase
     [DataRow(RelationalInMemoryCompatibility.Oracle, 0)]
     [DataRow(RelationalInMemoryCompatibility.Db2, 0)]
     [DataRow(RelationalInMemoryCompatibility.Sqlite, 0)]
+    [DataRow(RelationalInMemoryCompatibility.Firebird, 0)]
+    [DataRow(RelationalInMemoryCompatibility.DuckDb, 0)]
+    [DataRow(RelationalInMemoryCompatibility.H2, 0)]
+    [DataRow(RelationalInMemoryCompatibility.HsqlDb, 0)]
+    [DataRow(RelationalInMemoryCompatibility.Redshift, 0)]
+    [DataRow(RelationalInMemoryCompatibility.Snowflake, 0)]
     public void TextEquality_IgnoresCase_OnlyInSqlServerAndMySqlFamily(RelationalInMemoryCompatibility compatibility, long expected)
     {
         using var context = ContextFor(compatibility);
@@ -168,6 +201,12 @@ public class CompatibilityTests : RelationalInMemoryTestBase
     [DataRow(RelationalInMemoryCompatibility.PostgreSql, 0)]
     [DataRow(RelationalInMemoryCompatibility.SqlServer, 0)]
     [DataRow(RelationalInMemoryCompatibility.Sqlite, 0)]
+    [DataRow(RelationalInMemoryCompatibility.Firebird, 0)]
+    [DataRow(RelationalInMemoryCompatibility.DuckDb, 0)]
+    [DataRow(RelationalInMemoryCompatibility.H2, 0)]
+    [DataRow(RelationalInMemoryCompatibility.HsqlDb, 0)]
+    [DataRow(RelationalInMemoryCompatibility.Redshift, 0)]
+    [DataRow(RelationalInMemoryCompatibility.Snowflake, 0)]
     public void EmptyString_IsNull_OnlyInOracle(RelationalInMemoryCompatibility compatibility, long nulls)
     {
         using var context = ContextFor(compatibility);
@@ -184,6 +223,12 @@ public class CompatibilityTests : RelationalInMemoryTestBase
     [DataRow(RelationalInMemoryCompatibility.Db2, true)]
     [DataRow(RelationalInMemoryCompatibility.PostgreSql, true)]
     [DataRow(RelationalInMemoryCompatibility.Sqlite, false)]
+    [DataRow(RelationalInMemoryCompatibility.Firebird, true)]
+    [DataRow(RelationalInMemoryCompatibility.DuckDb, false)]
+    [DataRow(RelationalInMemoryCompatibility.H2, true)]
+    [DataRow(RelationalInMemoryCompatibility.HsqlDb, true)]
+    [DataRow(RelationalInMemoryCompatibility.Redshift, true)]
+    [DataRow(RelationalInMemoryCompatibility.Snowflake, true)]
     public void SizedText_RejectsLongerValues_ExceptInSqlite(RelationalInMemoryCompatibility compatibility, bool enforced)
     {
         using var context = ContextFor(compatibility);
@@ -208,6 +253,11 @@ public class CompatibilityTests : RelationalInMemoryTestBase
     [DataRow(RelationalInMemoryCompatibility.PostgreSql, false)]
     [DataRow(RelationalInMemoryCompatibility.SqlServer, false)]
     [DataRow(RelationalInMemoryCompatibility.Oracle, false)]
+    [DataRow(RelationalInMemoryCompatibility.Firebird, false)]
+    [DataRow(RelationalInMemoryCompatibility.H2, false)]
+    [DataRow(RelationalInMemoryCompatibility.HsqlDb, false)]
+    [DataRow(RelationalInMemoryCompatibility.Redshift, false)]
+    [DataRow(RelationalInMemoryCompatibility.Snowflake, false)]
     public void DivideByZero_IsNull_InTheMySqlFamilyAndSqlite_OtherwiseAnError(RelationalInMemoryCompatibility compatibility, bool isNull)
     {
         using var context = ContextFor(compatibility);
@@ -231,6 +281,12 @@ public class CompatibilityTests : RelationalInMemoryTestBase
     [DataRow(RelationalInMemoryCompatibility.Oracle, "CREATE TABLE T (Id NUMBER(10) GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, Name VARCHAR2(10))")]
     [DataRow(RelationalInMemoryCompatibility.Db2, "CREATE TABLE T (Id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, Name VARCHAR(10))")]
     [DataRow(RelationalInMemoryCompatibility.Sqlite, "CREATE TABLE T (Id INTEGER PRIMARY KEY AUTOINCREMENT, Name TEXT)")]
+    [DataRow(RelationalInMemoryCompatibility.Firebird, "CREATE TABLE T (Id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, Name VARCHAR(10))")]
+    [DataRow(RelationalInMemoryCompatibility.DuckDb, "CREATE TABLE T (Id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, Name VARCHAR(10))")]
+    [DataRow(RelationalInMemoryCompatibility.H2, "CREATE TABLE T (Id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, Name VARCHAR(10))")]
+    [DataRow(RelationalInMemoryCompatibility.HsqlDb, "CREATE TABLE T (Id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, Name VARCHAR(10))")]
+    [DataRow(RelationalInMemoryCompatibility.Redshift, "CREATE TABLE T (Id INTEGER IDENTITY(1, 1) PRIMARY KEY, Name VARCHAR(10))")]
+    [DataRow(RelationalInMemoryCompatibility.Snowflake, "CREATE TABLE T (Id INTEGER AUTOINCREMENT PRIMARY KEY, Name VARCHAR(10))")]
     public void IdentityColumns_GenerateValues_WithTheDialectSyntax(RelationalInMemoryCompatibility compatibility, string ddl)
     {
         using var context = ContextFor(compatibility);
@@ -251,6 +307,10 @@ public class CompatibilityTests : RelationalInMemoryTestBase
     [DataRow(RelationalInMemoryCompatibility.Oracle, 1, "23000")]
     [DataRow(RelationalInMemoryCompatibility.Db2, -803, "23505")]
     [DataRow(RelationalInMemoryCompatibility.Sqlite, 1555, "23000")]
+    [DataRow(RelationalInMemoryCompatibility.Firebird, 335544665, "23000")]
+    [DataRow(RelationalInMemoryCompatibility.DuckDb, 23505, "23505")]
+    [DataRow(RelationalInMemoryCompatibility.H2, 23505, "23505")]
+    [DataRow(RelationalInMemoryCompatibility.HsqlDb, -104, "23505")]
     public void DuplicateKey_ReportsTheDialectErrorNumber(RelationalInMemoryCompatibility compatibility, int nativeNumber, string sqlState)
     {
         using var context = ContextFor(compatibility);
@@ -272,6 +332,12 @@ public class CompatibilityTests : RelationalInMemoryTestBase
     [DataRow(RelationalInMemoryCompatibility.Oracle)]
     [DataRow(RelationalInMemoryCompatibility.Db2)]
     [DataRow(RelationalInMemoryCompatibility.Sqlite)]
+    [DataRow(RelationalInMemoryCompatibility.Firebird)]
+    [DataRow(RelationalInMemoryCompatibility.DuckDb)]
+    [DataRow(RelationalInMemoryCompatibility.H2)]
+    [DataRow(RelationalInMemoryCompatibility.HsqlDb)]
+    [DataRow(RelationalInMemoryCompatibility.Redshift)]
+    [DataRow(RelationalInMemoryCompatibility.Snowflake)]
     public void Backup_RoundTrips_InEveryDialect(RelationalInMemoryCompatibility compatibility)
     {
         var file = Path.Combine(Path.GetTempPath(), $"compat-{Guid.NewGuid():N}.xml");
