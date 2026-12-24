@@ -16,7 +16,6 @@ public class UnsupportedSqlTests : SqlFeatureTestBase
     ];
 
     [TestMethod]
-    [DataRow("SELECT ROW_NUMBER() OVER w FROM t WINDOW w AS (ORDER BY id)", RelationalInMemoryErrorCode.NotSupported)]
     [DataRow("SELECT SUM(a) OVER (ORDER BY a, id RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t", RelationalInMemoryErrorCode.SyntaxError)]
     [DataRow("SELECT id FROM t WHERE ROW_NUMBER() OVER (ORDER BY id) = 1", RelationalInMemoryErrorCode.NotSupported)]
     [DataRow("MERGE INTO t USING u ON t.id = u.id WHEN MATCHED BY SOURCE THEN DELETE", RelationalInMemoryErrorCode.SyntaxError)]

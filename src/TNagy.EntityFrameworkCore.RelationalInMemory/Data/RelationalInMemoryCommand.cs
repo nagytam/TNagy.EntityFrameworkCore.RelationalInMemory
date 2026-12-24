@@ -312,7 +312,19 @@ public sealed class RelationalInMemoryCommand : DbCommand
             parameters[ParameterKey(parameter.ParameterName)] = ToEngineValue(parameter.Value);
         }
 
-        return connection.Session.Execute(CommandText, parameters);
+        var result = connection.Session.Execute(CommandText, parameters);
+        if (result.Outputs is { } outputs)
+        {
+            foreach (RelationalInMemoryParameter parameter in _parameters)
+            {
+                if (parameter.Direction != ParameterDirection.Input && outputs.TryGetValue(ParameterKey(parameter.ParameterName), out var value))
+                {
+                    parameter.Value = value ?? DBNull.Value;
+                }
+            }
+        }
+
+        return result;
     }
 
     /// <summary>Parameter names may be written with a prefix (@name, :name); the engine uses the bare name.</summary>
@@ -371,17 +383,7 @@ public sealed class RelationalInMemoryParameter : DbParameter
     public override DbType DbType { get; set; } = DbType.Object;
 
     /// <inheritdoc />
-    public override ParameterDirection Direction
-    {
-        get => ParameterDirection.Input;
-        set
-        {
-            if (value != ParameterDirection.Input)
-            {
-                throw new NotSupportedException("Only input parameters are supported.");
-            }
-        }
-    }
+    public override ParameterDirection Direction { get; set; } = ParameterDirection.Input;
 
     /// <inheritdoc />
     public override bool IsNullable { get; set; }

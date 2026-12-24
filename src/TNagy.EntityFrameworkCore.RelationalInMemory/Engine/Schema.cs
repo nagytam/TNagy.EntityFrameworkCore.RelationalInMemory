@@ -41,6 +41,9 @@ internal enum ReferentialAction
 
     /// <summary>Set the dependents' foreign key columns to NULL.</summary>
     SetNull,
+
+    /// <summary>Set the dependents' foreign key columns to their column defaults.</summary>
+    SetDefault,
 }
 
 /// <summary>
@@ -60,6 +63,9 @@ internal sealed record ColumnDef(
     /// omits the column (for example when the value is the CLR default and EF leaves it out). Null when there is none.
     /// </summary>
     internal Expr? Default { get; init; }
+
+    /// <summary>MySQL's ON UPDATE CURRENT_TIMESTAMP: the value an UPDATE gives the column when it does not set it.</summary>
+    internal Expr? OnUpdate { get; init; }
 
     /// <summary>The collation the column gives its text, from a COLLATE clause, or null for the dialect's default.</summary>
     internal string? Collation { get; init; }
@@ -86,11 +92,61 @@ internal sealed record ColumnDef(
     internal string? RowPeriod { get; init; }
 }
 
+/// <summary>
+/// A user-defined type: an enum (its labels) or a domain (a base type with a default, NOT NULL and a check on VALUE). A
+/// column of the type takes the base type and these rules when its table is created.
+/// </summary>
+internal sealed record UserTypeDef(string Name, string BaseType, bool NotNull, string? CheckSql, string? DefaultSql, string Sql, long Ordinal = 0);
+
+/// <summary>A package's variables. Their values belong to a connection, as they belong to a session in Oracle.</summary>
+internal sealed record PackageDef(string Name, IReadOnlyList<(string Name, Sql.Expr? Default)> Variables, long Ordinal = 0);
+
+/// <summary>The columns of an FTS5 virtual table, which is stored as an ordinary table.</summary>
+internal sealed record FtsDef(string Table, IReadOnlyList<string> Columns, string Sql, long Ordinal = 0);
+
+/// <summary>Marks a table whose rows can only be added: a ledger or immutable table.</summary>
+internal sealed record AppendOnlyDef(string Table, string Sql, long Ordinal = 0);
+
+/// <summary>An XML schema that XML columns of the collection are validated against.</summary>
+internal sealed record XmlSchemaDef(string Name, string Schema, string Sql, long Ordinal = 0);
+
+internal sealed record GraphVertex(string Table, string Label, string[] Key);
+
+internal sealed record GraphEdge(
+    string Table, string Label, string[] Source, string SourceVertex, string[] SourceKey, string[] Target, string TargetVertex, string[] TargetKey);
+
+/// <summary>A property graph: names for tables as vertices and edges. It holds no data of its own.</summary>
+internal sealed record PropertyGraphDef(
+    string Name, IReadOnlyList<GraphVertex> Vertices, IReadOnlyList<GraphEdge> Edges, string Sql, long Ordinal = 0);
+
+/// <summary>A scalar SQL function: its parameter names, and a body that is one expression or one query.</summary>
+internal sealed record FunctionDef(string Name, IReadOnlyList<string> Parameters, string Body, RelationalInMemoryCompatibility Compatibility, string Sql, long Ordinal)
+{
+    /// <summary>The default of each parameter, null for a required one.</summary>
+    public IReadOnlyList<Sql.Expr?>? Defaults { get; init; }
+
+    /// <summary>The columns of a set-returning function (RETURNS TABLE or SETOF); null for a scalar one.</summary>
+    public IReadOnlyList<string>? Columns { get; init; }
+}
+
+/// <summary>A materialized view: the table of the same name is filled from this query.</summary>
+internal sealed record MaterializedViewDef(string Name, QueryStmt Query, string Sql, long Ordinal);
+
+/// <summary>
+/// An index over expressions, or an EXCLUDE constraint. Two rows conflict when every element with an operator compares true
+/// between them; a unique index uses = for every element. An element without an operator does not constrain the rows.
+/// </summary>
+internal sealed record ExclusionDef(
+    string Name, string Table, IReadOnlyList<(Expr Expression, string? Operator)> Elements, Expr? Filter, string Sql, long Ordinal = 0);
+
+/// <summary>Marks a table as temporary. OnCommit is PRESERVE, DELETE or DROP.</summary>
+internal sealed record TempDef(string Name, string OnCommit, long Ordinal = 0);
+
 /// <summary>A view: a named query. <see cref="Sql"/> is the CREATE statement as written, kept for the DDL of a backup.</summary>
 internal sealed record ViewDef(string Name, string[]? Columns, QueryStmt Query, string Sql, long Ordinal);
 
 /// <summary>A stored procedure parameter. <see cref="Default"/> is used when a call leaves the parameter out.</summary>
-internal sealed record ProcedureParam(string Name, string Type, Expr? Default);
+internal sealed record ProcedureParam(string Name, string Type, Expr? Default, bool Output = false);
 
 /// <summary>A stored procedure: its parameters, and its body as parsed statements.</summary>
 internal sealed record ProcedureDef(string Name, IReadOnlyList<ProcedureParam> Params, IReadOnlyList<Statement> Body, string Sql, long Ordinal);
@@ -108,7 +164,14 @@ internal sealed record TriggerDef(
     IReadOnlyList<string> Body,
     RelationalInMemoryCompatibility Compatibility,
     string Sql,
-    long Ordinal);
+    long Ordinal)
+{
+    /// <summary>An INSTEAD OF trigger, which replaces the write.</summary>
+    public bool Instead { get; init; }
+
+    /// <summary>Fires once per statement, reading the changed rows from the inserted and deleted tables.</summary>
+    public bool PerStatement { get; init; }
+}
 
 /// <summary>
 /// System versioning (SQL Server's temporal tables): the row's period is kept in two columns, and every version that
@@ -125,6 +188,15 @@ internal sealed record ForeignKeyDef(
 {
     /// <summary>The constraint name, when one was written (CONSTRAINT name FOREIGN KEY ...). Needed to drop the key.</summary>
     internal string? Name { get; init; }
+
+    /// <summary>What a change of the referenced key does to the dependent rows.</summary>
+    internal ReferentialAction OnUpdate { get; init; }
+
+    /// <summary>DEFERRABLE INITIALLY DEFERRED: inside a transaction, the key is checked at commit.</summary>
+    internal bool Deferred { get; init; }
+
+    /// <summary>The position in the table of the i-th referencing column.</summary>
+    internal int ColumnPosition(TableDef table, int i) => table.ColumnIndex(Columns[i]);
 }
 
 /// <summary>A check constraint. <see cref="Sql"/> is the boolean expression text, parsed when the table is used.</summary>

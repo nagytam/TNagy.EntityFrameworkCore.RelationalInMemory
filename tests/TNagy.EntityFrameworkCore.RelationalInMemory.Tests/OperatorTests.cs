@@ -140,7 +140,7 @@ public class OperatorTests : RelationalInMemoryTestBase
     [TestMethod]
     [DataRow("6 & 3", 2)]
     [DataRow("6 | 3", 7)]
-    [DataRow("6 ^ 3", 5)]
+    [DataRow("6 # 3", 5)]
     [DataRow("1 << 4", 16)]
     [DataRow("256 >> 4", 16)]
     [DataRow("~0", -1)]

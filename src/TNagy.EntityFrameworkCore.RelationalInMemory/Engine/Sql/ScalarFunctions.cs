@@ -219,6 +219,7 @@ internal static class ScalarFunctions
                 result = args[0] is null ? null : (long)S(args[0]!).TrimEnd(' ').Length;
                 return true;
 
+            case "ISNULL" when args.Length == 2:
             case "NVL":
                 Arity(name, args, 2, 2);
                 result = args[0] ?? args[1];
@@ -346,6 +347,7 @@ internal static class ScalarFunctions
 
             case "JSON_OBJECT":
             case "JSON_BUILD_OBJECT":
+            case "JSONB_BUILD_OBJECT":
                 if (args.Length % 2 != 0)
                 {
                     throw Invalid("JSON_OBJECT needs key and value pairs");
@@ -367,6 +369,7 @@ internal static class ScalarFunctions
 
             case "JSON_ARRAY":
             case "JSON_BUILD_ARRAY":
+            case "JSONB_BUILD_ARRAY":
                 var array = new JsonArray();
                 foreach (var arg in args)
                 {
@@ -426,7 +429,7 @@ internal static class ScalarFunctions
                 return true;
 
             default:
-                return JsonFunctions.TryInvoke(name, args, out result) || XmlFunctions.TryInvoke(name, args, out result);
+                return FormatFunctions.TryInvoke(name, args, dialect, out result) || JsonFunctions.TryInvoke(name, args, out result) || XmlFunctions.TryInvoke(name, args, out result);
         }
     }
 
@@ -759,7 +762,7 @@ internal static class ScalarFunctions
     // ---- dates ----
 
     /// <summary>Parses a stored timestamp, date or ISO 8601 value. Values with an offset are converted to UTC.</summary>
-    private static DateTime ParseTimestamp(object value, out bool dateOnly)
+    internal static DateTime ParseTimestamp(object value, out bool dateOnly)
     {
         var text = S(value).Trim();
         dateOnly = text.Length == 10;

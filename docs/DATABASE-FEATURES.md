@@ -71,7 +71,7 @@ Equality lookups use indexes. For `WHERE col = value` (ANDed with other conditio
 or of an unfiltered index all have such a condition, the engine reads only the rows with that key, in row order. The
 WHERE clause is still applied to them, so the result is the same as a scan. A lookup is not used when the constant is
 NULL, the constant's type is not the column's storage type, or the column has a COLLATE clause; a filtered index is not
-used for lookups. Every other query scans its table. `EXPLAIN` is not supported.
+used for lookups. Every other query scans its table. `EXPLAIN` reports only whether an index is used.
 
 | Lookup | Tests |
 |--------|-------|
@@ -129,7 +129,7 @@ Definitions are checked when they are created. Errors use these codes:
 | Key, index or foreign key names a missing column; table or index missing | `NotFound` | `CreateTable_PrimaryKeyOnUnknownColumn_IsNotFound`, `CreateTable_UniqueConstraintOnUnknownColumn_IsNotFound`, `CreateTable_ForeignKeyFromUnknownColumn_IsNotFound`, `CreateTable_ForeignKeyToUnknownPrincipalColumn_IsNotFound`, `CreateIndex_OnMissingTable_IsNotFound`, `CreateIndex_OnMissingColumn_IsNotFound`, `DropTable_Missing_IsNotFound_AndIfExistsIsNoOp`, `DropIndex_Missing_IsNotFound` |
 | Foreign key column count differs from the principal's; principal has no primary key | `InvalidValue` | `CreateTable_ForeignKeyColumnCountMismatch_IsInvalidValue`, `CreateTable_ReferencesWithoutColumnList_ToTableWithoutKey_IsInvalidValue` |
 | Column `DEFAULT` clause | Stored with the column, applied when an INSERT omits it (an explicit NULL stays NULL); written to backups | `CreateTable_DefaultValue_IsAccepted_AndAppliedOnInsert`, `DefaultClause_IsAppliedWhenTheColumnIsOmitted_AndNotWhenNullIsGiven`, `EfDefault_SurvivesBackupAndRestore` |
-| Statements outside the subset: `CREATE TEMP`/`VIRTUAL TABLE`, `ALTER` actions not listed in the README | `NotSupported` | `CreateView_AndTrigger_AreNotSupported`, `CreateTable_TemporaryOrVirtual_IsNotSupported`, `AlterTable_UnknownAction_IsRejected` |
+| Statements outside the subset: `CREATE VIRTUAL TABLE` other than FTS5, `ALTER` actions not listed in the README | `NotSupported` | `CreateView_AndTrigger_AreNotSupported`, `CreateTable_Virtual_IsNotSupported`, `AlterTable_UnknownAction_IsRejected` |
 
 Foreign keys and the NOT NULL and CHECK constraints are checked when the statement ends, as SQLite checks immediate
 constraints: a row may reference a row the same statement writes, and a `NO ACTION` key may be deleted together with its
@@ -194,7 +194,7 @@ Precedence follows PostgreSQL, from loosest to tightest:
 8. Unary `-`, `+`, `~` and `!`
 9. `::`, subscripts `[i]` and `COLLATE`
 
-Not emulated: the PostgreSQL power operator `^` (`^` is XOR here); arrays and JSON are recognised by their text form and by
+`^` is the power operator in the PostgreSQL, CockroachDB, Redshift and DuckDB dialects, and XOR elsewhere. Not emulated: arrays and JSON are recognised by their text form and by
 their `ARRAY[...]`, cast or JSON syntax, so a plain text column that holds `{a,b}` is compared as text unless the
 expression is an array operator; EF Core mapping of array and JSON properties; collation rules beyond the case rule.
 
@@ -225,7 +225,7 @@ expression is an array operator; EF Core mapping of array and JSON properties; c
 | Aggregates over a window: `SUM`, `AVG`, `MIN`, `MAX`, `COUNT`, `TOTAL`, `GROUP_CONCAT`, `STRING_AGG`, `COUNT(*) OVER ()` | Folded over the frame. Without ORDER BY the frame is the whole partition; with ORDER BY it runs from the partition start to the last peer of the current row | `RunningSum_WithRowsFrame`, `DefaultFrame_WithOrderBy_IncludesPeers`, `DefaultFrame_WithoutOrderBy_IsWholePartition`, `SlidingFrame_ReadsNeighbours`, `Window_WithDistinctAggregate` |
 | `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, `NTH_VALUE` | Offsets and defaults as in SQLite; a frame that does not reach a row gives NULL | `Lag_AndLead_WithOffsetAndDefault`, `FirstValue_AndLastValue_OverWholePartition`, `NthValue_ReadsTheNamedRowOfTheFrame` |
 | Window frames `ROWS BETWEEN ... AND ...` and `RANGE BETWEEN n PRECEDING ...` | Any bounds. A `RANGE` frame with an offset needs exactly one `ORDER BY` term (`SyntaxError` otherwise) | `SlidingFrame_ReadsNeighbours`, `Unsupported_Syntax_IsRejectedWithAnError` |
-| A window function in WHERE, or a named window (`OVER w`) | `NotSupported` | `Unsupported_Syntax_IsRejectedWithAnError`, `Window_WithAnUnknownFunction_IsNotSupported` |
+| A window function in WHERE | `NotSupported` | `Unsupported_Syntax_IsRejectedWithAnError`, `Window_WithAnUnknownFunction_IsNotSupported` |
 
 ## Inserts and upserts
 
@@ -260,7 +260,22 @@ expression is an array operator; EF Core mapping of array and JSON properties; c
 | `MERGE INTO t USING s ON ...` with `WHEN [NOT] MATCHED [AND cond] THEN UPDATE SET ... \| DELETE \| INSERT [(cols)] VALUES (...)` | Each source row is matched against the target rows. A matched target row takes the first MATCHED clause that applies; an unmatched source row takes the first NOT MATCHED clause that applies. A target row matched by two source rows is `InvalidValue`, and the statement is atomic, so nothing is written | `Merge_UpdatesDeletesAndInserts`, `Merge_WithOnlyNotMatched_InsertsTheMissingRows`, `Merge_MatchingOneTargetRowTwice_IsAnError` |
 | `WITH ... INSERT`, `UPDATE`, `DELETE` | The common table expressions are bound before the write and can be read by it; they are not visible to later statements | `WithBeforeInsert_CanReadTheCommonTable`, `WithBeforeUpdate_CanReadTheCommonTable`, `WithBeforeDelete_CanReadTheCommonTable`, `WithRecursiveBeforeInsert_GeneratesTheRows`, `WithBeforeWrite_DoesNotLeakTheCommonTableToLaterStatements` |
 
-Not supported, and rejected with an error: `WHEN NOT MATCHED BY SOURCE` (`SyntaxError`), named windows `OVER w` (`NotSupported`).
+`WHEN NOT MATCHED BY SOURCE` and SQL Server's `OUTPUT` clause (with `$action`) are also supported.
+
+## Features covered by their own test files
+
+| Feature | Tests |
+|---------|-------|
+| Referential actions on delete and update, deferrable keys, sequence bounds, SQL functions, updatable and materialized views, `CREATE TABLE AS`, enums and domains, integer ranges, `CHAR` padding | `SchemaFeatureTests` |
+| `OUTPUT`, procedure variables, control flow and `OUTPUT` parameters, statement, `INSTEAD OF` and row-changing triggers | `ProceduralFeatureTests` |
+| pgvector operators, intervals, keyword function forms, writable CTEs, MySQL, SQL Server, Oracle and Db2 syntax, `QUALIFY` | `DialectSyntaxTests` |
+| Named windows, table functions, system views, exact decimal ordering | `QueryClauseTests` |
+| PL/pgSQL, PL/SQL and MySQL blocks, loops, cursors, handlers and trigger functions | `ProceduralLanguageTests` |
+| Full-text search, planar geometry, frame `EXCLUDE`, `CONNECT BY NOCYCLE` and `ORDER SIBLINGS BY`, `VALUES` lists, `SUMMARIZE` | `SearchFeatureTests` |
+| Temporary tables, expression indexes and exclusion constraints | `SchemaFeatureTests` |
+| Triggers that skip rows, set-returning functions, `age()`, append-only and FTS5 tables | `RowsAndTableKindTests` |
+| Package variables, collection methods, English stemming and quantified graph paths | `PackageAndPathTests` |
+| Property graphs, `COPY`, XML schema collections, temporal keys and `NOT ENFORCED` constraints | `SpecialisedFeatureTests` |
 
 ## Backup and restore
 

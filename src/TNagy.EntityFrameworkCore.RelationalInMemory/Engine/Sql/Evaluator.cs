@@ -62,6 +62,13 @@ internal sealed class Scope
 internal interface ISubqueryRunner
 {
     QueryResult RunSubquery(QueryStmt query, EvalContext outer);
+
+    /// <summary>Calls a function made by CREATE FUNCTION. False when the database has none of that name.</summary>
+    bool TryCallFunction(string name, object?[] args, out object? result)
+    {
+        result = null;
+        return false;
+    }
 }
 
 /// <summary>The sequence functions of the statement's database: NEXTVAL and CURRVAL.</summary>
@@ -125,8 +132,11 @@ internal sealed class EvalContext
     /// <summary>The position of this row (or group) among the query's units, for window values.</summary>
     public int Unit { get; }
 
+    /// <summary>Oracle's ROWNUM of this row: its position among the rows that pass the WHERE clause.</summary>
+    public long RowNumber { get; init; }
+
     public EvalContext WithRow(object?[] row, IReadOnlyList<object?[]>? group = null) =>
-        new(Scope, row, Parameters, Runner, Outer, group ?? Group);
+        new(Scope, row, Parameters, Runner, Outer, group ?? Group) { RowNumber = RowNumber };
 }
 
 /// <summary>Evaluates SQL expressions with three-valued logic.</summary>
@@ -139,6 +149,8 @@ internal static class Evaluator
         "STDDEV", "STDDEV_POP", "STDDEV_SAMP", "VARIANCE", "VAR_POP", "VAR_SAMP",
         "BOOL_AND", "BOOL_OR", "EVERY", "ARRAY_AGG", "JSON_ARRAYAGG",
         "PERCENTILE_CONT", "PERCENTILE_DISC", "MODE",
+        "JSON_AGG", "JSONB_AGG", "JSON_OBJECT_AGG", "JSONB_OBJECT_AGG", "JSON_OBJECTAGG", "ANY_VALUE", "MEDIAN",
+        "BIT_AND", "BIT_OR", "BIT_XOR", "CORR", "COVAR_POP", "COVAR_SAMP",
     };
 
     /// <summary>True for the names of the aggregate functions that the engine folds.</summary>
@@ -237,7 +249,20 @@ internal static class Evaluator
                 return EvalCall(call, ctx);
 
             case CastExpr cast:
-                return Cast(Eval(cast.Operand, ctx), cast.TypeName);
+                if (!cast.Try)
+                {
+                    return InRange(Cast(Eval(cast.Operand, ctx), cast.TypeName), cast.TypeName);
+                }
+
+                var source = Eval(cast.Operand, ctx);
+                try
+                {
+                    return InRange(Cast(source, cast.TypeName), cast.TypeName);
+                }
+                catch (Exception exception) when (exception is RelationalInMemoryException or FormatException or OverflowException)
+                {
+                    return null;
+                }
 
             case Exists exists:
                 var rows = Run(exists.Select, ctx).Rows.Count > 0;
@@ -285,6 +310,12 @@ internal static class Evaluator
                 // A column left out of the grouping set is NULL in this group.
                 return current.Ungrouped?.Contains(column) == true ? null : current.Row[index];
             }
+        }
+
+        if (column.Table is null && ctx.RowNumber > 0 && column.Column.Equals("ROWNUM", StringComparison.OrdinalIgnoreCase)
+            && DialectScope.Current == RelationalInMemoryCompatibility.Oracle)
+        {
+            return ctx.RowNumber;
         }
 
         var name = column.Table is null ? column.Column : column.Table + "." + column.Column;
@@ -434,6 +465,10 @@ internal static class Evaluator
                 // SQL Server concatenates two strings with +; the other dialects add them as numbers.
                 return Text(a) + Text(b);
 
+            case "^" when DialectScope.Current is RelationalInMemoryCompatibility.PostgreSql or RelationalInMemoryCompatibility.CockroachDb
+                or RelationalInMemoryCompatibility.Redshift or RelationalInMemoryCompatibility.DuckDb:
+                return a is null || b is null ? null : Math.Pow(SqlValue.ToDouble(ToNumber(a)), SqlValue.ToDouble(ToNumber(b)));
+
             case "&":
             case "|":
             case "^":
@@ -463,8 +498,14 @@ internal static class Evaluator
     /// True when the expression is a column of an exact decimal type. Its values are stored as text, so the comparison
     /// must read them as numbers (see <see cref="StoreTypes.IsExactDecimal"/>).
     /// </summary>
-    private static bool IsExactDecimal(Expr expr, EvalContext? ctx)
+    internal static bool IsExactDecimal(Expr expr, EvalContext? ctx)
     {
+        // MIN and MAX of a decimal column are decimals too.
+        if (expr is Call { Args.Count: 1 } extreme && (extreme.Name.Equals("MIN", StringComparison.OrdinalIgnoreCase) || extreme.Name.Equals("MAX", StringComparison.OrdinalIgnoreCase)))
+        {
+            return IsExactDecimal(extreme.Args[0], ctx);
+        }
+
         if (ctx is null || expr is not ColumnRef column)
         {
             return false;
@@ -486,7 +527,7 @@ internal static class Evaluator
     /// Orders two values. When <paramref name="exactDecimal"/> is set and both read as decimal numbers, they are compared as
     /// numbers, so '10.50' is greater than '5'. Otherwise the ordinary rules apply.
     /// </summary>
-    private static int OrderOf(object a, object b, bool? ignoreCase, bool exactDecimal)
+    internal static int OrderOf(object a, object b, bool? ignoreCase, bool exactDecimal)
     {
         if (exactDecimal && TryAsDecimal(a, out var x) && TryAsDecimal(b, out var y))
         {
@@ -1170,6 +1211,11 @@ internal static class Evaluator
                     return scalar;
                 }
 
+                if (ctx.Runner?.TryCallFunction(call.Name, args, out var called) == true)
+                {
+                    return called;
+                }
+
                 throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotSupported, $"Unknown function {call.Name}.");
         }
     }
@@ -1249,11 +1295,30 @@ internal static class Evaluator
 
         if (call.WithinGroup is not null)
         {
-            return OrderedSetAggregate(name, call, rows, ctx);
+            if (name is "PERCENTILE_CONT" or "PERCENTILE_DISC" or "MODE")
+            {
+                return OrderedSetAggregate(name, call, rows, ctx);
+            }
+
+            // STRING_AGG, LISTAGG, ARRAY_AGG and JSON_AGG collect the values in the given order.
+            var order = call.WithinGroup;
+            var keyed = rows.Select(row => (Row: row, Keys: order.Select(o => Eval(o.Expr, ctx.WithRow(row, group: null))).ToArray())).ToList();
+            var decimals = order.Select(o => IsExactDecimal(o.Expr, ctx)).ToArray();
+            rows = SqlOrdering.SortRows(keyed, k => k.Keys, order, new bool?[order.Count], decimals).Select(k => k.Row).ToList();
         }
 
         // ARRAY_AGG and JSON_ARRAYAGG keep NULL values, as PostgreSQL does; the other aggregates skip them.
-        var keepNulls = name is "ARRAY_AGG" or "JSON_ARRAYAGG";
+        if (name is "JSON_OBJECT_AGG" or "JSONB_OBJECT_AGG" or "JSON_OBJECTAGG")
+        {
+            return ObjectAggregate(name, call, rows, ctx);
+        }
+
+        if (name is "CORR" or "COVAR_POP" or "COVAR_SAMP")
+        {
+            return Covariance(name, call, rows, ctx);
+        }
+
+        var keepNulls = name is "ARRAY_AGG" or "JSON_ARRAYAGG" or "JSON_AGG" or "JSONB_AGG";
         var values = new List<object>();
         var nullable = new List<object?>();
         foreach (var row in rows)
@@ -1282,7 +1347,7 @@ internal static class Evaluator
             separator = separatorValue is null ? null! : Text(separatorValue);
         }
 
-        return Fold(name, values, call.Distinct, separator);
+        return Fold(name, values, call.Distinct, separator, call.Args.Count > 0 && IsExactDecimal(call.Args[0], ctx.WithRow(ctx.Row, group: null)));
     }
 
     /// <summary>ARRAY_AGG (a PostgreSQL array) and JSON_ARRAYAGG (a JSON array) of the group's values, including NULLs; NULL for an empty group.</summary>
@@ -1298,6 +1363,11 @@ internal static class Evaluator
             return null;
         }
 
+        if (name is "JSON_AGG" or "JSONB_AGG")
+        {
+            name = "JSON_ARRAYAGG";
+        }
+
         return name == "ARRAY_AGG"
             ? ArrayValues.Format(values)
             : ScalarFunctions.TryInvoke("JSON_ARRAY", values.ToArray(), DialectScope.Current, out var json) ? json : null;
@@ -1307,7 +1377,7 @@ internal static class Evaluator
     /// An ordered-set aggregate: PERCENTILE_CONT, PERCENTILE_DISC and MODE, written with WITHIN GROUP (ORDER BY expr). The
     /// values are sorted by the ORDER BY expression; NULLs are skipped.
     /// </summary>
-    private static object? OrderedSetAggregate(string name, Call call, IReadOnlyList<object?[]> rows, EvalContext ctx)
+    internal static object? OrderedSetAggregate(string name, Call call, IReadOnlyList<object?[]> rows, EvalContext ctx)
     {
         if (call.WithinGroup!.Count != 1)
         {
@@ -1372,8 +1442,59 @@ internal static class Evaluator
         return low + (position - lower) * (high - low);
     }
 
+    /// <summary>JSON_OBJECT_AGG(key, value): a JSON object of the pairs of the group. A later key replaces an earlier one.</summary>
+    private static object? ObjectAggregate(string name, Call call, IReadOnlyList<object?[]> rows, EvalContext ctx)
+    {
+        if (call.Args.Count != 2)
+        {
+            throw new RelationalInMemoryException(RelationalInMemoryErrorCode.InvalidValue, $"{name} takes a key and a value.");
+        }
+
+        if (rows.Count == 0)
+        {
+            return null;
+        }
+
+        var pairs = new List<object?>();
+        foreach (var row in rows)
+        {
+            var context = ctx.WithRow(row, group: null);
+            var key = Eval(call.Args[0], context)
+                ?? throw new RelationalInMemoryException(RelationalInMemoryErrorCode.InvalidValue, "A JSON object key cannot be NULL.");
+            pairs.Add(Text(key));
+            pairs.Add(Eval(call.Args[1], context));
+        }
+
+        return ScalarFunctions.TryInvoke("JSON_OBJECT", pairs.ToArray(), DialectScope.Current, out var json) ? json : null;
+    }
+
+    private static object? Covariance(string name, Call call, IReadOnlyList<object?[]> rows, EvalContext ctx)
+    {
+        var pairs = rows.Select(row => ctx.WithRow(row, group: null))
+            .Select(c => (Y: Eval(call.Args[0], c), X: Eval(call.Args[1], c)))
+            .Where(p => p.X is not null && p.Y is not null)
+            .Select(p => (Y: SqlValue.ToDouble(ToNumber(p.Y!)), X: SqlValue.ToDouble(ToNumber(p.X!))))
+            .ToList();
+        var minimum = name == "COVAR_POP" ? 1 : 2;
+        if (pairs.Count < minimum)
+        {
+            return null;
+        }
+
+        var meanX = pairs.Average(p => p.X);
+        var meanY = pairs.Average(p => p.Y);
+        var sum = pairs.Sum(p => (p.X - meanX) * (p.Y - meanY));
+        if (name != "CORR")
+        {
+            return sum / (name == "COVAR_POP" ? pairs.Count : pairs.Count - 1);
+        }
+
+        var spread = Math.Sqrt(pairs.Sum(p => (p.X - meanX) * (p.X - meanX)) * pairs.Sum(p => (p.Y - meanY) * (p.Y - meanY)));
+        return spread == 0 ? null : sum / spread;
+    }
+
     /// <summary>Folds the non-NULL values of an aggregate. GROUP BY aggregates and window aggregates both use it.</summary>
-    public static object? Fold(string name, List<object> values, bool distinct, string? separator)
+    public static object? Fold(string name, List<object> values, bool distinct, string? separator, bool exactDecimal = false)
     {
         name = name.ToUpperInvariant();
         if (distinct)
@@ -1407,10 +1528,10 @@ internal static class Evaluator
                 return values.Sum(v => SqlValue.ToDouble(ToNumber(v))) / values.Count;
 
             case "MIN":
-                return values.Count == 0 ? null : values.Aggregate((a, b) => SqlValue.Compare(b, a) < 0 ? b : a);
+                return values.Count == 0 ? null : values.Aggregate((a, b) => OrderOf(b, a, null, exactDecimal) < 0 ? b : a);
 
             case "MAX":
-                return values.Count == 0 ? null : values.Aggregate((a, b) => SqlValue.Compare(b, a) > 0 ? b : a);
+                return values.Count == 0 ? null : values.Aggregate((a, b) => OrderOf(b, a, null, exactDecimal) > 0 ? b : a);
 
             case "GROUP_CONCAT":
             case "STRING_AGG":
@@ -1439,6 +1560,29 @@ internal static class Evaluator
                 return name.StartsWith("STDDEV", StringComparison.Ordinal) ? Math.Sqrt(variance) : variance;
             }
 
+            case "ANY_VALUE":
+                return values.Count == 0 ? null : values[0];
+
+            case "MEDIAN":
+            {
+                if (values.Count == 0)
+                {
+                    return null;
+                }
+
+                var sorted = values.Select(v => SqlValue.ToDouble(ToNumber(v))).OrderBy(x => x).ToList();
+                return (sorted[(sorted.Count - 1) / 2] + sorted[sorted.Count / 2]) / 2;
+            }
+
+            case "BIT_AND":
+                return values.Count == 0 ? null : values.Select(v => (long)SqlValue.ToDouble(ToNumber(v))).Aggregate((a, b) => a & b);
+
+            case "BIT_OR":
+                return values.Count == 0 ? null : values.Select(v => (long)SqlValue.ToDouble(ToNumber(v))).Aggregate((a, b) => a | b);
+
+            case "BIT_XOR":
+                return values.Count == 0 ? null : values.Select(v => (long)SqlValue.ToDouble(ToNumber(v))).Aggregate((a, b) => a ^ b);
+
             case "BOOL_AND":
             case "EVERY":
                 return values.Count == 0 ? null : Bool(values.All(v => SqlValue.Truth(v) == true));
@@ -1449,6 +1593,16 @@ internal static class Evaluator
             default:
                 throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotSupported, $"Unknown aggregate {name}.");
         }
+    }
+
+    private static object? InRange(object? value, string typeName)
+    {
+        if (value is long number && StoreTypes.IntegerRange(typeName) is var (low, high) && (number < low || number > high))
+        {
+            throw new RelationalInMemoryException(RelationalInMemoryErrorCode.InvalidValue, $"The value {number} is out of range for type {typeName}.");
+        }
+
+        return value;
     }
 
     private static object? Cast(object? value, string typeName)

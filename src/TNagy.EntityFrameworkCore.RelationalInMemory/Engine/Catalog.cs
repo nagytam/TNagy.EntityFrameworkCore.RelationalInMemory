@@ -64,6 +64,11 @@ internal sealed class Catalog
         ViewDef v => v.Ordinal,
         ProcedureDef p => p.Ordinal,
         TriggerDef t => t.Ordinal,
+        ExclusionDef x => x.Ordinal,
+        TempDef t => t.Ordinal,
+        FunctionDef f => f.Ordinal,
+        UserTypeDef u => u.Ordinal,
+        MaterializedViewDef m => m.Ordinal,
         _ => 0,
     });
 
@@ -112,6 +117,13 @@ internal sealed class Catalog
         _writable.Add(table.Def.Name);
     }
 
+    /// <summary>Adds a table that a later write must copy first, so the given one is never changed.</summary>
+    public void Share(TableData table)
+    {
+        _tables[table.Def.Name] = table;
+        _writable.Remove(table.Def.Name);
+    }
+
     public void Remove(string name)
     {
         _tables.Remove(name);
@@ -119,4 +131,27 @@ internal sealed class Catalog
     }
 
     public bool Contains(string name) => _tables.ContainsKey(name);
+
+    /// <summary>A copy to return to with <see cref="Restore"/>. Later writes copy each table again, so the copy stays as it is.</summary>
+    public Catalog Snapshot()
+    {
+        _writable.Clear();
+        return Clone();
+    }
+
+    public void Restore(Catalog snapshot)
+    {
+        _writable.Clear();
+        _tables.Clear();
+        foreach (var (name, table) in snapshot._tables)
+        {
+            _tables[name] = table;
+        }
+
+        _objects.Clear();
+        foreach (var (key, value) in snapshot._objects)
+        {
+            _objects[key] = value;
+        }
+    }
 }

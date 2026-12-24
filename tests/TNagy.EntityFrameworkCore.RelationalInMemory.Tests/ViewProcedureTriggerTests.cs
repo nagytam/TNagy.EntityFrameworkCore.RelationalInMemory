@@ -172,11 +172,11 @@ public class ProcedureTests : SqlFeatureTestBase
     }
 
     [TestMethod]
-    public void Procedure_DeclaredOutputParameterIsNotSupported()
+    public void Procedure_DeclaredOutputParameterNeedsNoArgument()
     {
         using var context = OpenEngine();
-        var error = ExpectEngineError(context, "CREATE PROCEDURE p (@x INTEGER OUTPUT) AS SELECT 1");
-        Assert.AreEqual(RelationalInMemoryErrorCode.NotSupported, error.Code);
+        Exec(context, "CREATE PROCEDURE p (@x INTEGER OUTPUT) AS SELECT 1");
+        AssertRows(Read(context, "EXEC p"), "1");
     }
 }
 

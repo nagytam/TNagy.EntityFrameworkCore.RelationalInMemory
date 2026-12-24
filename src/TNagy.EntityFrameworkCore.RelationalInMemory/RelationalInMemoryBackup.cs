@@ -35,6 +35,11 @@ internal static class RelationalInMemoryBackup
     {
         var session = ((RelationalInMemoryConnection)connection).Session;
 
+        if (session.HasPackageVariables())
+        {
+            throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotSupported, "Backup does not yet include packages with variables.");
+        }
+
         if (session.HasSystemVersionedTables())
         {
             throw new RelationalInMemoryException(

@@ -488,12 +488,11 @@ public class DdlErrorTests : DdlTestBase
     }
 
     [TestMethod]
-    public void CreateTable_TemporaryOrVirtual_IsNotSupported()
+    public void CreateTable_Virtual_IsNotSupported()
     {
         using var context = EmptyContext();
 
-        Assert.AreEqual(RelationalInMemoryErrorCode.NotSupported, FailureOf(context, "CREATE TEMP TABLE T (Id INTEGER)"));
-        Assert.AreEqual(RelationalInMemoryErrorCode.NotSupported, FailureOf(context, "CREATE VIRTUAL TABLE T USING fts5(x)"));
+        Assert.AreEqual(RelationalInMemoryErrorCode.NotSupported, FailureOf(context, "CREATE VIRTUAL TABLE T USING rtree(id, x1, x2)"));
     }
 
     [TestMethod]

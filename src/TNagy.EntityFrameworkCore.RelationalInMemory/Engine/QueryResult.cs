@@ -19,5 +19,11 @@ internal sealed class QueryResult
     /// <summary>The number of rows an INSERT, UPDATE or DELETE changed.</summary>
     public long RowsAffected { get; }
 
+    /// <summary>For each column, whether it holds exact decimals, which are stored as text but compare as numbers. Null when none do.</summary>
+    public bool[]? Decimals { get; init; }
+
+    /// <summary>The values a procedure left in its OUTPUT arguments, by parameter name.</summary>
+    public IReadOnlyDictionary<string, object?>? Outputs { get; init; }
+
     public static QueryResult Empty(long rowsAffected = 0) => new(NoColumns, [], rowsAffected);
 }

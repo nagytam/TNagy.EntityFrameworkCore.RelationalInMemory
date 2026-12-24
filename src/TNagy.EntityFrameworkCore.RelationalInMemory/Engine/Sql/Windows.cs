@@ -73,7 +73,8 @@ internal sealed class WindowSet
         var entries = members
             .Select(i => (Index: i, Keys: call.OrderBy.Select(o => Evaluator.Eval(o.Expr, Units[i])).ToArray()))
             .ToList();
-        var sorted = SqlOrdering.SortRows(entries, e => e.Keys, call.OrderBy, new bool?[call.OrderBy.Count]);
+        var decimals = Units.Count == 0 ? null : call.OrderBy.Select(o => Evaluator.IsExactDecimal(o.Expr, Units[0])).ToArray();
+        var sorted = SqlOrdering.SortRows(entries, e => e.Keys, call.OrderBy, new bool?[call.OrderBy.Count], decimals);
         var m = sorted.Count;
 
         // Peers are rows with equal ORDER BY keys. Each row records the first and last peer, and its rank among distinct keys.
@@ -111,6 +112,12 @@ internal sealed class WindowSet
         var name = call.Function.Name.ToUpperInvariant();
         var current = Units[part.Units[p]];
         var m = part.Count;
+
+        if (call.Function.WithinGroup is not null)
+        {
+            var rows = part.Units.Select(u => Units[u].Row).ToList();
+            return Evaluator.OrderedSetAggregate(name, call.Function, rows, current);
+        }
 
         if (name == "ROW_NUMBER")
         {
@@ -180,7 +187,7 @@ internal sealed class WindowSet
 
         if (Evaluator.IsAggregateName(name))
         {
-            return AggregateOver(call, part, start, end, current, name);
+            return AggregateOver(call, part, start, end, p, current, name);
         }
 
         if (RankingNames.Contains(name) || ValueNames.Contains(name))
@@ -192,16 +199,45 @@ internal sealed class WindowSet
     }
 
     /// <summary>An aggregate over the frame: COUNT(*) counts rows, the other aggregates fold the frame's values.</summary>
-    private object? AggregateOver(WindowCall call, Partition part, long start, long end, EvalContext current, string name)
+    private object? AggregateOver(WindowCall call, Partition part, long start, long end, int p, EvalContext current, string name)
     {
+        // The frame's EXCLUDE clause leaves out the current row, its peers, or both.
+        var exclude = call.Frame?.Exclude;
+        bool Excluded(long j)
+        {
+            if (exclude is null)
+            {
+                return false;
+            }
+
+            var peer = call.OrderBy.Count == 0 || part.PeerEnd[(int)j] == part.PeerEnd[p];
+            return exclude switch { "CURRENT" => j == p, "GROUP" => peer, _ => peer && j != p };
+        }
+
         if (name == "COUNT" && call.Function.Star)
         {
-            return start <= end ? end - start + 1 : 0L;
+            if (call.Function.Filter is null && exclude is null)
+            {
+                return start <= end ? end - start + 1 : 0L;
+            }
+
+            var counted = 0L;
+            for (var j = start; j <= end; j++)
+            {
+                counted += !Excluded(j) && (call.Function.Filter is null || Evaluator.Predicate(call.Function.Filter, Units[part.Units[(int)j]]) == true) ? 1 : 0;
+            }
+
+            return counted;
         }
 
         var values = new List<object>();
         for (var j = start; j <= end; j++)
         {
+            if (Excluded(j) || (call.Function.Filter is { } filter && Evaluator.Predicate(filter, Units[part.Units[(int)j]]) != true))
+            {
+                continue;
+            }
+
             var value = Evaluator.Eval(call.Function.Args[0], Units[part.Units[(int)j]]);
             if (value is not null)
             {
@@ -212,7 +248,7 @@ internal sealed class WindowSet
         string? separator = name is "GROUP_CONCAT" or "STRING_AGG"
             ? call.Function.Args.Count > 1 ? Text(Evaluator.Eval(call.Function.Args[1], current)) : ","
             : null;
-        return Evaluator.Fold(name, values, call.Function.Distinct, separator);
+        return Evaluator.Fold(name, values, call.Function.Distinct, separator, call.Function.Args.Count > 0 && Evaluator.IsExactDecimal(call.Function.Args[0], current));
     }
 
     private static string? Text(object? value) => value is null ? null : Convert.ToString(value, System.Globalization.CultureInfo.InvariantCulture);

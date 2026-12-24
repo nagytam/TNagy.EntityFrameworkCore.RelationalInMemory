@@ -50,12 +50,15 @@ public class AggregateFunctionTests : SqlFeatureTestBase
     }
 
     [TestMethod]
-    public void Filter_WithOver_IsNotSupported()
+    public void Filter_WithOver_AggregatesOnlyTheMatchingRows()
     {
         using var context = OpenEngine();
         Exec(context, Data[0]);
-        var error = ExpectEngineError(context, "SELECT SUM(v) FILTER (WHERE v > 0) OVER () FROM s");
-        Assert.AreEqual(RelationalInMemoryErrorCode.NotSupported, error.Code);
+        Exec(context, "INSERT INTO s (id, v) VALUES (101, 5), (102, -3)");
+
+        Assert.AreEqual(
+            Read(context, "SELECT SUM(v) FROM s WHERE v > 0")[0][0],
+            Read(context, "SELECT SUM(v) FILTER (WHERE v > 0) OVER () FROM s")[0][0]);
     }
 
     [TestMethod]
