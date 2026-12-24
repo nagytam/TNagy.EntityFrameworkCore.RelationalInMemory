@@ -21,6 +21,9 @@ internal sealed class InMemoryDatabase
 
     public string Name { get; }
 
+    /// <summary>MySQL's named locks (GET_LOCK): the session that holds each, and how many times it took it.</summary>
+    public Dictionary<string, (SqliteConnectionState Owner, int Count)> NamedLocks { get; } = new(StringComparer.OrdinalIgnoreCase);
+
     /// <summary>The latest committed state. Replaced, never changed, on each commit.</summary>
     public volatile Catalog Committed;
 

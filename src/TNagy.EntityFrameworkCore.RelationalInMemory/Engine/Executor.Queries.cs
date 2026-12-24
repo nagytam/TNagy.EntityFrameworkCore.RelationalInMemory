@@ -44,6 +44,8 @@ internal sealed partial class Executor
         {
             "STRING_SPLIT" => "value",
             "GENERATE_SERIES" => source.Alias.Equals("generate_series", StringComparison.OrdinalIgnoreCase) ? "generate_series" : source.Alias,
+            "REGEXP_MATCHES" => source.Alias.Equals("regexp_matches", StringComparison.OrdinalIgnoreCase) ? "regexp_matches" : source.Alias,
+            "JSONB_PATH_QUERY" => source.Alias.Equals("jsonb_path_query", StringComparison.OrdinalIgnoreCase) ? "jsonb_path_query" : source.Alias,
             "UNNEST" => source.Alias.Equals("unnest", StringComparison.OrdinalIgnoreCase) ? "unnest" : source.Alias,
             var other when other.StartsWith("JSON", StringComparison.Ordinal) => "value",
             _ => source.Alias,
@@ -137,6 +139,15 @@ internal sealed partial class Executor
                 rows.AddRange(System.Text.RegularExpressions.Regex
                     .Split(Convert.ToString(args[0], CultureInfo.InvariantCulture)!, Convert.ToString(args.ElementAtOrDefault(1), CultureInfo.InvariantCulture) ?? @"\s+", System.Text.RegularExpressions.RegexOptions.None, TimeSpan.FromSeconds(2))
                     .Select(part => new object?[] { part }));
+                break;
+
+            case "REGEXP_MATCHES":
+                rows.AddRange(BuiltinFunctions.RegexpMatches(args).Select(v => new object?[] { v }));
+                break;
+
+            case "JSONB_PATH_QUERY":
+                rows.AddRange(BuiltinFunctions.JsonPathAll(args[0], Convert.ToString(args[1], CultureInfo.InvariantCulture)!)
+                    .Select(n => new object?[] { n?.ToJsonString() ?? "null" }));
                 break;
 
             case "UNNEST":

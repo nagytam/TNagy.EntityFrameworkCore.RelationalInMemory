@@ -131,6 +131,26 @@ internal sealed class SequenceStore
         }
     }
 
+    /// <summary>SETVAL: with isCalled, NEXTVAL gives the value after this one; without it, this one.</summary>
+    public void SetValue(string name, long value, bool isCalled)
+    {
+        lock (_gate)
+        {
+            var state = Find(name);
+            if (value < (state.Minimum ?? long.MinValue) || value > (state.Maximum ?? long.MaxValue))
+            {
+                throw new RelationalInMemoryException(RelationalInMemoryErrorCode.InvalidValue, $"setval: value {value} is out of bounds for sequence {name}.");
+            }
+
+            state.Exhausted = false;
+            state.Next = value;
+            if (isCalled)
+            {
+                NextValue(name);
+            }
+        }
+    }
+
     /// <summary>CURRVAL: the value that the last NEXTVAL returned for this sequence.</summary>
     public long CurrentValue(string name)
     {

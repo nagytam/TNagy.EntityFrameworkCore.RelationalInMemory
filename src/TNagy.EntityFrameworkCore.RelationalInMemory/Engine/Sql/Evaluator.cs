@@ -151,6 +151,8 @@ internal static partial class Evaluator
         "PERCENTILE_CONT", "PERCENTILE_DISC", "MODE",
         "JSON_AGG", "JSONB_AGG", "JSON_OBJECT_AGG", "JSONB_OBJECT_AGG", "JSON_OBJECTAGG", "ANY_VALUE", "MEDIAN",
         "BIT_AND", "BIT_OR", "BIT_XOR", "CORR", "COVAR_POP", "COVAR_SAMP",
+        "STDEV", "STDEVP", "VAR", "VARP", "APPROX_COUNT_DISTINCT", "WM_CONCAT", "JSON_GROUP_ARRAY", "JSON_GROUP_OBJECT",
+        "REGR_SLOPE", "REGR_INTERCEPT", "REGR_R2", "REGR_COUNT", "REGR_AVGX", "REGR_AVGY", "REGR_SXX", "REGR_SYY", "REGR_SXY",
     };
 
     /// <summary>True for the names of the aggregate functions that the engine folds.</summary>
@@ -1136,6 +1138,11 @@ internal static partial class Evaluator
             return Aggregate(call, ctx);
         }
 
+        if (BuiltinFunctions.TryEvaluate(call, ctx, out var evaluated))
+        {
+            return evaluated;
+        }
+
         var args = call.Args.Select(a => Eval(a, ctx)).ToArray();
         switch (call.Name.ToUpperInvariant())
         {
@@ -1219,6 +1226,11 @@ internal static partial class Evaluator
             }
 
             default:
+                if (BuiltinFunctions.TryInvoke(call.Name, args, out var builtin))
+                {
+                    return builtin;
+                }
+
                 if (DialectScope.Current == RelationalInMemoryCompatibility.Sqlite && SqliteFunctions.TryInvoke(call.Name, args, (ctx.Runner as Executor)?.ConnectionState, call.Args, out var sqliteValue))
                 {
                     return sqliteValue;
@@ -1334,6 +1346,11 @@ internal static partial class Evaluator
         if (name is "CORR" or "COVAR_POP" or "COVAR_SAMP")
         {
             return Covariance(name, call, rows, ctx);
+        }
+
+        if (BuiltinFunctions.TryAggregate(name, call, rows, ctx, out var builtin))
+        {
+            return builtin;
         }
 
         var keepNulls = name is "ARRAY_AGG" or "JSON_ARRAYAGG" or "JSON_AGG" or "JSONB_AGG";
@@ -1523,7 +1540,8 @@ internal static partial class Evaluator
         switch (name)
         {
             case "COUNT":
-                return (long)values.Count;
+            case "APPROX_COUNT_DISTINCT":
+                return name == "COUNT" ? (long)values.Count : (long)values.Distinct(KeyEqualityComparer.Instance).Count();
 
             case "SUM":
                 return values.Count == 0 ? null : values.Aggregate((object?)0L, (acc, v) => Arithmetic("+", acc, v));
@@ -1554,6 +1572,7 @@ internal static partial class Evaluator
             case "GROUP_CONCAT":
             case "STRING_AGG":
             case "LISTAGG":
+            case "WM_CONCAT":
                 return values.Count == 0 || separator is null ? null : string.Join(separator, values.Select(Text));
 
             case "STDDEV":
@@ -1562,9 +1581,13 @@ internal static partial class Evaluator
             case "VAR_SAMP":
             case "STDDEV_POP":
             case "VAR_POP":
+            case "STDEV":
+            case "STDEVP":
+            case "VAR":
+            case "VARP":
             {
                 // The sample forms need two values; the population forms need one.
-                var population = name.EndsWith("_POP", StringComparison.Ordinal);
+                var population = name.EndsWith("_POP", StringComparison.Ordinal) || name is "STDEVP" or "VARP";
                 var count = values.Count;
                 if (count == 0 || (!population && count < 2))
                 {
@@ -1575,7 +1598,7 @@ internal static partial class Evaluator
                 var mean = numbers.Average();
                 var squares = numbers.Sum(x => (x - mean) * (x - mean));
                 var variance = squares / (population ? count : count - 1);
-                return name.StartsWith("STDDEV", StringComparison.Ordinal) ? Math.Sqrt(variance) : variance;
+                return name.StartsWith("STDDEV", StringComparison.Ordinal) || name.StartsWith("STDEV", StringComparison.Ordinal) ? Math.Sqrt(variance) : variance;
             }
 
             case "ANY_VALUE":
@@ -1678,6 +1701,13 @@ internal static partial class Evaluator
         if (upper is "REAL" or "DOUBLE" or "FLOAT" or "NUMERIC" or "DECIMAL")
         {
             return SqlValue.ToDouble(CastOperand(value));
+        }
+
+        // SQL Server and MySQL read the bytes of a binary value as characters; here the text is UTF-8.
+        if (value is byte[] binary && upper.Contains("CHAR", StringComparison.Ordinal)
+            && (Dialect.IsSqlServerFamily(DialectScope.Current) || DialectScope.Current is RelationalInMemoryCompatibility.MySql or RelationalInMemoryCompatibility.MariaDb))
+        {
+            return Encoding.UTF8.GetString(binary);
         }
 
         return Text(value);

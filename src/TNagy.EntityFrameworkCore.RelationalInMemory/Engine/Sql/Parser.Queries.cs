@@ -198,7 +198,7 @@ internal sealed partial class Parser
     private static readonly HashSet<string> TableFunctionNames = new(StringComparer.OrdinalIgnoreCase)
     {
         "GENERATE_SERIES", "STRING_SPLIT", "UNNEST", "REGEXP_SPLIT_TO_TABLE", "JSON_ARRAY_ELEMENTS", "JSONB_ARRAY_ELEMENTS",
-        "JSON_ARRAY_ELEMENTS_TEXT", "JSONB_ARRAY_ELEMENTS_TEXT",
+        "JSON_ARRAY_ELEMENTS_TEXT", "JSONB_ARRAY_ELEMENTS_TEXT", "REGEXP_MATCHES", "JSONB_PATH_QUERY",
     };
 
     private FromSource? TableFunction(bool lateral)
