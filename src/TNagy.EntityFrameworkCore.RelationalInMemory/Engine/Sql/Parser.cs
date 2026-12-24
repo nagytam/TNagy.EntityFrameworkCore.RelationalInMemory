@@ -2416,7 +2416,7 @@ internal sealed partial class Parser
         if (userType?.CheckSql is { } domainCheck)
         {
             var sqlText = System.Text.RegularExpressions.Regex.Replace(domainCheck, @"\bVALUE\b(?=(?:[^']*'[^']*')*[^']*$)", name, System.Text.RegularExpressions.RegexOptions.IgnoreCase);
-            parts.Checks.Add(new CheckDef($"{parts.Name}_{name}_check", sqlText) { Expression = ParseExpression(sqlText, _compatibility) });
+            parts.Checks.Add(new CheckDef($"{parts.Name}_{name}_check", sqlText) { Expression = ParseExpression(sqlText, _compatibility), DomainColumn = name });
         }
 
         if (labels is not null)
@@ -2427,6 +2427,7 @@ internal sealed partial class Parser
 
         Expr? onUpdate = null;
         var notNull = userType?.NotNull ?? false;
+        var declaredNotNull = false;
         var autoincrement = false;
         var isPrimaryKey = false;
         Expr? defaultExpr = userType?.DefaultSql is { } domainDefault ? ParseExpression(domainDefault, _compatibility) : null;
@@ -2447,6 +2448,7 @@ internal sealed partial class Parser
             if (AcceptWord("NOT"))
             {
                 ExpectWord("NULL");
+                declaredNotNull = true;
                 notNull = true;
             }
             else if (AcceptWord("NULL"))
@@ -2536,6 +2538,10 @@ internal sealed partial class Parser
             {
                 collation = Identifier();
             }
+            else if (AcceptWord("COMMENT"))
+            {
+                StringLiteral();
+            }
             else if (IsWord("ON") && IsWord("UPDATE", 1))
             {
                 _index += 2;
@@ -2548,6 +2554,11 @@ internal sealed partial class Parser
                 var start = Peek().Start;
                 defaultExpr = Expression();
                 defaultSql = _sql[start.._tokens[_index - 1].End];
+                if (IsWord("WITH") && IsWord("VALUES", 1))
+                {
+                    // SQL Server fills the existing rows with the default, which adding a column does anyway.
+                    _index += 2;
+                }
             }
             else if (constraintName is not null)
             {
@@ -2607,7 +2618,7 @@ internal sealed partial class Parser
             Collation = collation,
             Generated = generated,
             GeneratedSql = generatedSql,
-            RowPeriod = rowPeriod, DefaultName = defaultName,
+            RowPeriod = rowPeriod, DefaultName = defaultName, Domain = userType?.Name, DeclaredNotNull = declaredNotNull,
         });
     }
 
@@ -2707,7 +2718,7 @@ internal sealed partial class Parser
     private bool IsColumnConstraintWord() =>
         IsWord("NOT") || IsWord("NULL") || IsWord("PRIMARY") || IsWord("CHECK") || IsWord("CONSTRAINT")
         || IsWord("UNIQUE") || IsWord("REFERENCES") || IsWord("DEFAULT") || IsWord("IDENTITY")
-        || IsWord("AUTO_INCREMENT") || IsWord("AUTOINCREMENT") || IsWord("GENERATED") || IsWord("COLLATE") || IsWord("AS")
+        || IsWord("AUTO_INCREMENT") || IsWord("AUTOINCREMENT") || IsWord("GENERATED") || IsWord("COLLATE") || IsWord("AS") || IsWord("COMMENT") || IsWord("USING")
         // PATH starts a JSON_TABLE column's path, after its type.
         || IsWord("PATH") || (IsWord("ON") && IsWord("UPDATE", 1));
 
@@ -2992,49 +3003,18 @@ internal sealed partial class Parser
     private Statement Alter()
     {
         ExpectWord("ALTER");
-        if (AcceptWord("SEQUENCE"))
-        {
-            var sequence = Identifier();
-            long? restart = null;
-            long? increment = null;
-            while (true)
-            {
-                if (AcceptWord("RESTART"))
-                {
-                    AcceptWord("WITH");
-                    restart = Peek().Kind == TokenKind.Number || IsSymbol("-") ? SignedInteger() : 1;
-                }
-                else if (AcceptWord("INCREMENT"))
-                {
-                    AcceptWord("BY");
-                    increment = SignedInteger();
-                }
-                else
-                {
-                    return new AlterSequenceStmt(sequence, restart, increment);
-                }
-            }
-        }
-
-        if (AcceptWord("INDEX"))
-        {
-            // PostgreSQL and Oracle form: ALTER INDEX name RENAME TO new_name.
-            var indexName = Identifier();
-            ExpectWord("RENAME");
-            ExpectWord("TO");
-            return new RenameIndexStmt(indexName, Identifier());
-        }
-
         ExpectWord("TABLE");
         var ifExists = AcceptIfExists();
         _ = AcceptWord("ONLY");
         var table = ObjectName();
+        // PostgreSQL: name * includes the child tables, which is the default.
+        _ = AcceptSymbol("*");
         var actions = new List<AlterAction>();
         do
         {
             var first = actions.Count;
             ResetTiming();
-            if (!FurtherAlterAction(table, actions))
+            if (!MoreAlterActions(table, actions) && !FurtherAlterAction(table, actions))
             {
                 AlterActions(table, actions);
             }
@@ -3086,7 +3066,11 @@ internal sealed partial class Parser
             else if (AcceptWord("CONSTRAINT"))
             {
                 var ifConstraintExists = AcceptIfExists();
-                actions.Add(new DropConstraintAction(Identifier(), ifConstraintExists));
+                do
+                {
+                    actions.Add(new DropConstraintAction(Identifier(), ifConstraintExists));
+                }
+                while (AcceptListItem());
                 AcceptWord("CASCADE");
                 AcceptWord("RESTRICT");
                 return;
@@ -3115,8 +3099,9 @@ internal sealed partial class Parser
                 _ = AcceptWord("COLUMN");
                 var ifColumnExists = AcceptIfExists();
                 var column = Identifier();
-                _ = AcceptWord("CASCADE") || AcceptWord("RESTRICT");
-                actions.Add(new DropColumnAction(column, ifColumnExists));
+                var cascade = AcceptWord("CASCADE");
+                _ = AcceptWord("CONSTRAINTS") || AcceptWord("RESTRICT");
+                actions.Add(new DropColumnAction(column, ifColumnExists) { Cascade = cascade });
             }
             while (parenthesised ? AcceptSymbol(",") : AcceptListItem());
             if (parenthesised)
@@ -3267,6 +3252,11 @@ internal sealed partial class Parser
             throw NotSupported($"Column type '{typeText}' is not supported.");
         }
 
+        if (AcceptWord("COLLATE"))
+        {
+            Identifier();
+        }
+
         if (AcceptWord("NOT"))
         {
             ExpectWord("NULL");
@@ -3277,7 +3267,7 @@ internal sealed partial class Parser
         return new SetTypeAction(column, typeText, NotNull: false);
     }
 
-    /// <summary>[SET DATA] TYPE type [USING expression]; the USING clause is accepted and ignored.</summary>
+    /// <summary>[SET DATA] TYPE type [COLLATE name] [USING expression] [NULL | NOT NULL].</summary>
     private AlterAction TypeChange(string column)
     {
         var typeText = TypeName();
@@ -3286,12 +3276,13 @@ internal sealed partial class Parser
             throw NotSupported($"Column type '{typeText}' is not supported.");
         }
 
-        if (AcceptWord("USING"))
+        if (AcceptWord("COLLATE"))
         {
-            Expression();
+            Identifier();
         }
 
-        return new SetTypeAction(column, typeText, NotNull: null);
+        var converted = AcceptWord("USING") ? Expression() : null;
+        return new SetTypeAction(column, typeText, NotNull: null) { Using = converted };
     }
 
     /// <summary>The constraint of ADD [CONSTRAINT name] ..., after the optional name.</summary>
@@ -3308,10 +3299,10 @@ internal sealed partial class Parser
         }
 
         // PostgreSQL: ADD CONSTRAINT name UNIQUE USING INDEX index.
-        if (name is not null && IsWord("UNIQUE") && IsWord("USING", 1) && IsWord("INDEX", 2))
+        if (IsWord("UNIQUE") && IsWord("USING", 1) && IsWord("INDEX", 2))
         {
             _index += 3;
-            return new RenameIndexAction(Identifier(), name);
+            return new UsingIndexAction(Identifier(), name, Primary: false);
         }
 
         if (IsWord("EXCLUDE"))
@@ -3322,6 +3313,13 @@ internal sealed partial class Parser
         if (AcceptWord("PRIMARY"))
         {
             ExpectWord("KEY");
+            if (IsWord("USING") && IsWord("INDEX", 1))
+            {
+                _index += 2;
+                return new UsingIndexAction(Identifier(), name, Primary: true);
+            }
+
+            _ = AcceptWord("CLUSTERED") || AcceptWord("NONCLUSTERED");
             return new AddPrimaryKeyAction(IdentifierList());
         }
 

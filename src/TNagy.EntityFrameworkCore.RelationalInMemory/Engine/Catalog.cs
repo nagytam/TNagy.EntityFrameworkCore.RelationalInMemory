@@ -99,7 +99,28 @@ internal sealed class Catalog
 
     public IEnumerable<TableData> Tables => _tables.Values;
 
-    public Catalog Clone() => new(new Dictionary<string, TableData>(_tables, StringComparer.OrdinalIgnoreCase), new Dictionary<string, object>(_objects, StringComparer.OrdinalIgnoreCase), Sequences, _created);
+    public Catalog Clone() => new(new Dictionary<string, TableData>(_tables, StringComparer.OrdinalIgnoreCase), new Dictionary<string, object>(_objects, StringComparer.OrdinalIgnoreCase), Sequences, _created)
+    {
+        _undo = _undo,
+    };
+
+    /// <summary>What a rollback must take back by hand: changes to the sequences, which the copies of a catalog share.</summary>
+    private System.Collections.Immutable.ImmutableList<Action> _undo = System.Collections.Immutable.ImmutableList<Action>.Empty;
+
+    public int UndoCount => _undo.Count;
+
+    public void OnRollback(Action undo) => _undo = _undo.Add(undo);
+
+    /// <summary>Takes back, newest first, the changes made after the first <paramref name="keep"/>.</summary>
+    public void Undo(int keep)
+    {
+        for (var i = _undo.Count - 1; i >= keep; i--)
+        {
+            _undo[i]();
+        }
+
+        _undo = _undo.RemoveRange(keep, Math.Max(0, _undo.Count - keep));
+    }
 
     public TableData? Find(string name) =>
         _tables.TryGetValue(name, out var table) ? table : SynonymTarget(name) is { } target ? _tables.GetValueOrDefault(target) : null;

@@ -47,7 +47,7 @@ internal sealed partial class Parser
 
         if (IsWord("ALTER"))
         {
-            return AlterObject();
+            return FurtherAlterStatement() ?? AlterObject();
         }
 
         if (SqlServerSyntax && IsWord("UPDATE") && IsWord("STATISTICS", 1) && !IsWord("SET", 2))

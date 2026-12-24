@@ -60,6 +60,8 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
     private QueryResult Dispatch(Statement statement) => statement switch
     {
         ForceRowSecurityStmt force => ForceRowSecurity(force),
+        AlterObjectStmt alter => AlterObject(alter),
+        RedefineStmt redefine => Redefine(redefine),
         ChangeOwnerStmt owner => ChangeOwner(owner),
         AlterSchemaStmt schema => AlterSchema(schema),
         AlterPolicyStmt policy => AlterPolicy(policy),
@@ -559,7 +561,13 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
 
     private QueryResult AlterSequence(AlterSequenceStmt s)
     {
-        _catalog.Sequences.Alter(s.Name, s.Restart, s.Increment);
+        if (s.Options.IfExists && !_catalog.Sequences.Contains(s.Name))
+        {
+            return QueryResult.Empty();
+        }
+
+        _catalog.Sequences.Configure(s.Name, s.Options, s.Increment);
+        _catalog.Sequences.Alter(s.Name, s.Restart, increment: null);
         return QueryResult.Empty();
     }
 
@@ -581,6 +589,7 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
         }
 
         RefuseIfAppendOnly(current.Def.Name);
+        RefuseIfReadOnly(current.Def.Name);
         if (current.Def.Versioning is not null)
         {
             throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotSupported, $"TRUNCATE is not supported on the system-versioned table {s.Table}.");
@@ -2258,6 +2267,7 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
     private bool WriteUpdate(TableData table, long rowId, object?[] row)
     {
         RefuseIfAppendOnly(table.Def.Name);
+        RefuseIfReadOnly(table.Def.Name);
         var old = (object?[])table.Rows[rowId].Clone();
         for (var i = 0; i < table.Def.Columns.Count; i++)
         {
@@ -2289,6 +2299,7 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
     /// <summary>Inserts a row, running the table's INSERT triggers before and after the write.</summary>
     private bool WriteInsert(TableData table, object?[] row)
     {
+        RefuseIfReadOnly(table.Def.Name);
         if (!FireTriggers(table, "INSERT", before: true, oldRow: null, row))
         {
             return false;
@@ -2317,6 +2328,7 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
     {
         CheckBlockPredicates(table.Def, table.Rows[rowId], "BEFORE DELETE");
         RefuseIfAppendOnly(table.Def.Name);
+        RefuseIfReadOnly(table.Def.Name);
         var old = (object?[])table.Rows[rowId].Clone();
         if (!FireTriggers(table, "DELETE", before: true, old, newRow: null))
         {
@@ -2924,12 +2936,15 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
         }
 
         RefuseUnsafeAlter(s);
+        RefuseUnsafeMove(s);
         var tableName = _catalog.Get(s.Table).Def.Name;
         new AlterTableRunner(_catalog, _foreignKeys).Run(s);
         foreach (var action in s.Actions)
         {
             switch (action)
             {
+                case SwapAction swap: SwapPrivileges(tableName, _catalog.Get(swap.Other).Def.Name); break;
+                case ReadOnlyAction state: SetReadOnly(_catalog.Get(tableName).Def.Name, state.ReadOnly); break;
                 case RenameColumnAction column: MoveColumnGrants(tableName, column.From, column.To); break;
                 case DropColumnAction column: MoveColumnGrants(tableName, column.Column, null); break;
                 case RenameTableAction table: tableName = table.To; break;

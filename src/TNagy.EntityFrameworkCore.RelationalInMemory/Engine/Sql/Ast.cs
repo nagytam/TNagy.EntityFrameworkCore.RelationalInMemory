@@ -415,7 +415,10 @@ internal abstract record AlterAction;
 internal sealed record AddColumnAction(ColumnDef Column, bool IfNotExists) : AlterAction;
 
 /// <summary>DROP [COLUMN] [IF EXISTS] column.</summary>
-internal sealed record DropColumnAction(string Column, bool IfExists) : AlterAction;
+internal sealed record DropColumnAction(string Column, bool IfExists) : AlterAction
+{
+    public bool Cascade { get; init; }
+}
 
 /// <summary>RENAME [COLUMN] from TO to.</summary>
 internal sealed record RenameColumnAction(string From, string To) : AlterAction;
@@ -431,6 +434,9 @@ internal sealed record SetNotNullAction(string Column, bool NotNull) : AlterActi
 {
     /// <summary>MySQL's MODIFY leaves a primary key column NOT NULL whatever it says.</summary>
     public bool KeepPrimaryKey { get; init; }
+
+    /// <summary>True when ALTER DOMAIN asks for the change.</summary>
+    public bool FromDomain { get; init; }
 }
 
 internal sealed record ColumnIdentityAction(string Column, bool Identity) : AlterAction;
@@ -478,7 +484,11 @@ internal sealed record SetDefaultAction(string Column, Expr? Default, string? De
 /// ALTER COLUMN column [SET DATA] TYPE type. Existing values are converted to the new type. The SQL Server form also sets
 /// <see cref="NotNull"/>; it is null when the statement leaves nullability alone.
 /// </summary>
-internal sealed record SetTypeAction(string Column, string TypeText, bool? NotNull) : AlterAction;
+internal sealed record SetTypeAction(string Column, string TypeText, bool? NotNull) : AlterAction
+{
+    /// <summary>The USING expression that converts each row.</summary>
+    public Expr? Using { get; init; }
+}
 
 /// <summary>ADD [CONSTRAINT name] FOREIGN KEY ... REFERENCES ...</summary>
 internal sealed record AddForeignKeyAction(ForeignKeyDef Key) : AlterAction;
@@ -511,7 +521,10 @@ internal sealed record DropPrimaryKeyAction : AlterAction;
 internal sealed record CreateSequenceStmt(string Name, long Start, long Increment, bool IfNotExists, long? Minimum = null, long? Maximum = null, bool Cycle = false) : Statement;
 
 /// <summary>ALTER SEQUENCE name RESTART [WITH n] [INCREMENT BY n].</summary>
-internal sealed record AlterSequenceStmt(string Name, long? Restart, long? Increment) : Statement;
+internal sealed record AlterSequenceStmt(string Name, long? Restart, long? Increment) : Statement
+{
+    public SequenceOptions Options { get; init; } = new();
+}
 
 internal sealed record DropSequenceStmt(string Name, bool IfExists) : Statement;
 

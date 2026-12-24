@@ -58,6 +58,12 @@ internal sealed record ColumnDef(
     string StoreType = "",
     int? MaxLength = null)
 {
+    /// <summary>The domain the column was declared with, which ALTER DOMAIN changes it through.</summary>
+    internal string? Domain { get; init; }
+
+    /// <summary>True when the column itself says NOT NULL, not only its domain.</summary>
+    internal bool DeclaredNotNull { get; init; }
+
     /// <summary>
     /// The value an INSERT gives the column when it does not list it: a database default, applied when the statement
     /// omits the column (for example when the value is the CLR default and EF leaves it out). Null when there is none.
@@ -103,6 +109,12 @@ internal sealed record UserTypeDef(string Name, string BaseType, bool NotNull, s
 {
     /// <summary>The attributes of a composite type; null for an enum or a domain.</summary>
     public IReadOnlyList<(string Name, string Type)>? Attributes { get; init; }
+
+    /// <summary>True for a domain; false for an enum or a composite type.</summary>
+    public bool IsDomain { get; init; }
+
+    /// <summary>The named checks of a domain; <see cref="CheckSql"/> joins them.</summary>
+    public IReadOnlyList<(string Name, string Sql)>? Constraints { get; init; }
 }
 
 /// <summary>A role or user; there is no difference between them.</summary>
@@ -301,6 +313,9 @@ internal sealed record CheckDef(string Name, string Sql)
     internal bool Disabled { get; init; }
 
     internal bool NotValidated { get; init; }
+
+    /// <summary>The column this check came to with its domain; null for any other check.</summary>
+    internal string? DomainColumn { get; init; }
 }
 
 /// <summary>

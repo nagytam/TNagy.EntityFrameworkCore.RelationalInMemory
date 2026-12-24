@@ -37,6 +37,8 @@ internal sealed partial class Executor
             case CreateViewStmt view:
                 RefuseSynonymName(view.Name);
                 return null;
+            case AlterTableStmt alter when alter.Actions.Any(a => a is InheritAction):
+                return Inherit(alter);
         }
 
         // Everything below concerns objects that only exist once a DefineStmt or its like has run.

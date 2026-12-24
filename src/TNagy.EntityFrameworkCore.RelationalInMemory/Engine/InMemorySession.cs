@@ -279,6 +279,7 @@ internal sealed partial class InMemorySession : IDisposable
         }
         catch (RelationalInMemoryException exception)
         {
+            transaction.Working?.Undo(0);
             throw exception.InDialect(_compatibility);
         }
         finally
@@ -297,6 +298,7 @@ internal sealed partial class InMemorySession : IDisposable
         {
             _temps = _tempsAtBegin;
             _pendingSignals.Clear();
+            transaction.Working?.Undo(0);
             EndTransaction(transaction);
         }
     }
@@ -322,6 +324,7 @@ internal sealed partial class InMemorySession : IDisposable
     {
         var transaction = RequireTransaction();
         var index = FindSavepoint(transaction, name);
+        transaction.Working!.Undo(transaction.Savepoints[index].State.UndoCount);
         transaction.Working = transaction.Savepoints[index].State;
         RestoreSignals(index);
         _temps = _tempSavepoints[index];
@@ -400,6 +403,9 @@ internal sealed partial class InMemorySession : IDisposable
                     break;
                 case MaterializedViewDef materialized:
                     objects.Add(new SchemaObject("materialized view", materialized.Name, materialized.Sql));
+                    break;
+                case ReadOnlyTableDef readOnly:
+                    objects.Add(new SchemaObject("index", "readonly_" + readOnly.Name, readOnly.Sql, readOnly.Name) { AfterRows = true });
                     break;
                 case AppendOnlyDef appendOnly:
                     objects.Add(new SchemaObject("index", "appendonly_" + appendOnly.Table, appendOnly.Sql, appendOnly.Table));
@@ -585,7 +591,7 @@ internal sealed partial class InMemorySession : IDisposable
     }
 
     /// <summary>One table or index of the schema, with the DDL that creates it.</summary>
-    internal sealed record SchemaObject(string Type, string Name, string Sql, string? Table = null, bool Security = false, bool Replay = false);
+    internal sealed record SchemaObject(string Type, string Name, string Sql, string? Table = null, bool Security = false, bool Replay = false, bool AfterRows = false);
 
     private QueryResult RunTransactionStatement(TransactionStmt statement)
     {

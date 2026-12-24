@@ -328,7 +328,7 @@ you deploy to. `PRAGMA foreign_keys` cannot change inside a transaction, as in S
 | Foreign keys | Single and composite keys, self-referencing keys, foreign keys to alternate keys, cascade, restrict, set-null and set-default actions on delete and update, deferrable keys checked at commit, `PRAGMA foreign_key_check` |
 | Indexes | Unique, non-unique, composite and filtered (partial) indexes. Unique and filtered unique indexes are enforced; all of them are stored and reported by `PRAGMA index_list` |
 | Other constraints | Unique alternate keys, check constraints, NOT NULL |
-| Schema changes | `ALTER TABLE` (add, drop and rename columns and tables; alter a column's type, nullability and default; add and drop foreign keys, unique and check constraints), and EF Core migrations through `Database.Migrate()` |
+| Schema changes | `ALTER TABLE` and `ALTER` of other objects (see [ALTER support](#alter-support)), and EF Core migrations through `Database.Migrate()` |
 | Transactions | Commit and rollback, atomic `SaveChanges`, savepoints, and the isolation levels `ReadUncommitted`, `ReadCommitted`, `Serializable` and `Snapshot` (see Limitations). `FOR UPDATE` and `FOR SHARE` (with `NOWAIT`) in a transaction take the writer lock |
 | Scalar functions | Math (`CEIL`, `FLOOR`, `POWER`, `SQRT`, `MOD`, `GREATEST`, `LEAST`, …), string (`CONCAT`, `CONCAT_WS`, `LPAD`, `RPAD`, `LEFT`, `RIGHT`, `CHARINDEX`, `SPLIT_PART`, …), date and time (`CURRENT_TIMESTAMP`, `DATEADD`, `DATEDIFF`, `DATEPART`, `EXTRACT`, `DATE_TRUNC`, `EOMONTH`, …), regular expressions (`REGEXP_LIKE`, `REGEXP_REPLACE`, `REGEXP_SUBSTR`, `REGEXP_INSTR`, `REGEXP_COUNT`) and SQL/JSON (`JSON_VALUE`, `JSON_QUERY`, `JSON_EXISTS`, `JSON_OBJECT`, `JSON_ARRAY`), plus many functions of particular dialects, such as `initcap`, `DATENAME`, `DATE_FORMAT` and `MONTHS_BETWEEN` |
 | Aggregates | `FILTER (WHERE …)`, ordered-set `WITHIN GROUP` (`PERCENTILE_CONT`, `PERCENTILE_DISC`, `MODE`), `STDDEV`, `VARIANCE` (sample and population), `BOOL_AND`, `BOOL_OR`, `LISTAGG`, `ARRAY_AGG`, `JSON_ARRAYAGG` |
@@ -881,8 +881,30 @@ operations that migrations generate are supported:
 - Data and SQL: `InsertData`, `UpdateData`, `DeleteData` and `Sql`.
 
 `ALTER TABLE` in SQL can also drop a primary key that no foreign key refers to, and add a generated column.
-Renaming
-or dropping a column is refused while a check, a filtered index or a foreign key of another table still uses it.
+See [ALTER support](#alter-support) for what renaming and dropping a column do.
+
+### ALTER support
+
+- **Columns.** `RENAME COLUMN` also rewrites the checks, generated expressions and index filters that use the column.
+  `DROP COLUMN` drops the indexes and single-column checks that use it in every dialect except SQLite and SQL Server,
+  which refuse; MySQL shrinks a multi-column index, PostgreSQL drops the primary key with its column, and `CASCADE` also
+  drops foreign keys and multi-column checks. `TYPE … USING`, `SET EXPRESSION` and `DROP EXPRESSION` work.
+- **Tables.** `ADD … USING INDEX`, `DROP UNIQUE (…)`, `INHERIT` and `NO INHERIT`, Oracle `READ ONLY` and `READ WRITE`,
+  Snowflake `SWAP WITH` and SQL Server `SWITCH TO`. Both refuse tables with foreign keys, row level security, read-only
+  or append-only marks, partitions or other objects kept by name. `SWAP` takes grants and owners along; `SWITCH` needs an
+  empty target whose constraints the rows satisfy.
+- **Other objects.** Sequences (bounds, restart, `CYCLE`, rename), views and their columns, materialized views,
+  domains (changes reach the columns declared with them), types, functions, procedures, triggers, aggregates, roles and
+  users (rename and members). SQL Server's `ALTER PROCEDURE`, `FUNCTION` and `TRIGGER` redefine an existing object.
+  A rename is refused while a view, routine, policy or other definition names the object.
+- **Accepted, with no effect.** Storage, maintenance and server settings, such as `ALTER TABLE … FORCE`, `SHRINK SPACE`,
+  `ADD PARTITION` of the dialects whose partitions are ignored, `ALTER SYSTEM`, `ALTER DATABASE` outside SQL Server,
+  `ALTER STATISTICS` and `COMPILE`.
+- **Refused.** Actions that would change rows or access if ignored (`DROP`, `TRUNCATE` and `EXCHANGE PARTITION`,
+  disabling a primary or unique key or a rule, `ALTER DEFAULT PRIVILEGES`), making an existing table system-versioned,
+  and `ALTER` of objects this database never creates (servers, foreign tables, subscriptions and the like).
+- A backup keeps the changed definitions, but not which domain a column was declared with, so `ALTER DOMAIN` after a
+  restore does not reach the restored columns.
 
 ## Limitations
 
@@ -975,6 +997,8 @@ correction of an earlier bug.
   role fails.
 - **Constraints and settings.** `NOT VALID` and `WITH NOCHECK` no longer check existing rows. `SET CONSTRAINTS` is refused;
   it was ignored.
+- **ALTER.** `DROP COLUMN` of an indexed or checked column now succeeds outside SQLite and SQL Server, and `RENAME COLUMN`
+  of a checked column succeeds. A test that expected the refusal now fails.
 - **Procedural code.** `SELECT INTO` returning several rows fails in Oracle and MySQL, `NO_DATA_FOUND` no longer catches
   other not-found errors, and PostgreSQL's top-level `EXECUTE name` runs a prepared statement, not a procedure.
 - **Stricter dialects.** SQL Server refuses row comparisons, including a list of rows after `IN`. A second identity column

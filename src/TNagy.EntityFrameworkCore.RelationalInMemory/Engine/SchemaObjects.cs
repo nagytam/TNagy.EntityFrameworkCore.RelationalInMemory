@@ -26,6 +26,9 @@ internal sealed record ChildDef(string Child, IReadOnlyList<string> Parents, Par
 /// <summary>A SQL Server graph node or edge table.</summary>
 internal sealed record GraphTableDef(string Name, bool Edge) : ScriptedDef("graphtable:" + Name, string.Empty);
 
+/// <summary>A table ALTER TABLE ... READ ONLY made read only.</summary>
+internal sealed record ReadOnlyTableDef(string Name, string Sql) : ScriptedDef("readonly:" + Name, Sql);
+
 /// <summary>An index that ALTER INDEX ... DISABLE took off its table.</summary>
 internal sealed record DisabledIndexDef(IndexDef Index, string Owner) : ScriptedDef("disabled:" + Index.Name, string.Empty);
 

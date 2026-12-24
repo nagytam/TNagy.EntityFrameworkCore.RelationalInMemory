@@ -513,6 +513,12 @@ internal sealed partial class Executor
         }
 
         var keys = Partitioned(def.Name)?.Keys ?? (child?.Bound is null ? [] : Partitioned(child.Parents[0])!.Keys);
+        // These change the named table alone, or nothing.
+        if (s.Actions.All(a => a is NoChangeAction or OwnerAction))
+        {
+            return null;
+        }
+
         foreach (var action in s.Actions)
         {
             var column = action switch

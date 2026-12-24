@@ -62,6 +62,7 @@ internal sealed partial class Parser
             var notNull = false;
             string? check = null;
             string? defaultSql = null;
+            var constraints = new List<(string Name, string Sql)>();
             while (Peek().Kind == TokenKind.Word)
             {
                 if (AcceptWord("NOT"))
@@ -80,10 +81,7 @@ internal sealed partial class Parser
                 }
                 else
                 {
-                    if (AcceptWord("CONSTRAINT"))
-                    {
-                        Identifier();
-                    }
+                    var constraint = AcceptWord("CONSTRAINT") ? Identifier() : null;
 
                     ExpectWord("CHECK");
                     ExpectSymbol("(");
@@ -92,10 +90,11 @@ internal sealed partial class Parser
                     var condition = SourceSince(from).TrimEnd();
                     ExpectSymbol(")");
                     check = check is null ? condition : $"({check}) AND ({condition})";
+                    constraints.Add((constraint ?? $"{name}_check{(constraints.Count == 0 ? string.Empty : constraints.Count.ToString(System.Globalization.CultureInfo.InvariantCulture))}", condition));
                 }
             }
 
-            return new CreateTypeStmt(new UserTypeDef(name, baseType, notNull, check, defaultSql, TextFrom(startToken)));
+            return new CreateTypeStmt(new UserTypeDef(name, baseType, notNull, check, defaultSql, TextFrom(startToken)) { IsDomain = true, Constraints = constraints });
         }
 
         return null;

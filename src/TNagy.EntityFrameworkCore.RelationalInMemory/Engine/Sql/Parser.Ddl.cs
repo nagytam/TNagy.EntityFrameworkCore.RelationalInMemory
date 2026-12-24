@@ -133,7 +133,8 @@ internal sealed partial class Parser
     /// <summary>True, and past the comma, when a list goes on with another item rather than another action.</summary>
     private bool AcceptListItem()
     {
-        if (!IsSymbol(",") || (Peek(1).Kind == TokenKind.Word && AlterVerbs.Contains(Peek(1).Text)))
+        if (!IsSymbol(",") || (Peek(1).Kind == TokenKind.Word && AlterVerbs.Contains(Peek(1).Text))
+            || IsWord("INHERIT", 1) || (IsWord("NO", 1) && IsWord("INHERIT", 2)))
         {
             return false;
         }

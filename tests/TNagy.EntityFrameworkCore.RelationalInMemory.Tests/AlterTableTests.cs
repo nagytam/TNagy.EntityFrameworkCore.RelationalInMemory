@@ -79,13 +79,16 @@ public class AlterTableTests : SqlFeatureTestBase
     }
 
     [TestMethod]
-    public void DropColumn_UsedByIndex_IsRejected()
+    public void DropColumn_DropsItsIndex_AsPostgreSqlDoes()
     {
         using var context = Open();
         Exec(context, "CREATE TABLE \"T\" (\"Id\" integer PRIMARY KEY, \"Code\" text)");
         Exec(context, "CREATE INDEX \"IX_Code\" ON \"T\" (\"Code\")");
 
-        Assert.AreEqual(RelationalInMemoryErrorCode.NotSupported, FailureOf(context, "ALTER TABLE \"T\" DROP COLUMN \"Code\""));
+        Exec(context, "ALTER TABLE \"T\" DROP COLUMN \"Code\"");
+
+        // The name is free again.
+        Exec(context, "CREATE INDEX \"IX_Code\" ON \"T\" (\"Id\")");
     }
 
     [TestMethod]
