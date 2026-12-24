@@ -77,6 +77,54 @@ internal static class StoreTypes
         return name.Equals("number", StringComparison.OrdinalIgnoreCase) && args.Count > 1 && args[1] > 0;
     }
 
+    /// <summary>
+    /// The smallest and largest value of a sized integer type, or null when the type has no limit here. SQLite integers are
+    /// always 64-bit, and Oracle's INTEGER is a NUMBER.
+    /// </summary>
+    public static (long Low, long High)? IntegerRange(string typeText)
+    {
+        var dialect = DialectScope.Current;
+        if (dialect is RelationalInMemoryCompatibility.Sqlite or RelationalInMemoryCompatibility.Oracle || typeText.Length == 0 || typeText.EndsWith(']'))
+        {
+            return null;
+        }
+
+        var unsigned = typeText.Contains("unsigned", StringComparison.OrdinalIgnoreCase);
+        return BaseName(typeText).ToLowerInvariant() switch
+        {
+            "tinyint" when unsigned || Dialect.IsSqlServerFamily(dialect) => (0, 255),
+            "tinyint" or "int1" => (sbyte.MinValue, sbyte.MaxValue),
+            "smallint" or "int2" or "smallserial" when unsigned => (0, ushort.MaxValue),
+            "smallint" or "int2" or "smallserial" => (short.MinValue, short.MaxValue),
+            "mediumint" or "int3" => unsigned ? (0, 16777215) : (-8388608, 8388607),
+            "int" or "integer" or "int4" or "serial" when unsigned => (0, uint.MaxValue),
+            "int" or "integer" or "int4" or "serial" => (int.MinValue, int.MaxValue),
+            _ => null,
+        };
+    }
+
+    /// <summary>The length a CHAR(n) value is padded to with spaces, or null for a type that is not padded.</summary>
+    public static int? PaddedLength(string typeText)
+    {
+        var dialect = DialectScope.Current;
+        if (dialect is RelationalInMemoryCompatibility.Sqlite or RelationalInMemoryCompatibility.MySql or RelationalInMemoryCompatibility.MariaDb
+            or RelationalInMemoryCompatibility.TiDb or RelationalInMemoryCompatibility.Doris || typeText.Length == 0
+            || typeText.Contains("varying", StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        var name = BaseName(typeText);
+        if (!name.Equals("char", StringComparison.OrdinalIgnoreCase) && !name.Equals("nchar", StringComparison.OrdinalIgnoreCase)
+            && !name.Equals("character", StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        var args = Arguments(typeText);
+        return args.Count > 0 && args[0] > 0 ? args[0] : null;
+    }
+
     /// <summary>The base name of a type: the first word, with any size arguments removed.</summary>
     public static string BaseName(string typeText)
     {

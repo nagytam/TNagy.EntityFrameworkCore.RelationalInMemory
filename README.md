@@ -182,10 +182,11 @@ Rules that apply to the types:
   characters. An unsized or `max` column is unbounded. SQLite stores long values and ignores the size, as SQLite does.
 - **Exact decimals.** In every dialect except `Sqlite`, `decimal`, `numeric` and `NUMBER(p, s)` with a scale are stored as
   their exact text, so no digit is lost. In `Sqlite` mode they have NUMERIC affinity and are stored as numbers. Comparisons (`=`, `<`, `BETWEEN`, `IN`) with a decimal column read its text as a number, so `Balance > 5` is
-  true for `10.50`. `ORDER BY` on a decimal column still sorts its text, not its value. This is a limitation
-  of the engine, not of the dialect.
-- **Integers.** Integer types accept any integer width. The engine does not check that a value fits in the declared
-  width: `smallint` accepts 100000. Overflow is not emulated.
+  true for `10.50`. `ORDER BY`, `MIN` and `MAX` also order a decimal column by value.
+- **Integers.** Except in `Sqlite` and `Oracle` mode, `tinyint`, `smallint`, `mediumint` and `int` reject a value outside
+  their range, on a write and in a `CAST`. `tinyint` is 0 to 255 in the SQL Server family and signed elsewhere.
+- **CHAR padding.** A `CHAR(n)` value is stored padded with spaces to `n` characters, except in `Sqlite` mode and the
+  MySQL family.
 - **Booleans.** Stored as 0 and 1. A `bit`, `boolean`, `tinyint(1)`, `NUMBER(1)` or `SMALLINT` column reads back as an
   integer, and EF Core converts it to `bool`.
 - **Unknown type names.** A column type the engine does not know is rejected with `NotSupported` when the table is
@@ -324,24 +325,37 @@ you deploy to. `PRAGMA foreign_keys` cannot change inside a transaction, as in S
 | Area | What works |
 |------|-----------|
 | Primary keys | Integer keys with identity columns (a deleted id is not reused), string keys, composite keys |
-| Foreign keys | Single and composite keys, self-referencing keys, foreign keys to alternate keys, cascade, restrict and set-null actions, `PRAGMA foreign_key_check` |
+| Foreign keys | Single and composite keys, self-referencing keys, foreign keys to alternate keys, cascade, restrict, set-null and set-default actions on delete and update, deferrable keys checked at commit, `PRAGMA foreign_key_check` |
 | Indexes | Unique, non-unique, composite and filtered (partial) indexes. Unique and filtered unique indexes are enforced; all of them are stored and reported by `PRAGMA index_list` |
 | Other constraints | Unique alternate keys, check constraints, NOT NULL |
 | Schema changes | `ALTER TABLE` (add, drop and rename columns and tables; alter a column's type, nullability and default; add and drop foreign keys, unique and check constraints), and EF Core migrations through `Database.Migrate()` |
 | Transactions | Commit and rollback, atomic `SaveChanges`, savepoints, and the isolation levels `ReadUncommitted`, `ReadCommitted`, `Serializable` and `Snapshot` (see Limitations). `FOR UPDATE` and `FOR SHARE` (with `NOWAIT`) in a transaction take the writer lock |
 | Scalar functions | Math (`CEIL`, `FLOOR`, `POWER`, `SQRT`, `MOD`, `GREATEST`, `LEAST`, …), string (`CONCAT`, `CONCAT_WS`, `LPAD`, `RPAD`, `LEFT`, `RIGHT`, `CHARINDEX`, `SPLIT_PART`, …), date and time (`CURRENT_TIMESTAMP`, `DATEADD`, `DATEDIFF`, `DATEPART`, `EXTRACT`, `DATE_TRUNC`, `EOMONTH`, …), regular expressions (`REGEXP_LIKE`, `REGEXP_REPLACE`, `REGEXP_SUBSTR`, `REGEXP_INSTR`, `REGEXP_COUNT`) and SQL/JSON (`JSON_VALUE`, `JSON_QUERY`, `JSON_EXISTS`, `JSON_OBJECT`, `JSON_ARRAY`) |
 | Aggregates | `FILTER (WHERE …)`, ordered-set `WITHIN GROUP` (`PERCENTILE_CONT`, `PERCENTILE_DISC`, `MODE`), `STDDEV`, `VARIANCE` (sample and population), `BOOL_AND`, `BOOL_OR`, `LISTAGG`, `ARRAY_AGG`, `JSON_ARRAYAGG` |
+| Dialect syntax | `QUALIFY`, `* EXCLUDE`, `GROUP BY ALL`, `CONNECT BY` with `LEVEL`, `INSERT ALL`, `MINUS`, `PIVOT`/`UNPIVOT`, `TABLESAMPLE`, named windows, `FOR JSON`, `TOP … PERCENT`, `ROWNUM`, table functions (`GENERATE_SERIES`, `UNNEST`, `STRING_SPLIT`, …) `WITH ORDINALITY`, `INTERVAL` date arithmetic, writable CTEs, Db2 `FINAL`/`OLD TABLE`, `CREATE TABLE AS` and `SELECT INTO` |
 | Query clauses | `FETCH FIRST n ROWS WITH TIES`, `DISTINCT ON (…)`, `GROUP BY ROLLUP`, `CUBE` and `GROUPING SETS` with `GROUPING()`, `CROSS APPLY`, `OUTER APPLY`, `LATERAL` subqueries, `JSON_TABLE` |
 | Write statements | `MERGE` with `WHEN NOT MATCHED BY SOURCE` and `RETURNING`, `UPDATE … FROM`, `DELETE … USING`, `INSERT … ON CONFLICT` and `ON DUPLICATE KEY UPDATE`, `TRUNCATE TABLE` (with `RESTART IDENTITY`) |
-| Sequences | `CREATE SEQUENCE` (`START WITH`, `INCREMENT BY`, `CACHE`), `DROP SEQUENCE`, `NEXTVAL`, `CURRVAL` and `NEXT VALUE FOR`. A sequence can be a column default. Values are not returned after a rollback, as in PostgreSQL and SQL Server |
+| Sequences | `CREATE SEQUENCE` (`START WITH`, `INCREMENT BY`, `MINVALUE`, `MAXVALUE`, `CYCLE`, `CACHE`), `ALTER SEQUENCE`, `DROP SEQUENCE`, `NEXTVAL`, `CURRVAL` and `NEXT VALUE FOR`. A sequence can be a column default. Values are not returned after a rollback, as in PostgreSQL and SQL Server |
 | Generated columns | `GENERATED ALWAYS AS (expression) [STORED \| VIRTUAL]` and MySQL's `AS (expression)`. The value is computed on every write. Writing the column directly is an error |
-| Vectors | `VECTOR(n)` columns, stored as their canonical text and checked for dimension. `VECTOR_DISTANCE` (cosine, euclidean, dot), `VECTOR_NORM`, the MariaDB names `VEC_DISTANCE_COSINE` and `VEC_DISTANCE_EUCLIDEAN`, and the table function `VECTOR_SEARCH(TABLE = t, COLUMN = c, SIMILAR_TO = v, METRIC = 'cosine' \| 'euclidean' \| 'dot', TOP_N = k)`, which returns the nearest rows in order with a `distance` column. The search is exact: every row is scored, and there is no vector index |
+| Vectors | `VECTOR(n)` columns, stored as their canonical text and checked for dimension. `VECTOR_DISTANCE` (cosine, euclidean, dot), `VECTOR_NORM`, the MariaDB names `VEC_DISTANCE_COSINE` and `VEC_DISTANCE_EUCLIDEAN`, the pgvector operators `<->`, `<#>` and `<=>`, and the table function `VECTOR_SEARCH(TABLE = t, COLUMN = c, SIMILAR_TO = v, METRIC = 'cosine' \| 'euclidean' \| 'dot', TOP_N = k)`, which returns the nearest rows in order with a `distance` column. The search is exact: every row is scored. Vector index statements are accepted and do not make it approximate |
 | Identifiers | `NEWID`, `GEN_RANDOM_UUID`, `UUID` and `UUIDV7` (time-ordered, RFC 9562) |
 | Fuzzy matching | `EDIT_DISTANCE`, `EDIT_DISTANCE_SIMILARITY` (0 to 100) and `JARO_WINKLER_DISTANCE` (0 to 1), comparing ordinal, case-sensitive text |
 | System-versioned tables | `WITH (SYSTEM_VERSIONING = ON (HISTORY_TABLE = …))` with `GENERATED ALWAYS AS ROW START/END` and `PERIOD FOR SYSTEM_TIME`. Each replaced or deleted version moves to the history table. `FOR SYSTEM_TIME` supports `AS OF`, `FROM … TO`, `BETWEEN … AND`, `CONTAINED IN` and `ALL`. Times are UTC |
-| Views | `CREATE [OR REPLACE] VIEW name [(columns)] AS query` and `DROP VIEW [IF EXISTS]`. A view is expanded in `FROM` and reflects the current data. Its definition runs when it is created, so an error surfaces then |
-| Stored procedures | `CREATE [OR REPLACE] PROCEDURE name (@p type [= default], …) AS BEGIN … END`, run by `EXEC name args` or `CALL name(args)`. Arguments are positional or named (`@p = value`). The result is the last statement that returns rows. Parameters are read as `@p` in the body. `DROP PROCEDURE [IF EXISTS]` |
-| Triggers | `CREATE [OR REPLACE] TRIGGER name BEFORE\|AFTER INSERT\|UPDATE\|DELETE [OR …] ON table [FOR EACH ROW] [WHEN (condition)] AS BEGIN … END`, and `DROP TRIGGER [IF EXISTS] name [ON table]`. Triggers are row-level, with `NEW.col` and `OLD.col` (PostgreSQL and MySQL style). Each reference is bound as a parameter, so row values are never written into the SQL text. A BEFORE trigger runs before the write and cannot change the row. Nesting is limited to 16 levels. Dropping a table drops its triggers |
+| Functions and types | `CREATE FUNCTION` (a scalar function with one query, a `RETURN` expression or a PL/pgSQL, PL/SQL or MySQL block), `CREATE TYPE … AS ENUM`, `CREATE DOMAIN` |
+| Views | `CREATE [OR REPLACE] VIEW name [(columns)] AS query` and `DROP VIEW [IF EXISTS]`. A view is expanded in `FROM` and reflects the current data. A view over one table that selects its columns accepts `INSERT`, `UPDATE` and `DELETE`; others need an `INSTEAD OF` trigger. `CREATE MATERIALIZED VIEW` and `REFRESH` are supported. Its definition runs when it is created, so an error surfaces then |
+| Stored procedures | `CREATE [OR REPLACE] PROCEDURE name (@p type [= default], …) AS BEGIN … END`, run by `EXEC name args` or `CALL name(args)`. Arguments are positional or named (`@p = value`). The result is the last statement that returns rows. Parameters are read as `@p` in the body, and `OUTPUT` parameters return values. A body can use `DECLARE`, `SET`, `SELECT @v = …`, `IF`, `WHILE`, `TRY`/`CATCH` and `THROW`. `DROP PROCEDURE [IF EXISTS]` |
+| Procedural languages | PL/pgSQL (`$$` bodies, `DO` blocks, trigger functions with `EXECUTE FUNCTION`), PL/SQL anonymous blocks and procedures, and MySQL compound statements: declarations, `:=`, `SELECT … INTO`, `IF`/`ELSIF`, `WHILE`, `FOR` over a range or a query, `LOOP`, `REPEAT`, labels, `EXIT`/`LEAVE`/`CONTINUE`/`ITERATE`, cursors, `NOT FOUND` handlers, `EXCEPTION WHEN`, `RAISE`, and dynamic SQL (`EXECUTE IMMEDIATE`, `EXECUTE '…'`, `EXEC (…)`, `sp_executesql`) |
+| Packages and collections | Oracle `CREATE PACKAGE [BODY]` procedures and functions, `TABLE OF` and `VARRAY` types in blocks, `BULK COLLECT` and `FORALL`, package variables, collection `COUNT`, `FIRST`, `LAST`, `EXISTS`, `EXTEND`, `TRIM` and `DELETE`, function parameter defaults, and `USING` with dynamic SQL |
+| `COPY` | `COPY table TO/FROM 'file'` in CSV or text format, with `HEADER` and `DELIMITER`, and `COPY (query) TO`. Files must be under the system temporary directory |
+| XML schemas | `CREATE XML SCHEMA COLLECTION` and `XML(collection)` columns, which reject documents that do not validate |
+| Property graphs | `CREATE PROPERTY GRAPH` and `GRAPH_TABLE (… MATCH (a IS person)-[IS knows]->(b IS person) COLUMNS (…))` over one path, with `{m,n}` quantifiers up to 10 and `ANY SHORTEST` |
+| Temporal keys and informational constraints | `UNIQUE (id, period WITHOUT OVERLAPS)` over a `PERIOD FOR` pair. A `NOT ENFORCED` check keeps its name and passes every row; a `NOT ENFORCED` foreign key is not recorded |
+| Set-returning functions | `RETURNS TABLE` and `SETOF` functions read in `FROM`, with `RETURN QUERY` and `RETURN NEXT`. PostgreSQL's `age()` |
+| Append-only and FTS5 tables | SQL Server ledger tables with `APPEND_ONLY = ON`, Oracle `IMMUTABLE` and `BLOCKCHAIN` tables, and SQLite `fts5` virtual tables searched with `MATCH` (no `rank`, tokenizer options ignored) |
+| Temporary tables | `CREATE TEMP TABLE` and SQL Server's `#name`, private to the connection, with `ON COMMIT DELETE ROWS` or `DROP`. They follow rollback and savepoints |
+| Expression indexes and exclusion constraints | `CREATE [UNIQUE] INDEX … (lower(email))` and `EXCLUDE (column WITH =, range WITH &&)` |
+| Full-text and spatial | `to_tsvector`, `to_tsquery` and its variants, `@@`, `ts_rank`, `CONTAINS`, `FREETEXT`, `MATCH … AGAINST`, and planar `ST_` functions over WKT points, lines and polygons. PostgreSQL's functions and `FREETEXT` stem English words (Porter) and skip stop words; `CONTAINS` and `MATCH … AGAINST` compare whole words |
+| Triggers | `CREATE [OR REPLACE] TRIGGER name BEFORE\|AFTER INSERT\|UPDATE\|DELETE [OR …] ON table [FOR EACH ROW] [WHEN (condition)] AS BEGIN … END` (also `INSTEAD OF` on a view, `FOR EACH STATEMENT`, and the SQL Server form `ON table AFTER … AS`), and `DROP TRIGGER [IF EXISTS] name [ON table]`. Row triggers read `NEW.col` and `OLD.col`; statement triggers read the `inserted` and `deleted` tables. Each reference is bound as a parameter, so row values are never written into the SQL text. A BEFORE trigger can change the row with `SET NEW.col = …`. Nesting is limited to 16 levels. Dropping a table drops its triggers |
 | JSON | `ISJSON`, `JSON_MODIFY`, `JSON_SET`, `JSON_INSERT`, `JSON_REPLACE`, `JSON_REMOVE`, `JSON_EXTRACT`, `JSON_LENGTH`, `JSON_KEYS`, `JSON_CONTAINS` and `JSON_MERGE_PATCH` (RFC 7396). `OPENJSON(doc [, path]) [WITH (…)]` returns one row per element, with key, value and type columns when there is no `WITH` clause. `JSON_TABLE` also works. `JSON_MODIFY` with a NULL value removes the property |
 | XML | `XMLPARSE`, `XMLSERIALIZE`, `XMLELEMENT` (with `XMLATTRIBUTES`), `XMLFOREST`, `XMLCONCAT`, `XPATH`, `XMLEXISTS`, `XMLQUERY` (with `PASSING` and `RETURNING CONTENT`), and the SQL Server methods `.value(path, type)`, `.query(path)` and `.exist(path)` on a column. XML is stored as text, and XPath is evaluated by .NET's XPath engine |
 | Backup | XML backup and restore that keeps the schema, indexes, keys, id counters, views, procedures and triggers |
@@ -840,21 +854,31 @@ operations that migrations generate are supported:
 - Indexes: `CreateIndex` (including descending key columns and INCLUDE columns), `DropIndex` and `RenameIndex`, and the MySQL `ADD INDEX`, `ADD UNIQUE KEY` and `DROP INDEX` forms of ALTER TABLE.
 - Data and SQL: `InsertData`, `UpdateData`, `DeleteData` and `Sql`.
 
-Not supported: dropping a primary key, and generated or identity columns added by a migration. Renaming
+`ALTER TABLE` in SQL can also drop a primary key that no foreign key refers to, and add a generated column.
+Not supported: identity columns added after the table is created. Renaming
 or dropping a column is refused while a check, a filtered index or a foreign key of another table still uses it.
 
 ## Limitations
 
 - The engine implements the SQL that EF Core generates for these dialects plus a common subset of SQL. It is not a
   complete SQL database. Statements outside that subset fail with a `NotSupported` or `SyntaxError` error code.
-- **Not emulated.** `WITHOUT OVERLAPS` temporal keys and `NOT ENFORCED` constraints; system-versioned tables cannot be backed up (`BackupToXml` refuses them), `TRUNCATE` and `SYSTEM_VERSIONING = OFF` are refused, and the history table is written by the engine only; ledger tables; JSON relational duality views; `JSON_OBJECTAGG`; property graph queries; change event streaming; approximate vector indexes; `INSTEAD OF` triggers; statement-level triggers (the `inserted` and `deleted` tables); procedure `OUTPUT` parameters and `DECLARE`, `IF` and `WHILE` in procedure bodies (a body is a list of statements); triggers cannot change the row they fire on; views cannot be the target of `INSERT`, `UPDATE` or `DELETE`; fuzzy matching is ordinal and case-sensitive, and the similarity values follow the formulas rather than SQL Server's collation; sequence bounds (`MINVALUE`, `MAXVALUE`, `CYCLE`); `TRUNCATE … CASCADE`; vector values are text, so there are no vector indexes and no `<->`-style operators; collations beyond their case rule (accent and locale rules are ignored); `CHAR` storage padding (text
-  comparison pads, but a stored `CHAR` value is not padded); `ROWNUM`; `MERGE_ACTION()`; `TABLESAMPLE`; `FOR UPDATE SKIP LOCKED` and `OF` row locks (the lock is database-wide); `OUTPUT INSERTED.` (SQL Server) and the `INSERT … SELECT FROM NEW TABLE`
-  form (Db2) for generated keys; named windows (`OVER w`); `FILTER` and `WITHIN GROUP` with `OVER`;
-  date functions read and write UTC, and `DATEPART(weekday)` assumes Sunday is day 1 (`DATEFIRST` 7);
-  regular expressions use .NET syntax with POSIX bracket classes translated;
-  PL/SQL and procedural blocks; stored functions; full-text
-  and spatial types; XML schema validation; time zones and `DATETIMEOFFSET`; the dialects' number formatting and
-  integer overflow errors; locking hints; `EXPLAIN`.
+- **Not emulated.**
+  - Constraints and tables: virtual tables other than FTS5, and updatable (history-keeping) ledger tables. `WITHOUT OVERLAPS` works over a `PERIOD FOR` pair of
+    columns, not over a range-typed column. System-versioned tables cannot be backed up (`BackupToXml` refuses them), and
+    `TRUNCATE` and `SYSTEM_VERSIONING = OFF` are refused on them.
+  - Procedural code: package types, cursors and initialisation blocks, access to a package variable from outside its
+    package or through `INTO`, unqualified calls between members of one package (write `package.member`), record and object
+    types, associative arrays with string keys, and exception conditions other than the constraint violations,
+    `NO_DATA_FOUND` and `OTHERS`. A `BEFORE` trigger cannot skip a row of a table that other rows reference by foreign key.
+    A database whose packages declare variables cannot be backed up.
+  - Queries: in `GRAPH_TABLE`, unbounded quantifiers and several paths in one `MATCH`, and a view over it.
+  - Search and specialised data: languages other than English in full-text search; spheres, reference systems and shapes
+    other than points, lines and polygons in spatial functions; JSON relational duality views; change event streaming.
+  - Behaviour: fuzzy matching is ordinal and case-sensitive; collations have only their case rule; date functions read
+    and write UTC, with no time zone conversion of stored `DATETIMEOFFSET` values; `DATEPART(weekday)` assumes Sunday is
+    day 1; regular expressions use .NET syntax; `SKIP LOCKED` and `OF` row locks are refused (the lock is
+    database-wide); locking and table hints change nothing; `GRANT`, `REVOKE`, `ANALYZE`, `VACUUM` and similar
+    statements are accepted and do nothing; `EXPLAIN` only reports whether an index is used.
 - Query plans are not computed. An equality lookup on the key of the primary key or of an unfiltered index (`WHERE col = value`,
   ANDed with other conditions) reads only the matching rows; every other query scans the table. Filtered indexes are not used
   for lookups, and a lookup is skipped when the column has a COLLATE or the constant is not the column's storage type.
@@ -871,7 +895,7 @@ or dropping a column is refused while a check, a filtered index or a foreign key
 - Under `ReadCommitted` and `Serializable`, writers are serialised, so two writers never interleave their changes.
 - `ReadUncommitted` lets a transaction read rows another open transaction has not committed. Use it only where a
   dirty read is wanted.
-- SQL Server's `OUTPUT` clause is not emitted. EF Core's generated-key reads use the engine's `RETURNING` form in every
+- SQL Server's `OUTPUT` clause runs when you write it, but the provider does not emit it. EF Core's generated-key reads use the engine's `RETURNING` form in every
   dialect, so the SQL text of an insert in `SqlServer` mode differs from what SQL Server would receive.
 - Identifiers match without regard to case in every dialect. PostgreSQL and Oracle treat quoted identifiers as
   case-sensitive, so a test that relies on that difference passes here and fails there.
@@ -881,6 +905,11 @@ or dropping a column is refused while a check, a filtered index or a foreign key
 Code written against earlier versions may see these differences. Each one matches the default dialect or a
 correction of an earlier bug.
 
+- **`^`** is the power operator for `PostgreSql`, `CockroachDb`, `Redshift` and `DuckDb`. It was XOR. Use `#` for XOR.
+- **Ranges and padding.** Sized integer types reject out-of-range values, and `CHAR(n)` values are padded (see Data types).
+- **Unsigned columns.** `ushort` now maps to a 32-bit integer column and `uint` to a 64-bit one, so their largest values fit.
+- **Now accepted.** `INSTEAD OF` and statement triggers, procedure `OUTPUT` parameters, sequence bounds, `CASCADE` on
+  `TRUNCATE`, named windows and `ROWNUM` were refused before. A test that expected the refusal now fails.
 - **Default dialect.** The default is `PostgreSql`. The engine previously followed SQLite's rules, so `ORDER BY`
   sorted NULL first and `1 / 0` returned NULL. PostgreSQL sorts NULL last and raises an error. Pass
   `compatibility: RelationalInMemoryCompatibility.Sqlite` to keep the earlier rules.
@@ -1000,7 +1029,7 @@ These are either outside what the provider can support or are not tested yet:
 - Isolation levels other than Serializable and ReadUncommitted. SQLite does not provide the others.
 - Deferred foreign key constraints and `ON UPDATE` actions. EF Core does not configure them, and SQLite
   checks foreign keys at the end of each statement.
-- EF Core optimistic concurrency tokens, stored procedures, and value converters.
+- EF Core optimistic concurrency tokens, stored procedure mapping, and value converters.
 - Concurrent writers across contexts. Shared-cache mode can return `SQLITE_LOCKED` (see Limitations).
 - Exact type fidelity. Decimal and date values are stored with SQLite's type affinity.
 

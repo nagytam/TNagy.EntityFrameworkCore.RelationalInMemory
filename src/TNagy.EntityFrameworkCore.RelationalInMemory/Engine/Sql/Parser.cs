@@ -1,7 +1,7 @@
 namespace TNagy.EntityFrameworkCore.RelationalInMemory.Engine.Sql;
 
 /// <summary>Recursive-descent parser for the SQL dialect the engine executes.</summary>
-internal sealed class Parser
+internal sealed partial class Parser
 {
     // Words that end an expression or a select item, so they are never taken as an implicit alias.
     private static readonly HashSet<string> ClauseWords = new(StringComparer.OrdinalIgnoreCase)
@@ -9,7 +9,7 @@ internal sealed class Parser
         "FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "JOIN", "INNER", "LEFT", "RIGHT",
         "CROSS", "OUTER", "FULL", "NATURAL", "USING", "ON", "UNION", "INTERSECT", "EXCEPT", "RETURNING", "AND", "OR",
         "NOT", "THEN", "WHEN", "ELSE", "END", "SET", "VALUES", "AS", "ESCAPE", "IS", "IN", "LIKE", "BETWEEN", "ASC",
-        "DESC", "COLLATE", "FETCH", "ROWS", "NULLS", "CONFLICT", "DO", "FOR",
+        "DESC", "COLLATE", "FETCH", "ROWS", "NULLS", "CONFLICT", "DO", "FOR", "INTO", "QUALIFY", "MINUS", "CONNECT", "SEPARATOR",
     };
 
     private readonly List<Token> _tokens;
@@ -24,21 +24,63 @@ internal sealed class Parser
 
     private bool IsSqliteSyntax => _compatibility == RelationalInMemoryCompatibility.Sqlite;
 
+    /// <summary>Looks up a type made by CREATE TYPE or CREATE DOMAIN; null when the parser has no catalog.</summary>
+    private Func<string, UserTypeDef?>? _userTypes;
+
+    // The table named by SELECT ... INTO, if the statement has one.
+    private string? _selectInto;
+
     private Parser(string sql, RelationalInMemoryCompatibility compatibility)
     {
         _sql = sql;
         _compatibility = compatibility;
-        _tokens = new Lexer(sql, compatibility).Tokenize();
+        _tokens = MergeSchemaNames(new Lexer(sql, compatibility).Tokenize());
     }
 
     /// <summary>Parses one statement written in the dialect. A trailing semicolon is allowed.</summary>
-    public static Statement ParseStatement(string sql, RelationalInMemoryCompatibility compatibility)
+    public static Statement ParseStatement(
+        string sql,
+        RelationalInMemoryCompatibility compatibility,
+        Func<string, UserTypeDef?>? userTypes = null,
+        IEnumerable<string>? variables = null,
+        IEnumerable<string>? records = null,
+        Func<string, object?>? find = null,
+        string? package = null)
     {
-        var parser = new Parser(sql, compatibility);
+        var parser = new Parser(sql, compatibility) { _userTypes = userTypes, _find = find };
+        if (package is not null)
+        {
+            parser.UsePackage(package);
+        }
+
+        parser.DeclareVariables(variables ?? []);
+        parser._records.UnionWith(records ?? []);
         var statement = parser.Statement();
         parser.AcceptSymbol(";");
         parser.ExpectEnd();
-        return statement;
+        parser.ResolveNamedWindows(0, final: true);
+        if (statement is QueryStmt selected && parser._intoVariables is { } targets)
+        {
+            return new SelectIntoStmt(targets, selected);
+        }
+
+        if (statement is QueryStmt query && parser._selectInto is { } into)
+        {
+            statement = new CreateTableAsStmt(into, query, false);
+        }
+
+        if (parser._outputInto is { } output)
+        {
+            statement = new OutputIntoStmt(statement, output.Table, output.Columns);
+        }
+
+        // SQL Server: a table named #name is temporary.
+        return statement switch
+        {
+            CreateTableStmt { Definition.Name: ['#', ..] name } create => new CreateTempStmt(create, name, "PRESERVE", false),
+            CreateTableAsStmt { Name: ['#', ..] name } create => new CreateTempStmt(create, name, "PRESERVE", false),
+            _ => statement,
+        };
     }
 
     /// <summary>Parses a standalone expression, such as a check constraint or an index filter.</summary>
@@ -136,6 +178,11 @@ internal sealed class Parser
 
     private Statement Statement()
     {
+        if (Procedural() is { } procedural)
+        {
+            return procedural;
+        }
+
         if (IsWord("WITH"))
         {
             // A WITH clause before a write belongs to the write; otherwise it starts a query.
@@ -149,7 +196,7 @@ internal sealed class Parser
             _index = start;
         }
 
-        if (StartsQuery() || IsSymbol("("))
+        if (StartsQuery() || IsSymbol("(") || StartsTableConstructor())
         {
             return Query();
         }
@@ -157,6 +204,11 @@ internal sealed class Parser
         if (IsWord("MERGE"))
         {
             return Merge();
+        }
+
+        if (IsWord("INSERT") && IsWord("ALL", 1))
+        {
+            return InsertAll();
         }
 
         if (IsWord("INSERT") || IsWord("REPLACE"))
@@ -179,6 +231,19 @@ internal sealed class Parser
             return Create();
         }
 
+        if (AcceptWord("REFRESH"))
+        {
+            ExpectWord("MATERIALIZED");
+            ExpectWord("VIEW");
+            AcceptWord("CONCURRENTLY");
+            return new RefreshMaterializedViewStmt(Identifier());
+        }
+
+        if (IsWord("DROP") && SchemaDrop() is { } dropped)
+        {
+            return dropped;
+        }
+
         if (IsWord("DROP"))
         {
             return Drop();
@@ -194,6 +259,16 @@ internal sealed class Parser
             return Truncate();
         }
 
+        if (AcceptWord("COPY"))
+        {
+            return Copy();
+        }
+
+        if (DynamicSql() is { } dynamic)
+        {
+            return dynamic;
+        }
+
         if (IsWord("EXEC") || IsWord("EXECUTE") || IsWord("CALL"))
         {
             return Exec();
@@ -202,6 +277,37 @@ internal sealed class Parser
         if (IsWord("PRAGMA"))
         {
             return Pragma();
+        }
+
+        if (IsWord("ALTER") && IsWord("TABLE", 1) && IsWord("ENABLE", 3) && IsWord("APPEND_ONLY", 4))
+        {
+            var from = Peek().Start;
+            _index += 2;
+            var table = Identifier();
+            _index += 2;
+            return new AppendOnlyStmt(table, TextFrom(from));
+        }
+
+        if (IsWord("DO") && (Peek(1).Kind == TokenKind.String || IsWord("LANGUAGE", 1)))
+        {
+            _index++;
+            if (AcceptWord("LANGUAGE"))
+            {
+                Identifier();
+            }
+
+            var block = Advance().Text;
+            if (AcceptWord("LANGUAGE"))
+            {
+                Identifier();
+            }
+
+            return ParseStatement(block, _compatibility, _userTypes);
+        }
+
+        if (StartsBlock())
+        {
+            return Block();
         }
 
         if (AcceptWord("BEGIN"))
@@ -254,6 +360,11 @@ internal sealed class Parser
             return new TransactionStmt("RELEASE", Identifier(), null);
         }
 
+        if (OtherStatement() is { } other)
+        {
+            return other;
+        }
+
         throw Error($"Unsupported statement starting with '{Peek().Text}'");
     }
 
@@ -267,9 +378,10 @@ internal sealed class Parser
     private QueryStmt Query()
     {
         var query = QueryTerm();
-        while (IsWord("UNION") || IsWord("INTERSECT") || IsWord("EXCEPT"))
+        while (IsWord("UNION") || IsWord("INTERSECT") || IsWord("EXCEPT") || IsWord("MINUS"))
         {
             var kind = Advance().Text.ToUpperInvariant();
+            kind = kind == "MINUS" ? "EXCEPT" : kind;
             var all = AcceptWord("ALL");
             if (!all)
             {
@@ -292,10 +404,11 @@ internal sealed class Parser
             withTies |= top.WithTies;
         }
 
-        var locking = LockingClause();
+        var forJson = ForClauseJson();
+        var locking = forJson is null ? LockingClause() : null;
         if (orderBy.Count == 0 && limit is null && offset is null && !withTies && locking is null)
         {
-            return query;
+            return forJson is null ? query : forJson(query);
         }
 
         if (query is SetOpStmt && (withTies || locking is not null))
@@ -303,12 +416,13 @@ internal sealed class Parser
             throw NotSupported("FETCH WITH TIES and FOR UPDATE are not supported after a set operation.");
         }
 
-        return query switch
+        QueryStmt ordered = query switch
         {
             SetOpStmt op => op with { OrderBy = orderBy, Limit = limit, Offset = offset },
             SelectStmt select => select with { OrderBy = orderBy, Limit = limit, Offset = offset, WithTies = withTies, Locking = locking },
             _ => throw Error("ORDER BY, LIMIT and OFFSET must follow a SELECT or a set operation."),
         };
+        return forJson is null ? ordered : forJson(ordered);
     }
 
     /// <summary>One operand of a query: a parenthesised query, a WITH clause, or a single SELECT without its ORDER BY or LIMIT.</summary>
@@ -339,7 +453,8 @@ internal sealed class Parser
     /// row as ROW(...); every dialect accepts the ROW form. A bare list is a query in the other dialects.
     /// </summary>
     private bool StartsTableConstructor() =>
-        IsWord("VALUES") && ((IsSymbol("(", 1) && _compatibility is not (RelationalInMemoryCompatibility.MySql or RelationalInMemoryCompatibility.MariaDb or RelationalInMemoryCompatibility.TiDb or RelationalInMemoryCompatibility.Doris))
+        IsWord("VALUES") && ((_compatibility == RelationalInMemoryCompatibility.Db2 && Peek(1).Kind is TokenKind.Number or TokenKind.String)
+            || (IsSymbol("(", 1) && _compatibility is not (RelationalInMemoryCompatibility.MySql or RelationalInMemoryCompatibility.MariaDb or RelationalInMemoryCompatibility.TiDb or RelationalInMemoryCompatibility.Doris))
             || (IsWord("ROW", 1) && IsSymbol("(", 2)));
 
     /// <summary>
@@ -353,9 +468,13 @@ internal sealed class Parser
         do
         {
             AcceptWord("ROW");
-            ExpectSymbol("(");
-            var values = ExpressionList();
-            ExpectSymbol(")");
+            // Db2 writes a one-column row without parentheses: VALUES 1, 2.
+            var parenthesised = AcceptSymbol("(");
+            var values = parenthesised ? ExpressionList() : [Expression()];
+            if (parenthesised)
+            {
+                ExpectSymbol(")");
+            }
             var items = values.Select((value, i) => new SelectItem(value, $"column{i + 1}", false, null)).ToList();
             var row = new SelectStmt(false, items, null, [], null, [], null, [], null, null);
             query = query is null ? row : new SetOpStmt(query, "UNION", true, row, [], null, null);
@@ -388,7 +507,7 @@ internal sealed class Parser
 
             ExpectWord("AS");
             ExpectSymbol("(");
-            var query = Query();
+            var query = IsWriteStart() ? new WriteQuery(Statement()) : Query();
             ExpectSymbol(")");
             ctes.Add(new CteDef(name, columns, query));
         }
@@ -449,14 +568,12 @@ internal sealed class Parser
         // SQL Server's TOP (n) or TOP n, with WITH TIES. It limits the rows after the ORDER BY, so Query() applies it.
         Expr? top = null;
         var topWithTies = false;
+        var topPercent = false;
         if (IsWord("TOP") && (Peek(1).Kind == TokenKind.Number || Peek(1).Kind == TokenKind.Parameter || IsSymbol("(", 1)))
         {
             _index++;
             top = Expression();
-            if (IsWord("PERCENT"))
-            {
-                throw NotSupported("TOP n PERCENT is not supported.");
-            }
+            topPercent = AcceptWord("PERCENT");
 
             if (AcceptWord("WITH"))
             {
@@ -465,10 +582,24 @@ internal sealed class Parser
             }
         }
 
+        var windowStart = _pendingWindows.Count;
         var items = new List<SelectItem> { SelectItem() };
         while (AcceptSymbol(","))
         {
             items.Add(SelectItem());
+        }
+
+        // SELECT ... INTO new_table FROM ... creates the table from the query's rows.
+        if (AcceptWord("INTO"))
+        {
+            if (IsVariableAhead())
+            {
+                _intoVariables = VariableList();
+            }
+            else
+            {
+                _selectInto = Identifier();
+            }
         }
 
         FromSource? from = null;
@@ -529,9 +660,17 @@ internal sealed class Parser
             }
         }
 
+        var hierarchy = HierarchyClause();
         Expr? having = AcceptWord("HAVING") ? Expression() : null;
+        WindowClause(windowStart);
+        var qualify = AcceptWord("QUALIFY") ? Expression() : null;
 
-        var stmt = new SelectStmt(distinct, items, from, joins, where, groupBy, having, [], null, null, distinctOn, groupingSets);
+        var stmt = new SelectStmt(distinct, items, from, joins, where, groupBy, having, [], null, null, distinctOn, groupingSets, TopPercent: topPercent) { Hierarchy = hierarchy };
+        if (qualify is not null)
+        {
+            stmt = Qualified(stmt, qualify);
+        }
+
         if (top is not null)
         {
             _tops[stmt] = (top, topWithTies);
@@ -696,7 +835,7 @@ internal sealed class Parser
     /// <summary>A FROM list: the first table, then the joins, commas and NATURAL joins that follow it.</summary>
     private (FromSource First, List<JoinClause> Joins) FromAndJoins()
     {
-        var first = Source();
+        var first = PivotClauses(Source());
         var joins = new List<JoinClause>();
         while (true)
         {
@@ -707,7 +846,13 @@ internal sealed class Parser
             }
 
             // CROSS APPLY and OUTER APPLY take a lateral subquery and no condition, as do JOIN LATERAL forms with ON.
-            var source = Source(apply || AcceptWord("LATERAL"));
+            var source = PivotClauses(Source(apply || AcceptWord("LATERAL")));
+            // A table function in a join may read the columns of the tables before it.
+            if (source.Function is not null)
+            {
+                source = source with { Lateral = true };
+            }
+
             Expr? on = null;
             IReadOnlyList<string>? usingColumns = null;
             if (!apply && kind != "CROSS" && !natural)
@@ -795,7 +940,14 @@ internal sealed class Parser
     {
         if (AcceptSymbol("*"))
         {
-            return new SelectItem(null, null, Star: true, StarTable: null);
+            IReadOnlyList<string>? except = null;
+            if ((IsWord("EXCLUDE") || IsWord("EXCEPT")) && IsSymbol("(", 1) && !IsWord("SELECT", 2))
+            {
+                _index++;
+                except = IdentifierList();
+            }
+
+            return new SelectItem(null, null, Star: true, StarTable: null) { Except = except };
         }
 
         if ((Peek().Kind is TokenKind.Word or TokenKind.QuotedIdentifier) && IsSymbol(".", 1) && IsSymbol("*", 2))
@@ -824,6 +976,16 @@ internal sealed class Parser
 
     private FromSource Source(bool lateral = false)
     {
+        if (DataChangeTable() is { } changed)
+        {
+            return changed;
+        }
+
+        if (IsWord("GRAPH_TABLE") && IsSymbol("(", 1))
+        {
+            return GraphTable();
+        }
+
         if (IsWord("VECTOR_SEARCH") && IsSymbol("(", 1))
         {
             _index += 2;
@@ -893,17 +1055,23 @@ internal sealed class Parser
             var hasAs = AcceptWord("AS");
             var startsAlias = Peek().Kind == TokenKind.QuotedIdentifier || Peek().Kind == TokenKind.Word && !ClauseWords.Contains(Peek().Text);
             // SQLite accepts a derived table without an alias. Its columns are then reached without a table name only.
-            if (!hasAs && !startsAlias && _compatibility == RelationalInMemoryCompatibility.Sqlite)
+            if (!hasAs && !startsAlias && _compatibility is RelationalInMemoryCompatibility.Sqlite or RelationalInMemoryCompatibility.Oracle)
             {
                 return new FromSource(null, subquery, string.Empty, lateral);
             }
 
-            return new FromSource(null, subquery, Identifier(), lateral);
+            var derivedAlias = Identifier();
+            return new FromSource(null, subquery, derivedAlias, lateral, ColumnAliases: AliasColumns());
+        }
+
+        if (TableFunction(lateral) is { } function)
+        {
+            return function;
         }
 
         if (lateral)
         {
-            throw NotSupported("LATERAL and APPLY need a parenthesised subquery.");
+            throw NotSupported("LATERAL and APPLY need a parenthesised subquery or a table function.");
         }
 
         var table = Identifier();
@@ -914,17 +1082,20 @@ internal sealed class Parser
             systemTime = SystemTimeClause();
         }
 
-        string alias = table;
+        string alias = DefaultAlias(table);
         if (AcceptWord("AS"))
         {
             alias = Identifier();
         }
-        else if (Peek().Kind == TokenKind.QuotedIdentifier || (Peek().Kind == TokenKind.Word && !ClauseWords.Contains(Peek().Text)))
+        else if (!StartsSourceClause() && (Peek().Kind == TokenKind.QuotedIdentifier || (Peek().Kind == TokenKind.Word && !ClauseWords.Contains(Peek().Text))))
         {
             alias = Identifier();
         }
 
-        return new FromSource(table, null, alias, SystemTime: systemTime);
+        TableHints();
+        var sample = Sample();
+        TableHints();
+        return new FromSource(table, null, alias, SystemTime: systemTime, Sample: sample);
     }
 
     /// <summary>
@@ -1051,6 +1222,7 @@ internal sealed class Parser
         if (!replace)
         {
             ExpectWord("INSERT");
+            ignore = AcceptWord("IGNORE");
             if (AcceptWord("OR"))
             {
                 if (AcceptWord("IGNORE"))
@@ -1083,17 +1255,19 @@ internal sealed class Parser
             ExpectSymbol(")");
         }
 
+        var output = Output();
+
         if (AcceptWord("DEFAULT"))
         {
             ExpectWord("VALUES");
-            return new InsertStmt(table, columns, [[]], Returning(), ReplaceConflicts: replace);
+            return new InsertStmt(table, columns, [[]], output ?? Returning(), ReplaceConflicts: replace);
         }
 
         if (StartsQuery() || IsSymbol("(") && StartsQuery(1))
         {
             var query = Query();
             var queryUpsert = Upsert();
-            return new InsertStmt(table, columns, [], Returning(), query, queryUpsert, ignore, replace);
+            return new InsertStmt(table, columns, [], output ?? Returning(), query, queryUpsert, ignore, replace);
         }
 
         ExpectWord("VALUES");
@@ -1113,7 +1287,7 @@ internal sealed class Parser
         while (AcceptSymbol(","));
 
         var upsert = Upsert();
-        return new InsertStmt(table, columns, rows, Returning(), null, upsert, ignore, replace);
+        return new InsertStmt(table, columns, rows, output ?? Returning(), null, upsert, ignore, replace);
     }
 
     /// <summary>ON CONFLICT [(target)] DO NOTHING | DO UPDATE SET column = value, ... [WHERE condition]. Null when absent.</summary>
@@ -1173,20 +1347,24 @@ internal sealed class Parser
         var alias = AcceptWord("AS") ? Identifier() : null;
         ExpectWord("SET");
         var sets = AssignmentList();
+        var output = Output();
         var from = AcceptWord("FROM") ? ParseFromItems() : null;
         var where = AcceptWord("WHERE") ? Expression() : null;
-        return new UpdateStmt(table, alias, sets, where, Returning(), from);
+        var limit = RowLimitClause();
+        return new UpdateStmt(table, alias, sets, where, output ?? Returning(), from) { RowLimit = limit };
     }
 
     private DeleteStmt Delete()
     {
         ExpectWord("DELETE");
-        ExpectWord("FROM");
+        AcceptWord("FROM");
         var table = Identifier();
         var alias = AcceptWord("AS") ? Identifier() : null;
+        var output = Output();
         var usingItems = AcceptWord("USING") ? ParseFromItems() : null;
         var where = AcceptWord("WHERE") ? Expression() : null;
-        return new DeleteStmt(table, alias, where, Returning(), usingItems);
+        var limit = RowLimitClause();
+        return new DeleteStmt(table, alias, where, output ?? Returning(), usingItems) { RowLimit = limit };
     }
 
     /// <summary>
@@ -1266,7 +1444,7 @@ internal sealed class Parser
             throw Error("MERGE needs at least one WHEN clause");
         }
 
-        return new MergeStmt(target, source, on, clauses, Returning());
+        return new MergeStmt(target, source, on, clauses, Output() ?? Returning());
     }
 
     private IReadOnlyList<SelectItem>? Returning()
@@ -1301,9 +1479,34 @@ internal sealed class Parser
             return CreateView(startToken, orReplace);
         }
 
+        if (SchemaCreate(startToken, orReplace) is { } schema)
+        {
+            return schema;
+        }
+
         if (AcceptWord("PROCEDURE") || AcceptWord("PROC"))
         {
             return CreateProcedure(startToken, orReplace);
+        }
+
+        if (IsWord("XML") && IsWord("SCHEMA", 1) && IsWord("COLLECTION", 2))
+        {
+            _index += 3;
+            var collection = Identifier();
+            ExpectWord("AS");
+            var xsd = Expression();
+            return new CreateXmlSchemaStmt(collection, xsd, TextFrom(startToken));
+        }
+
+        if (IsWord("PROPERTY") && IsWord("GRAPH", 1))
+        {
+            _index += 2;
+            return PropertyGraph(startToken);
+        }
+
+        if (AcceptWord("PACKAGE"))
+        {
+            return Package(orReplace);
         }
 
         if (AcceptWord("TRIGGER"))
@@ -1314,6 +1517,12 @@ internal sealed class Parser
         if (orReplace)
         {
             throw Error("OR REPLACE applies to VIEW, PROCEDURE and TRIGGER");
+        }
+
+        // Full-text, spatial and vector indexes speed a search up without changing its result.
+        if ((IsWord("FULLTEXT") || IsWord("SPATIAL") || IsWord("VECTOR")) && IsWord("INDEX", 1))
+        {
+            _index++;
         }
 
         var unique = AcceptWord("UNIQUE");
@@ -1327,9 +1536,24 @@ internal sealed class Parser
             throw Error("Expected INDEX after UNIQUE");
         }
 
-        if (IsWord("VIRTUAL") || IsWord("TEMP") || IsWord("TEMPORARY"))
+        if (TempTable() is { } temporary)
+        {
+            return temporary;
+        }
+
+        if (IsWord("VIRTUAL") && IsWord("TABLE", 1) && IsFts5Ahead())
+        {
+            return Fts5Table();
+        }
+
+        if (IsWord("VIRTUAL"))
         {
             throw NotSupported($"CREATE {Peek().Text.ToUpperInvariant()} is not supported.");
+        }
+
+        if ((IsWord("IMMUTABLE") || IsWord("BLOCKCHAIN")) && IsWord("TABLE", 1))
+        {
+            _index++;
         }
 
         if (AcceptWord("SEQUENCE"))
@@ -1338,7 +1562,34 @@ internal sealed class Parser
         }
 
         ExpectWord("TABLE");
-        return CreateTable(AcceptIfNotExists());
+        var ifNotExists = AcceptIfNotExists();
+        if (CreateTableAs(ifNotExists) is { } fromQuery)
+        {
+            return fromQuery;
+        }
+
+        // SQL Server: WITH (LEDGER = ON (APPEND_ONLY = ON)). Oracle: CREATE IMMUTABLE TABLE and CREATE BLOCKCHAIN TABLE.
+        var immutable = IsOracleImmutable(startToken);
+        Statement created = CreateTable(ifNotExists);
+        var ledger = IsWord("WITH") && IsWord("LEDGER", 2);
+        if (ledger)
+        {
+            _index++;
+            SkipParentheses();
+        }
+
+        if (ledger && !AppendOnlyOption(startToken))
+        {
+            throw NotSupported("Only append-only ledger tables are supported.");
+        }
+
+        if (immutable || ledger)
+        {
+            var table = ((CreateTableStmt)created).Definition.Name;
+            created = new BlockStmt([created, new AppendOnlyStmt(table, $"ALTER TABLE {table} ENABLE APPEND_ONLY")]);
+        }
+
+        return _exclusions.Count == 0 ? created : new BlockStmt([created, .. _exclusions]);
     }
 
     /// <summary>The source text from a start position to the last token read.</summary>
@@ -1365,11 +1616,13 @@ internal sealed class Parser
     /// </summary>
     private CreateProcedureStmt CreateProcedure(int startToken, bool orReplace)
     {
-        var name = Identifier();
+        var name = _package + Identifier();
         var parameters = new List<ProcedureParam>();
-        if (AcceptSymbol("("))
+        // The parameter list may be written without parentheses (T-SQL), and then ends at AS.
+        var parenthesised = AcceptSymbol("(");
+        if (parenthesised || Peek().Kind == TokenKind.Parameter)
         {
-            while (!AcceptSymbol(")"))
+            while (parenthesised ? !AcceptSymbol(")") : !IsWord("AS") && !IsWord("IS"))
             {
                 if (Peek().Kind != TokenKind.Parameter && Peek().Kind != TokenKind.Word)
                 {
@@ -1377,49 +1630,38 @@ internal sealed class Parser
                 }
 
                 var parameter = Advance().Text;
-                // Look ahead through this declaration for OUT or OUTPUT, since the type reader consumes those words too.
-                for (var k = 0; Peek(k).Kind != TokenKind.End && !IsSymbol(",", k) && !IsSymbol(")", k) && !IsSymbol("=", k); k++)
+                var output = false;
+                if (parameter.Equals("OUT", StringComparison.OrdinalIgnoreCase) || parameter.Equals("INOUT", StringComparison.OrdinalIgnoreCase)
+                    || parameter.Equals("IN", StringComparison.OrdinalIgnoreCase))
                 {
-                    if (IsWord("OUT", k) || IsWord("OUTPUT", k))
-                    {
-                        throw NotSupported("OUTPUT parameters are not supported.");
-                    }
+                    output = !parameter.Equals("IN", StringComparison.OrdinalIgnoreCase);
+                    parameter = Advance().Text;
                 }
 
+                // Oracle writes the mode after the name: p IN OUT NUMBER.
+                _ = AcceptWord("IN");
+                output |= AcceptWord("OUT");
+
                 var type = TypeName();
+                if (type.EndsWith(" OUTPUT", StringComparison.OrdinalIgnoreCase) || type.EndsWith(" OUT", StringComparison.OrdinalIgnoreCase))
+                {
+                    output = true;
+                    type = type[..type.LastIndexOf(' ')];
+                }
+
                 Expr? defaultValue = null;
                 if (AcceptSymbol("="))
                 {
                     defaultValue = Expression();
                 }
 
-                parameters.Add(new ProcedureParam(parameter, type, defaultValue));
+                output |= AcceptWord("OUTPUT") || AcceptWord("OUT");
+                parameters.Add(new ProcedureParam(parameter, type, defaultValue, output));
                 AcceptSymbol(",");
             }
         }
 
-        ExpectWord("AS");
-        var body = new List<Statement>();
-        if (AcceptWord("BEGIN"))
-        {
-            while (!IsWord("END"))
-            {
-                if (Peek().Kind == TokenKind.End)
-                {
-                    throw Error("Expected END to close the procedure body");
-                }
-
-                body.Add(Statement());
-                AcceptSymbol(";");
-            }
-
-            ExpectWord("END");
-        }
-        else
-        {
-            body.Add(Statement());
-        }
-
+        var body = ProcedureBody(parameters);
         return new CreateProcedureStmt(name, parameters, body, TextFrom(startToken), orReplace);
     }
 
@@ -1430,15 +1672,26 @@ internal sealed class Parser
     private CreateTriggerStmt CreateTrigger(int startToken, bool orReplace)
     {
         var name = Identifier();
-        if (IsWord("INSTEAD"))
+        string? table = null;
+        var sqlServer = AcceptWord("ON");
+        if (sqlServer)
         {
-            throw NotSupported("INSTEAD OF triggers are not supported.");
+            table = Identifier();
         }
 
-        var before = AcceptWord("BEFORE");
-        if (!before)
+        var instead = AcceptWord("INSTEAD");
+        var before = false;
+        if (instead)
         {
-            ExpectWord("AFTER");
+            ExpectWord("OF");
+        }
+        else if (!(sqlServer && AcceptWord("FOR")))
+        {
+            before = AcceptWord("BEFORE");
+            if (!before)
+            {
+                ExpectWord("AFTER");
+            }
         }
 
         var events = new List<string>();
@@ -1453,14 +1706,26 @@ internal sealed class Parser
             _index++;
             events.Add(word);
         }
-        while (AcceptWord("OR"));
+        while (AcceptWord("OR") || (sqlServer && AcceptSymbol(",")));
 
-        ExpectWord("ON");
-        var table = Identifier();
-        if (AcceptWord("FOR"))
+        var perStatement = sqlServer;
+        if (sqlServer)
         {
-            ExpectWord("EACH");
-            ExpectWord("ROW");
+            ExpectWord("AS");
+        }
+        else
+        {
+            ExpectWord("ON");
+            table = Identifier();
+            if (AcceptWord("FOR"))
+            {
+                ExpectWord("EACH");
+                perStatement = AcceptWord("STATEMENT");
+                if (!perStatement)
+                {
+                    ExpectWord("ROW");
+                }
+            }
         }
 
         string? condition = null;
@@ -1474,7 +1739,16 @@ internal sealed class Parser
         }
 
         var body = new List<string>();
-        if (AcceptWord("BEGIN"))
+        if (IsWord("EXECUTE"))
+        {
+            var start = Peek().Start;
+            _index++;
+            _ = AcceptWord("FUNCTION") || AcceptWord("PROCEDURE");
+            Identifier();
+            SkipParenthesized();
+            body.Add(TextFrom(start));
+        }
+        else if (AcceptWord("BEGIN"))
         {
             while (!IsWord("END"))
             {
@@ -1498,21 +1772,40 @@ internal sealed class Parser
             body.Add(TextFrom(start));
         }
 
-        var definition = new TriggerDef(name, table, before, events, condition, body, _compatibility, TextFrom(startToken), 0);
+        var definition = new TriggerDef(name, table!, before, events, condition, body, _compatibility, TextFrom(startToken), 0)
+        {
+            Instead = instead,
+            PerStatement = perStatement,
+        };
         return new CreateTriggerStmt(definition, orReplace);
     }
 
     /// <summary>EXEC name [@p = value | value, ...] or CALL name(value, ...), with the keyword already read.</summary>
-    private ExecStmt Exec()
+    private ExecStmt Exec(bool keyword = true)
     {
-        Advance();
+        if (keyword)
+        {
+            Advance();
+        }
+
         var name = Identifier();
+        while (AcceptSymbol("."))
+        {
+            name += "." + Identifier();
+        }
+
         var args = new List<(string? Name, Expr Value)>();
+        var outputs = new HashSet<int>();
         if (AcceptSymbol("("))
         {
             while (!AcceptSymbol(")"))
             {
                 args.Add(Argument());
+                if (AcceptWord("OUTPUT") || AcceptWord("OUT"))
+                {
+                    outputs.Add(args.Count - 1);
+                }
+
                 AcceptSymbol(",");
             }
         }
@@ -1521,11 +1814,15 @@ internal sealed class Parser
             do
             {
                 args.Add(Argument());
+                if (AcceptWord("OUTPUT") || AcceptWord("OUT"))
+                {
+                    outputs.Add(args.Count - 1);
+                }
             }
             while (AcceptSymbol(","));
         }
 
-        return new ExecStmt(name, args);
+        return new ExecStmt(name, args, outputs);
     }
 
     private (string? Name, Expr Value) Argument()
@@ -1544,8 +1841,11 @@ internal sealed class Parser
     private CreateSequenceStmt CreateSequence(bool ifNotExists)
     {
         var name = Identifier();
-        long start = 1;
+        long? start = null;
         long increment = 1;
+        long? minimum = null;
+        long? maximum = null;
+        var cycle = false;
         while (true)
         {
             if (AcceptWord("START"))
@@ -1562,12 +1862,28 @@ internal sealed class Parser
             {
                 SignedInteger();
             }
-            else if (AcceptWord("NOCACHE"))
+            else if (AcceptWord("NOCACHE") || AcceptWord("NOCYCLE") || AcceptWord("NOMINVALUE") || AcceptWord("NOMAXVALUE") || AcceptWord("ORDER") || AcceptWord("NOORDER"))
             {
             }
-            else if (IsWord("MINVALUE") || IsWord("MAXVALUE") || IsWord("CYCLE") || IsWord("NO"))
+            else if (AcceptWord("MINVALUE"))
             {
-                throw NotSupported("Sequence bounds and CYCLE are not supported.");
+                minimum = SignedInteger();
+            }
+            else if (AcceptWord("MAXVALUE"))
+            {
+                maximum = SignedInteger();
+            }
+            else if (AcceptWord("CYCLE"))
+            {
+                cycle = true;
+            }
+            else if (AcceptWord("NO"))
+            {
+                _index++;
+            }
+            else if (AcceptWord("AS"))
+            {
+                TypeName();
             }
             else
             {
@@ -1575,7 +1891,9 @@ internal sealed class Parser
             }
         }
 
-        return new CreateSequenceStmt(name, start, increment, ifNotExists);
+        // A descending sequence starts at its maximum; an ascending one at its minimum, else 1.
+        var first = start ?? (increment < 0 ? maximum ?? -1 : minimum ?? 1);
+        return new CreateSequenceStmt(name, first, increment, ifNotExists, minimum, maximum, cycle);
     }
 
     private long SignedInteger()
@@ -1607,13 +1925,9 @@ internal sealed class Parser
             ExpectWord("IDENTITY");
         }
 
-        if (IsWord("CASCADE"))
-        {
-            throw NotSupported("TRUNCATE ... CASCADE is not supported.");
-        }
-
+        var cascade = AcceptWord("CASCADE");
         AcceptWord("RESTRICT");
-        return new TruncateStmt(table, restart);
+        return new TruncateStmt(table, restart, cascade);
     }
 
     private static RelationalInMemoryException NotSupported(string message) =>
@@ -1644,7 +1958,7 @@ internal sealed class Parser
         return true;
     }
 
-    private CreateIndexStmt CreateIndex(bool unique)
+    private Statement CreateIndex(bool unique)
     {
         // PostgreSQL: CREATE INDEX CONCURRENTLY name ... Building without locking changes nothing in this engine.
         AcceptWord("CONCURRENTLY");
@@ -1655,6 +1969,11 @@ internal sealed class Parser
 
         // PostgreSQL puts the method before the columns, MySQL after them. Both are accepted; the engine has one structure.
         AcceptIndexMethod();
+        if (IsExpressionIndex())
+        {
+            return ExpressionIndex(name, table, unique, ifNotExists);
+        }
+
         var columns = IndexColumnList(out var descending);
         AcceptIndexMethod();
         string[]? include = null;
@@ -1726,6 +2045,12 @@ internal sealed class Parser
         do
         {
             names.Add(Identifier());
+            // PostgreSQL's operator class, such as vector_cosine_ops or gin_trgm_ops, changes how an index searches only.
+            if (Peek().Kind == TokenKind.Word && Peek().Text.EndsWith("_ops", StringComparison.OrdinalIgnoreCase))
+            {
+                _index++;
+            }
+
             flags.Add(AcceptWord("DESC"));
             if (!flags[^1])
             {
@@ -1756,6 +2081,9 @@ internal sealed class Parser
 
         /// <summary>The columns of a PERIOD FOR SYSTEM_TIME clause, in the order written, or null when there is none.</summary>
         public string[]? Period { get; set; }
+
+        /// <summary>The application-time periods, by name.</summary>
+        public Dictionary<string, string[]> Periods { get; } = new(StringComparer.OrdinalIgnoreCase);
     }
 
     private CreateTableStmt CreateTable(bool ifNotExists)
@@ -1774,7 +2102,10 @@ internal sealed class Parser
             if (AcceptWord("PRIMARY"))
             {
                 ExpectWord("KEY");
-                SetPrimaryKey(parts, IdentifierList());
+                if (!TemporalKey(parts, constraintName))
+                {
+                    SetPrimaryKey(parts, IdentifierList());
+                }
             }
             else if (AcceptWord("FOREIGN"))
             {
@@ -1782,13 +2113,26 @@ internal sealed class Parser
                 var fkColumns = IdentifierList();
                 ExpectWord("REFERENCES");
                 var foreignKey = References(fkColumns);
+                if (_notEnforced)
+                {
+                    continue;
+                }
+
                 parts.ForeignKeys.Add(constraintName is null ? foreignKey : foreignKey with { Name = constraintName });
             }
             else if (AcceptWord("UNIQUE"))
             {
                 // MySQL: UNIQUE [KEY | INDEX] [name] (columns). A name after the keyword is the index name.
                 var keyName = AcceptIndexKeyword() ? OptionalIndexName() : null;
-                parts.Indexes.Add(new IndexDef(constraintName ?? keyName ?? UniqueName(parts), IdentifierList(), true, null));
+                if (!TemporalKey(parts, constraintName ?? keyName))
+                {
+                    parts.Indexes.Add(new IndexDef(constraintName ?? keyName ?? UniqueName(parts), IdentifierList(), true, null));
+                }
+            }
+            else if ((IsWord("FULLTEXT") || IsWord("SPATIAL") || IsWord("VECTOR")) && (IsWord("KEY", 1) || IsWord("INDEX", 1)))
+            {
+                _index += 2;
+                parts.Indexes.Add(KeyedIndex(parts.Name, unique: false));
             }
             else if (AcceptIndexKeyword())
             {
@@ -1798,12 +2142,23 @@ internal sealed class Parser
             else if (IsWord("PERIOD") && IsWord("FOR", 1))
             {
                 _index += 2;
-                ExpectWord("SYSTEM_TIME");
-                parts.Period = IdentifierList();
+                var period = Identifier();
+                if (period.Equals("SYSTEM_TIME", StringComparison.OrdinalIgnoreCase))
+                {
+                    parts.Period = IdentifierList();
+                }
+                else
+                {
+                    parts.Periods[period] = IdentifierList();
+                }
             }
             else if (AcceptWord("CHECK"))
             {
                 AddCheck(parts, constraintName);
+            }
+            else if (IsWord("EXCLUDE"))
+            {
+                _exclusions.Add(Exclusion(constraintName ?? $"{parts.Name}_excl{_exclusions.Count + 1}", parts.Name, constraintStart: _index));
             }
             else if (constraintName is not null)
             {
@@ -1829,6 +2184,7 @@ internal sealed class Parser
         }
 
         var versioning = SystemVersioningClause(parts);
+        SkipTableOptions();
         var definition = new TableDef(parts.Name, parts.Columns, parts.PrimaryKey, parts.ForeignKeys, parts.Checks, parts.Indexes)
         {
             Versioning = versioning,
@@ -1889,17 +2245,59 @@ internal sealed class Parser
     private void ColumnDefinition(TableParts parts)
     {
         var name = Identifier();
-        var typeText = TypeName();
+        IReadOnlyList<string>? labels = null;
+        if (IsWord("ENUM") && IsSymbol("(", 1))
+        {
+            _index += 2;
+            var list = new List<string>();
+            do
+            {
+                var token = Advance();
+                list.Add("'" + token.Text.Replace("'", "''", StringComparison.Ordinal) + "'");
+            }
+            while (AcceptSymbol(","));
+            ExpectSymbol(")");
+            labels = list;
+        }
+
+        var typeText = labels is null ? TypeName() : "varchar(255)";
+        if (_xmlCollection is { } collection)
+        {
+            _xmlCollection = null;
+            var call = new Call("XML_VALID", [new ColumnRef(null, name), new Literal(collection)], false, false);
+            parts.Checks.Add(new CheckDef($"CK_{name}_{collection}", $"XML_VALID({name}, '{collection}')") { Expression = call });
+        }
+        var userType = typeText.Length > 0 && !StoreTypes.IsKnown(typeText) || typeText.Length > 0 && _userTypes?.Invoke(typeText) is not null
+            ? _userTypes?.Invoke(typeText)
+            : null;
+        if (userType is not null)
+        {
+            typeText = userType.BaseType;
+        }
+
         if (!StoreTypes.IsKnown(typeText))
         {
             throw NotSupported($"Column type '{typeText}' is not supported.");
         }
 
-        var notNull = false;
+        if (userType?.CheckSql is { } domainCheck)
+        {
+            var sqlText = System.Text.RegularExpressions.Regex.Replace(domainCheck, @"\bVALUE\b(?=(?:[^']*'[^']*')*[^']*$)", name, System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            parts.Checks.Add(new CheckDef($"{parts.Name}_{name}_check", sqlText) { Expression = ParseExpression(sqlText, _compatibility) });
+        }
+
+        if (labels is not null)
+        {
+            var condition = $"{name} IN ({string.Join(", ", labels)})";
+            parts.Checks.Add(new CheckDef($"{parts.Name}_{name}_check", condition) { Expression = ParseExpression(condition, _compatibility) });
+        }
+
+        Expr? onUpdate = null;
+        var notNull = userType?.NotNull ?? false;
         var autoincrement = false;
         var isPrimaryKey = false;
-        Expr? defaultExpr = null;
-        string? defaultSql = null;
+        Expr? defaultExpr = userType?.DefaultSql is { } domainDefault ? ParseExpression(domainDefault, _compatibility) : null;
+        string? defaultSql = userType?.DefaultSql;
         string? collation = null;
         Expr? generated = null;
         string? generatedSql = null;
@@ -1994,11 +2392,20 @@ internal sealed class Parser
             }
             else if (AcceptWord("REFERENCES"))
             {
-                parts.ForeignKeys.Add(References([name]));
+                var reference = References([name]);
+                if (!_notEnforced)
+                {
+                    parts.ForeignKeys.Add(reference);
+                }
             }
             else if (AcceptWord("COLLATE"))
             {
                 collation = Identifier();
+            }
+            else if (IsWord("ON") && IsWord("UPDATE", 1))
+            {
+                _index += 2;
+                onUpdate = Primary();
             }
             else if (AcceptWord("DEFAULT"))
             {
@@ -2060,7 +2467,7 @@ internal sealed class Parser
 
         parts.Columns.Add(new ColumnDef(name, affinity, notNull, autoincrement, typeText, StoreTypes.MaxLengthOf(typeText))
         {
-            Default = defaultExpr,
+            OnUpdate = onUpdate, Default = defaultExpr,
             DefaultSql = defaultSql,
             Collation = collation,
             Generated = generated,
@@ -2094,8 +2501,20 @@ internal sealed class Parser
     /// optional argument list. The result is the type as written, with the arguments in one form: nvarchar(max).
     /// An empty string means the column has no type.
     /// </summary>
+    private string? _xmlCollection;
+
     private string TypeName()
     {
+        // XML(collection) and XML(DOCUMENT collection) name the schema collection that values are validated against.
+        if (IsWord("XML") && IsSymbol("(", 1))
+        {
+            _index += 2;
+            _ = AcceptWord("DOCUMENT") || AcceptWord("CONTENT");
+            _xmlCollection = Identifier();
+            ExpectSymbol(")");
+            return "XML";
+        }
+
         var words = new List<string>();
         while (Peek().Kind == TokenKind.Word && !IsColumnConstraintWord())
         {
@@ -2155,7 +2574,7 @@ internal sealed class Parser
         || IsWord("UNIQUE") || IsWord("REFERENCES") || IsWord("DEFAULT") || IsWord("IDENTITY")
         || IsWord("AUTO_INCREMENT") || IsWord("AUTOINCREMENT") || IsWord("GENERATED") || IsWord("COLLATE") || IsWord("AS")
         // PATH starts a JSON_TABLE column's path, after its type.
-        || IsWord("PATH");
+        || IsWord("PATH") || (IsWord("ON") && IsWord("UPDATE", 1));
 
     /// <summary>Skips a parenthesised option list, if one follows.</summary>
     private void SkipParenthesized()
@@ -2202,11 +2621,15 @@ internal sealed class Parser
     /// REFERENCES principal [(columns)] [ON DELETE action] [ON UPDATE action], after the referencing columns.
     /// Without a column list the foreign key refers to the principal's primary key; the executor resolves it.
     /// </summary>
+    private bool _notEnforced;
+
     private ForeignKeyDef References(string[] columns)
     {
         var principal = Identifier();
         var principalColumns = IsSymbol("(") ? IdentifierList() : Array.Empty<string>();
-        return new ForeignKeyDef(columns, principal, principalColumns, ForeignKeyAction());
+        _notEnforced = false;
+        var (onDelete, onUpdate, deferred) = ForeignKeyAction();
+        return new ForeignKeyDef(columns, principal, principalColumns, onDelete) { OnUpdate = onUpdate, Deferred = deferred };
     }
 
     private void AddCheck(TableParts parts, string? name)
@@ -2216,6 +2639,17 @@ internal sealed class Parser
         var expr = Expression();
         var sql = SourceSince(start).TrimEnd();
         ExpectSymbol(")");
+        if (IsWord("NOT") && IsWord("ENFORCED", 1))
+        {
+            // The constraint keeps its name, so it can be dropped, but lets every row through.
+            _index += 2;
+            (sql, expr) = ("1 = 1", new BinaryOp("=", new Literal(1L), new Literal(1L)));
+        }
+        else
+        {
+            _ = AcceptWord("ENFORCED");
+        }
+
         parts.Checks.Add(new CheckDef(name ?? $"CK_{parts.Checks.Count}", sql) { Expression = expr });
     }
 
@@ -2253,27 +2687,58 @@ internal sealed class Parser
         return builder.ToString();
     }
 
-    private ReferentialAction ForeignKeyAction()
+    private (ReferentialAction OnDelete, ReferentialAction OnUpdate, bool Deferred) ForeignKeyAction()
     {
-        var action = ReferentialAction.NoAction;
-        while (AcceptWord("ON"))
+        var onDelete = ReferentialAction.NoAction;
+        var onUpdate = ReferentialAction.NoAction;
+        var deferred = false;
+        while (true)
         {
-            var kind = Advance().Text.ToUpperInvariant();
-            if (kind == "DELETE")
+            if (AcceptWord("ON"))
             {
-                action = ReadAction();
+                var kind = Advance().Text.ToUpperInvariant();
+                if (kind == "DELETE")
+                {
+                    onDelete = ReadAction();
+                }
+                else if (kind == "UPDATE")
+                {
+                    onUpdate = ReadAction();
+                }
+                else
+                {
+                    throw Error("Expected DELETE or UPDATE after ON");
+                }
             }
-            else if (kind == "UPDATE")
+            else if (AcceptWord("MATCH"))
             {
-                ReadAction();
+                _index++;
+            }
+            else if (IsWord("NOT") && IsWord("ENFORCED", 1))
+            {
+                _index += 2;
+                _notEnforced = true;
+            }
+            else if (IsWord("NOT") && (IsWord("DEFERRABLE", 1) || IsWord("VALID", 1)))
+            {
+                _index += 2;
+            }
+            else if (AcceptWord("DEFERRABLE") || AcceptWord("ENFORCED"))
+            {
+            }
+            else if (AcceptWord("INITIALLY"))
+            {
+                deferred = AcceptWord("DEFERRED");
+                if (!deferred)
+                {
+                    ExpectWord("IMMEDIATE");
+                }
             }
             else
             {
-                throw Error("Expected DELETE or UPDATE after ON");
+                return (onDelete, onUpdate, deferred);
             }
         }
-
-        return action;
     }
 
     private ReferentialAction ReadAction()
@@ -2295,7 +2760,8 @@ internal sealed class Parser
                 return ReferentialAction.SetNull;
             }
 
-            throw Error("Only SET NULL is supported");
+            ExpectWord("DEFAULT");
+            return ReferentialAction.SetDefault;
         }
 
         if (AcceptWord("NO"))
@@ -2373,6 +2839,30 @@ internal sealed class Parser
     private Statement Alter()
     {
         ExpectWord("ALTER");
+        if (AcceptWord("SEQUENCE"))
+        {
+            var sequence = Identifier();
+            long? restart = null;
+            long? increment = null;
+            while (true)
+            {
+                if (AcceptWord("RESTART"))
+                {
+                    AcceptWord("WITH");
+                    restart = Peek().Kind == TokenKind.Number || IsSymbol("-") ? SignedInteger() : 1;
+                }
+                else if (AcceptWord("INCREMENT"))
+                {
+                    AcceptWord("BY");
+                    increment = SignedInteger();
+                }
+                else
+                {
+                    return new AlterSequenceStmt(sequence, restart, increment);
+                }
+            }
+        }
+
         if (AcceptWord("INDEX"))
         {
             // PostgreSQL and Oracle form: ALTER INDEX name RENAME TO new_name.
@@ -2406,7 +2896,7 @@ internal sealed class Parser
                 return;
             }
 
-            if (IsWord("PRIMARY") || IsWord("FOREIGN") || IsWord("UNIQUE") || IsWord("CHECK"))
+            if (IsWord("PRIMARY") || IsWord("FOREIGN") || IsWord("UNIQUE") || IsWord("CHECK") || IsWord("EXCLUDE"))
             {
                 actions.Add(ConstraintAction(table, null));
                 return;
@@ -2437,7 +2927,12 @@ internal sealed class Parser
 
         if (AcceptWord("DROP"))
         {
-            if (AcceptWord("CONSTRAINT"))
+            if (IsWord("PRIMARY") && IsWord("KEY", 1))
+            {
+                _index += 2;
+                actions.Add(new DropPrimaryKeyAction());
+            }
+            else if (AcceptWord("CONSTRAINT"))
             {
                 var ifConstraintExists = AcceptIfExists();
                 actions.Add(new DropConstraintAction(Identifier(), ifConstraintExists));
@@ -2587,6 +3082,11 @@ internal sealed class Parser
     /// <summary>The constraint of ADD [CONSTRAINT name] ..., after the optional name.</summary>
     private AlterAction ConstraintAction(string table, string? name)
     {
+        if (IsWord("EXCLUDE"))
+        {
+            return new AddExclusionAction(Exclusion(name ?? $"{table}_excl", table, _index));
+        }
+
         if (AcceptWord("PRIMARY"))
         {
             ExpectWord("KEY");
@@ -2646,6 +3146,11 @@ internal sealed class Parser
             // MySQL and PostgreSQL name the table too: DROP TRIGGER name ON table.
             var triggerTable = AcceptWord("ON") ? Identifier() : null;
             return new DropTriggerStmt(triggerName, triggerTable, ifTriggerExists);
+        }
+
+        if (AcceptWord("TEMPORARY"))
+        {
+            // MySQL: DROP TEMPORARY TABLE drops an ordinary table name here too.
         }
 
         if (AcceptWord("INDEX"))
@@ -2778,6 +3283,16 @@ internal sealed class Parser
             if (AcceptWord("IN"))
             {
                 left = InTail(left, negatedForm);
+                continue;
+            }
+
+            // SQLite's FTS5: table MATCH 'query' searches every column of the virtual table.
+            if (left is ColumnRef matched && IsWord("MATCH") && _find?.Invoke("fts:" + matched.Column) is FtsDef fts)
+            {
+                _index++;
+                var text = new Call("CONCAT_WS", [new Literal(" "), .. fts.Columns.Select(c => (Expr)new ColumnRef(null, c))], false, false);
+                Expr found = new Call("CONTAINS", [text, Other()], false, false);
+                left = negatedForm ? new UnaryOp("NOT", found) : found;
                 continue;
             }
 
@@ -2935,23 +3450,34 @@ internal sealed class Parser
         }
 
         ExpectSymbol(")");
+        if (operand is RowExpr row && items.Count > 0 && items.All(i => i is RowExpr other && other.Items.Count == row.Items.Count))
+        {
+            var any = items
+                .Select(i => row.Items.Zip(((RowExpr)i).Items, (l, r) => (Expr)new BinaryOp("=", l, r)).Aggregate((l, r) => new BinaryOp("AND", l, r)))
+                .Aggregate((l, r) => new BinaryOp("OR", l, r));
+            return negated ? new UnaryOp("NOT", any) : any;
+        }
+
         return new InExpr(operand, items, null, negated);
     }
 
     /// <summary>The operators that bind between comparisons and +/-: concatenation, bitwise, array and JSON operators.</summary>
     private static readonly HashSet<string> OtherOperators =
     [
-        "||", "|", "&", "^", "#", "<<", ">>", "&&", "->", "->>", "#>", "#>>", "@>", "<@", "?", "?|", "?&",
+        "||", "|", "&", "^", "#", "<<", ">>", "&&", "->", "->>", "#>", "#>>", "@>", "<@", "?", "?|", "?&", "@@",
     ];
 
     /// <summary>Concatenation and bitwise operators: looser than + and -, tighter than comparisons (PostgreSQL order).</summary>
     private Expr Other()
     {
         var left = Additive();
-        while (Peek().Kind == TokenKind.Symbol && OtherOperators.Contains(Peek().Text))
+        while (Peek().Kind == TokenKind.Symbol && (OtherOperators.Contains(Peek().Text) || Peek().Text is "<->" or "<#>" || IsCosineOperator()))
         {
             var op = Advance().Text;
-            left = new BinaryOp(op, left, Additive());
+            // pgvector's distance operators.
+            var metric = op switch { "<->" => "EUCLIDEAN", "<#>" => "DOT", "<=>" => "COSINE", _ => null };
+            left = op == "@@" ? new Call("TS_MATCH", [left, Additive()], false, false)
+                : metric is null ? new BinaryOp(op, left, Additive()) : new Call("VEC_DISTANCE_" + metric, [left, Additive()], false, false);
         }
 
         return left;
@@ -2963,7 +3489,10 @@ internal sealed class Parser
         while (IsSymbol("+") || IsSymbol("-"))
         {
             var op = Advance().Text;
-            left = new BinaryOp(op, left, Multiplicative());
+            var right = Multiplicative();
+            left = right is IntervalExpr later ? Shift(left, later, op == "-" ? -1 : 1)
+                : left is IntervalExpr earlier && op == "+" ? Shift(right, earlier, 1)
+                : new BinaryOp(op, left, right);
         }
 
         return left;
@@ -2984,6 +3513,11 @@ internal sealed class Parser
 
     private Expr Unary()
     {
+        if (_inConnectBy && AcceptWord("PRIOR"))
+        {
+            return Unary() is ColumnRef prior ? new ColumnRef(null, "#prior." + prior.Column) : throw Error("PRIOR applies to a column");
+        }
+
         if (AcceptSymbol("-"))
         {
             return new UnaryOp("-", Unary());
@@ -3013,7 +3547,12 @@ internal sealed class Parser
         var expr = Primary();
         while (true)
         {
-            if (AcceptSymbol("::"))
+            if (IsWord("AT") && IsWord("TIME", 1) && IsWord("ZONE", 2))
+            {
+                _index += 3;
+                expr = new Call("AT_TIME_ZONE", [expr, Primary()], false, false);
+            }
+            else if (AcceptSymbol("::"))
             {
                 expr = new CastExpr(expr, TypeName());
             }
@@ -3120,6 +3659,11 @@ internal sealed class Parser
 
     private Expr WordPrimary()
     {
+        if (KeywordCall() is { } special)
+        {
+            return special;
+        }
+
         var word = Peek().Text.ToUpperInvariant();
         switch (word)
         {
@@ -3184,6 +3728,24 @@ internal sealed class Parser
                 return new Call("EXTRACT", [new Literal(field), source], false, false);
             }
 
+            // Typed literals: DATE '2024-01-31', TIME '10:00' and TIMESTAMP '2024-01-31 10:00:00'.
+            case "DATE" or "TIME" or "TIMESTAMP" when Peek(1).Kind == TokenKind.String:
+                _index++;
+                return new Literal(Advance().Value);
+
+            case "TRY_CAST" when IsSymbol("(", 1):
+            {
+                _index += 2;
+                var tried = Expression();
+                ExpectWord("AS");
+                var triedType = TypeName();
+                ExpectSymbol(")");
+                return new CastExpr(tried, triedType, Try: true);
+            }
+
+            case "CONVERT" or "TRY_CONVERT" when IsSymbol("(", 1):
+                return ConvertCall(word);
+
             case "CAST":
                 _index++;
                 ExpectSymbol("(");
@@ -3195,53 +3757,6 @@ internal sealed class Parser
         }
 
         return ColumnOrCall();
-    }
-
-    /// <summary>OVER ( [PARTITION BY ...] [ORDER BY ...] [ROWS|RANGE frame] ). A named window is not supported.</summary>
-    private Expr WindowOver(Call call)
-    {
-        if (!IsSymbol("("))
-        {
-            throw NotSupported("Named windows (OVER name) are not supported; write the window in OVER (...).");
-        }
-
-        ExpectSymbol("(");
-        var partition = new List<Expr>();
-        if (AcceptWord("PARTITION"))
-        {
-            ExpectWord("BY");
-            partition.Add(Expression());
-            while (AcceptSymbol(","))
-            {
-                partition.Add(Expression());
-            }
-        }
-
-        var order = new List<OrderItem>();
-        if (AcceptWord("ORDER"))
-        {
-            ExpectWord("BY");
-            order = OrderItems();
-        }
-
-        WindowFrame? frame = null;
-        if (IsWord("ROWS") || IsWord("RANGE"))
-        {
-            var rows = Advance().Text.Equals("ROWS", StringComparison.OrdinalIgnoreCase);
-            if (AcceptWord("BETWEEN"))
-            {
-                var start = FrameBound(start: true);
-                ExpectWord("AND");
-                frame = new WindowFrame(rows, start, FrameBound(start: false));
-            }
-            else
-            {
-                frame = new WindowFrame(rows, FrameBound(start: true), new WindowFrameBound("CURRENT", null));
-            }
-        }
-
-        ExpectSymbol(")");
-        return new WindowCall(call, partition, order, frame);
     }
 
     /// <summary>One frame bound: UNBOUNDED PRECEDING or FOLLOWING, CURRENT ROW, or an offset with PRECEDING or FOLLOWING.</summary>
@@ -3288,6 +3803,27 @@ internal sealed class Parser
         var name = _duplicateKeyUpdate && IsWord("VALUES") && IsSymbol("(", 1) ? Advance().Text
             : (IsWord("LEFT") || IsWord("RIGHT") || (IsSqliteSyntax && (IsWord("LIKE") || IsWord("GLOB")))) && IsSymbol("(", 1) ? Advance().Text
             : Identifier();
+        // schema.function(...) and package.function(...). The XML methods keep their column, so they are left alone.
+        if (IsSymbol(".") && IsSymbol("(", 2) && !_records.Contains(name)
+            && !(IsWord("value", 1) || IsWord("query", 1) || IsWord("exist", 1) || IsWord("nodes", 1) || IsWord("modify", 1)) && !_collections.Contains(name))
+        {
+            _index++;
+            var member = Identifier();
+            name = name.ToUpperInvariant() is "DBO" or "PUBLIC" or "PG_CATALOG" or "SYS" ? member : name + "." + member;
+        }
+
+        if (_collectionTypes.Contains(name) && AcceptSymbol("("))
+        {
+            var items = IsSymbol(")") ? [] : ExpressionList();
+            ExpectSymbol(")");
+            return new Call("COLLECTION_NEW", items, false, false);
+        }
+
+        if (VariableReference(name) is { } variable)
+        {
+            return variable;
+        }
+
         if (AcceptSymbol("("))
         {
             if (XmlKeywordFunctions.Contains(name.ToUpperInvariant()))
@@ -3305,11 +3841,25 @@ internal sealed class Parser
             var args = new List<Expr>();
             if (!IsSymbol(")"))
             {
-                args.Add(Expression());
-                while (AcceptSymbol(","))
+                if (IsKeyValueFunction(name))
+                {
+                    args = KeyValueArguments();
+                }
+                else
                 {
                     args.Add(Expression());
+                    while (AcceptSymbol(","))
+                    {
+                        args.Add(Expression());
+                    }
                 }
+            }
+
+            // STRING_AGG(x, ',' ORDER BY y) and ARRAY_AGG(x ORDER BY y), the PostgreSQL forms of WITHIN GROUP.
+            var inner = IsWord("ORDER") && IsWord("BY", 1) && Evaluator.IsAggregateName(name) ? InnerOrder() : null;
+            if (AcceptWord("SEPARATOR"))
+            {
+                args.Add(Expression());
             }
 
             ExpectSymbol(")");
@@ -3324,7 +3874,7 @@ internal sealed class Parser
                 args[0] = new Literal(part.Column);
             }
 
-            return FinishCall(new Call(name, args, distinct, Star: false));
+            return FinishCall(new Call(name, args, distinct, Star: false, WithinGroup: inner));
         }
 
         if (IsXmlMethod())
@@ -3473,11 +4023,6 @@ internal sealed class Parser
         if (!AcceptWord("OVER"))
         {
             return call;
-        }
-
-        if (call.Filter is not null || call.WithinGroup is not null)
-        {
-            throw NotSupported("FILTER and WITHIN GROUP are not supported with OVER.");
         }
 
         return WindowOver(call);

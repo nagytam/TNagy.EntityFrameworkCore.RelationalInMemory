@@ -47,16 +47,24 @@ internal sealed record Call(
 internal sealed record WindowFrameBound(string Kind, Expr? Offset);
 
 /// <summary>A window frame: ROWS or RANGE between two bounds.</summary>
-internal sealed record WindowFrame(bool Rows, WindowFrameBound Start, WindowFrameBound End);
+internal sealed record WindowFrame(bool Rows, WindowFrameBound Start, WindowFrameBound End)
+{
+    /// <summary>EXCLUDE CURRENT ROW, GROUP or TIES; null excludes nothing.</summary>
+    public string? Exclude { get; init; }
+}
 
 /// <summary>
 /// A function call with an OVER clause. Compared by reference: each occurrence in the query is computed once per query.
 /// A null <see cref="Frame"/> is the default frame.
 /// </summary>
-internal sealed record WindowCall(Call Function, IReadOnlyList<Expr> PartitionBy, IReadOnlyList<OrderItem> OrderBy, WindowFrame? Frame) : Expr;
+internal sealed record WindowCall(Call Function, IReadOnlyList<Expr> PartitionBy, IReadOnlyList<OrderItem> OrderBy, WindowFrame? Frame) : Expr
+{
+    /// <summary>Settable so that a named window (OVER w) can be filled in once its WINDOW clause has been read.</summary>
+    public WindowFrame? Frame { get; set; } = Frame;
+}
 
 /// <summary>CAST(x AS type).</summary>
-internal sealed record CastExpr(Expr Operand, string TypeName) : Expr;
+internal sealed record CastExpr(Expr Operand, string TypeName, bool Try = false) : Expr;
 
 /// <summary>EXISTS (subquery).</summary>
 internal sealed record Exists(QueryStmt Select, bool Negated) : Expr;
@@ -89,7 +97,26 @@ internal abstract record Statement;
 internal abstract record QueryStmt : Statement;
 
 /// <summary>One item of a select list or RETURNING list. <see cref="Star"/> with a null table means *.</summary>
-internal sealed record SelectItem(Expr? Expr, string? Alias, bool Star, string? StarTable, string? Source = null);
+internal sealed record SelectItem(Expr? Expr, string? Alias, bool Star, string? StarTable, string? Source = null)
+{
+    /// <summary>The columns * leaves out, from * EXCLUDE (...).</summary>
+    public IReadOnlyList<string>? Except { get; init; }
+}
+
+/// <summary>Oracle's START WITH and CONNECT BY. A PRIOR column is a reference named "#prior." followed by the column.</summary>
+internal sealed record Hierarchy(Expr? StartWith, Expr ConnectBy, bool NoCycle, IReadOnlyList<OrderItem> Siblings);
+
+/// <summary>A write used as a query: a writable common table expression, or Db2's FINAL TABLE.</summary>
+internal sealed record WriteQuery(Statement Write) : QueryStmt;
+
+internal sealed record TryStmt(IReadOnlyList<Statement> Try, IReadOnlyList<Statement> Catch) : Statement
+{
+    /// <summary>PL exception handlers by condition name. When there are any, an error no handler names is raised again.</summary>
+    public IReadOnlyList<(IReadOnlyList<string> Conditions, IReadOnlyList<Statement> Body)>? Handlers { get; init; }
+}
+
+/// <summary>ORDER BY and LIMIT of an UPDATE or DELETE, which choose the rows it changes.</summary>
+internal sealed record RowLimit(IReadOnlyList<OrderItem> OrderBy, Expr Count);
 
 /// <summary>A table, a common table expression or a subquery in FROM or JOIN.</summary>
 internal sealed record FromSource(
@@ -99,7 +126,25 @@ internal sealed record FromSource(
     bool Lateral = false,
     JsonTableSpec? JsonTable = null,
     TemporalSpec? SystemTime = null,
-    VectorSearchSpec? VectorSearch = null);
+    VectorSearchSpec? VectorSearch = null,
+    Call? Function = null,
+    IReadOnlyList<string>? ColumnAliases = null,
+    SampleSpec? Sample = null,
+    PivotSpec? Pivot = null,
+    UnpivotSpec? Unpivot = null)
+{
+    /// <summary>A table function's WITH ORDINALITY column.</summary>
+    public bool Ordinality { get; init; }
+}
+
+/// <summary>TABLESAMPLE or SAMPLE: the percentage of rows (or the number, when <see cref="Rows"/>) to keep, with an optional seed.</summary>
+internal sealed record SampleSpec(Expr Amount, bool Rows, Expr? Seed);
+
+/// <summary>source PIVOT (aggregate FOR column IN (values)): one column per value.</summary>
+internal sealed record PivotSpec(FromSource Input, Call Aggregate, string ForColumn, IReadOnlyList<(Expr Value, string Name)> Values);
+
+/// <summary>source UNPIVOT (value FOR name IN (columns)): one row per non-NULL column value.</summary>
+internal sealed record UnpivotSpec(FromSource Input, string ValueColumn, string NameColumn, IReadOnlyList<string> Columns, bool IncludeNulls);
 
 /// <summary>
 /// VECTOR_SEARCH(TABLE = table AS alias, COLUMN = column, SIMILAR_TO = vector, METRIC = metric, TOP_N = n): the n rows
@@ -151,7 +196,21 @@ internal sealed record SelectStmt(
     // FETCH FIRST n ROWS WITH TIES: the rows that tie the last row of the limit are kept too.
     bool WithTies = false,
     // FOR UPDATE, FOR SHARE, with NOWAIT or SKIP LOCKED: "UPDATE", "SHARE", and the wait mode as a suffix ("" , " NOWAIT", " SKIP LOCKED").
-    string? Locking = null) : QueryStmt;
+    string? Locking = null,
+    // TOP n PERCENT: the limit is a percentage of the rows.
+    bool TopPercent = false) : QueryStmt
+{
+    public Hierarchy? Hierarchy { get; init; }
+}
+
+/// <summary>SELECT ... FOR JSON PATH | AUTO [, ROOT(name)] [, INCLUDE_NULL_VALUES] [, WITHOUT_ARRAY_WRAPPER].</summary>
+internal sealed record ForJsonStmt(QueryStmt Query, string? Root, bool IncludeNulls, bool WithoutArrayWrapper) : QueryStmt;
+
+/// <summary>EXPLAIN [QUERY PLAN] statement: describes how the statement reads its tables, without running it.</summary>
+internal sealed record ExplainStmt(Statement Target) : QueryStmt;
+
+/// <summary>A statement that has no effect in the engine, such as GRANT, VACUUM, ANALYZE or SET.</summary>
+internal sealed record NoOpStmt(string Kind) : Statement;
 
 /// <summary>
 /// A set operation: UNION, INTERSECT or EXCEPT, with ALL or distinct rows. ORDER BY and LIMIT apply to the whole result.
@@ -199,10 +258,16 @@ internal sealed record UpdateStmt(
     IReadOnlyList<(string Column, Expr Value)> Sets,
     Expr? Where,
     IReadOnlyList<SelectItem>? Returning,
-    FromItems? From = null) : Statement;
+    FromItems? From = null) : Statement
+{
+    public RowLimit? RowLimit { get; init; }
+}
 
 /// <summary>DELETE FROM table [USING ...] [WHERE ...] [RETURNING ...].</summary>
-internal sealed record DeleteStmt(string Table, string? Alias, Expr? Where, IReadOnlyList<SelectItem>? Returning, FromItems? Using = null) : Statement;
+internal sealed record DeleteStmt(string Table, string? Alias, Expr? Where, IReadOnlyList<SelectItem>? Returning, FromItems? Using = null) : Statement
+{
+    public RowLimit? RowLimit { get; init; }
+}
 
 /// <summary>The tables after FROM (UPDATE ... FROM, or DELETE ... USING): the first table and the joins that follow it.</summary>
 internal sealed record FromItems(FromSource First, IReadOnlyList<JoinClause> Joins);
@@ -237,7 +302,18 @@ internal sealed record CreateIndexStmt(IndexDef Definition, string Table, bool I
 internal sealed record DropTableStmt(string Table, bool IfExists) : Statement;
 
 /// <summary>DROP INDEX [IF EXISTS] name.</summary>
+internal sealed record SummarizeStmt(string Table) : QueryStmt;
+
 internal sealed record DropIndexStmt(string Name, bool IfExists) : Statement;
+
+/// <summary>An expression index or an EXCLUDE constraint.</summary>
+internal sealed record AddExclusionAction(CreateExclusionStmt Create) : AlterAction;
+
+/// <summary>An expression index or an EXCLUDE constraint.</summary>
+internal sealed record CreateExclusionStmt(ExclusionDef Definition, bool IfNotExists) : Statement;
+
+/// <summary>A temporary table: <see cref="Create"/> makes it, and it belongs to the connection.</summary>
+internal sealed record CreateTempStmt(Statement Create, string Name, string OnCommit, bool IfNotExists) : Statement;
 
 /// <summary>ALTER INDEX name RENAME TO new_name. The index keeps its table, columns and rules.</summary>
 internal sealed record RenameIndexStmt(string Name, string NewName) : Statement;
@@ -296,18 +372,46 @@ internal sealed record AddPrimaryKeyAction(string[] Columns) : AlterAction;
 /// <summary>DROP CONSTRAINT [IF EXISTS] name: a foreign key, unique constraint or check constraint.</summary>
 internal sealed record DropConstraintAction(string Name, bool IfExists) : AlterAction;
 
+/// <summary>DROP PRIMARY KEY.</summary>
+internal sealed record DropPrimaryKeyAction : AlterAction;
+
 /// <summary>CREATE SEQUENCE. The start and increment default to 1, as in the standard.</summary>
-internal sealed record CreateSequenceStmt(string Name, long Start, long Increment, bool IfNotExists) : Statement;
+internal sealed record CreateSequenceStmt(string Name, long Start, long Increment, bool IfNotExists, long? Minimum = null, long? Maximum = null, bool Cycle = false) : Statement;
+
+/// <summary>ALTER SEQUENCE name RESTART [WITH n] [INCREMENT BY n].</summary>
+internal sealed record AlterSequenceStmt(string Name, long? Restart, long? Increment) : Statement;
 
 internal sealed record DropSequenceStmt(string Name, bool IfExists) : Statement;
 
 /// <summary>TRUNCATE TABLE. <see cref="RestartIdentity"/> resets the table's generated-key counter.</summary>
-internal sealed record TruncateStmt(string Table, bool RestartIdentity) : Statement;
+internal sealed record TruncateStmt(string Table, bool RestartIdentity, bool Cascade = false) : Statement;
 
 /// <summary>CREATE [OR REPLACE] VIEW name [(columns)] AS query.</summary>
 internal sealed record CreateViewStmt(string Name, string[]? Columns, QueryStmt Query, string Sql, bool OrReplace) : Statement;
 
 internal sealed record DropViewStmt(string Name, bool IfExists) : Statement;
+
+/// <summary>CREATE MATERIALIZED VIEW name AS query: a table holding the query's rows until the next REFRESH.</summary>
+internal sealed record CreateMaterializedViewStmt(string Name, QueryStmt Query, bool IfNotExists, string Sql) : Statement;
+
+internal sealed record RefreshMaterializedViewStmt(string Name) : Statement;
+
+/// <summary>CREATE TABLE name AS query, or SELECT ... INTO name.</summary>
+internal sealed record CreateTableAsStmt(string Name, QueryStmt Query, bool IfNotExists) : Statement;
+
+/// <summary>CREATE TYPE name AS ENUM (...) or CREATE DOMAIN name AS type [...].</summary>
+internal sealed record CreateTypeStmt(UserTypeDef Definition) : Statement;
+
+/// <summary>DROP TYPE, DOMAIN, FUNCTION or MATERIALIZED VIEW. <see cref="Kind"/> is the word after DROP.</summary>
+internal sealed record DropObjectStmt(string Kind, string Name, bool IfExists) : Statement;
+
+/// <summary>CREATE [OR REPLACE] FUNCTION name(parameters) RETURNS type, with a body that is one expression or query.</summary>
+internal sealed record CreateFunctionStmt(string Name, IReadOnlyList<string> Parameters, string Body, string Sql, bool OrReplace) : Statement
+{
+    public IReadOnlyList<Expr?>? Defaults { get; init; }
+
+    public IReadOnlyList<string>? Columns { get; init; }
+}
 
 /// <summary>CREATE [OR REPLACE] PROCEDURE name (parameters) AS body.</summary>
 internal sealed record CreateProcedureStmt(string Name, IReadOnlyList<ProcedureParam> Params, IReadOnlyList<Statement> Body, string Sql, bool OrReplace) : Statement;
@@ -315,7 +419,97 @@ internal sealed record CreateProcedureStmt(string Name, IReadOnlyList<ProcedureP
 internal sealed record DropProcedureStmt(string Name, bool IfExists) : Statement;
 
 /// <summary>EXEC or CALL. Each argument is positional (Name is null) or named (@name = value).</summary>
-internal sealed record ExecStmt(string Name, IReadOnlyList<(string? Name, Expr Value)> Args) : Statement;
+internal sealed record ExecStmt(string Name, IReadOnlyList<(string? Name, Expr Value)> Args, IReadOnlySet<int>? OutputArgs = null) : Statement;
+
+/// <summary>SQL Server's OUTPUT list, whose items read the rows of the inserted and deleted pseudo-tables.</summary>
+internal sealed class OutputList : List<SelectItem>;
+
+internal sealed record DeclareStmt(IReadOnlyList<(string Name, string Type, Expr? Value)> Variables) : Statement;
+
+internal sealed record SetVariableStmt(string Name, Expr Value) : Statement;
+
+/// <summary>SET NEW.column = expression, in a BEFORE trigger.</summary>
+internal sealed record SetRowStmt(string Column, Expr Value) : Statement;
+
+/// <summary>SELECT @a = expression, ... : assigns the values of the last row to variables.</summary>
+internal sealed record AssignSelectStmt(IReadOnlyList<string> Names, QueryStmt Query) : Statement;
+
+internal sealed record IfStmt(Expr Condition, Statement Then, Statement? Else) : Statement;
+
+internal sealed record WhileStmt(Expr Condition, Statement Body) : Statement;
+
+internal sealed record BlockStmt(IReadOnlyList<Statement> Statements) : Statement;
+
+/// <summary>BREAK, CONTINUE or RETURN.</summary>
+internal sealed record FlowStmt(string Kind) : Statement
+{
+    /// <summary>The loop to leave or continue; null for the innermost one.</summary>
+    public string? Label { get; init; }
+
+    public Expr? When { get; init; }
+}
+
+/// <summary>RETURN value, in a function written as a block.</summary>
+internal sealed record ReturnStmt(Expr Value) : Statement;
+
+/// <summary>FOR variable IN from..to LOOP.</summary>
+internal sealed record ForRangeStmt(string Variable, Expr From, Expr To, bool Reverse, Statement Body) : Statement;
+
+/// <summary>FOR record IN query LOOP: the body reads record.column.</summary>
+internal sealed record ForQueryStmt(string Record, QueryStmt Query, Statement Body) : Statement;
+
+/// <summary>LOOP, or REPEAT ... UNTIL condition.</summary>
+internal sealed record LoopStmt(Statement Body, Expr? Until) : Statement;
+
+/// <summary>Dynamic SQL: the text is computed and then run. Args are the named parameters of sp_executesql.</summary>
+internal sealed record DynamicStmt(Expr Sql, IReadOnlyList<(string Name, Expr Value)> Args, IReadOnlyList<string>? Into) : Statement;
+
+/// <summary>SQL Server's OUTPUT ... INTO table: the rows the write returns are inserted into another table.</summary>
+internal sealed record OutputIntoStmt(Statement Write, string Table, IReadOnlyList<string>? Columns) : Statement;
+
+internal sealed record CreateXmlSchemaStmt(string Name, Expr Schema, string Sql) : Statement;
+
+/// <summary>COPY table or query TO a file, or COPY table FROM a file.</summary>
+internal sealed record CopyStmt(string? Table, IReadOnlyList<string>? Columns, QueryStmt? Query, bool From, string Path, bool Csv, bool Header, char Delimiter) : Statement;
+
+internal sealed record CreatePropertyGraphStmt(PropertyGraphDef Definition) : Statement;
+
+/// <summary>PL/pgSQL's RETURN QUERY, and RETURN NEXT with an expression or with the output variables.</summary>
+internal sealed record ReturnRowsStmt(QueryStmt? Query, Expr? Value) : Statement;
+
+internal sealed record CreateFtsStmt(CreateTableStmt Table, FtsDef Definition) : Statement;
+
+internal sealed record AppendOnlyStmt(string Table, string Sql) : Statement;
+
+/// <summary>The variables of a package body, and an assignment to one of them.</summary>
+internal sealed record PackageVariablesStmt(string Package, IReadOnlyList<(string Name, Expr? Default)> Variables) : Statement;
+
+internal sealed record PackageSetStmt(string Name, Expr Value) : Statement;
+
+internal sealed record LabelStmt(string Label, Statement Loop) : Statement;
+
+internal sealed record DeclareCursorStmt(string Name, QueryStmt Query) : Statement;
+
+/// <summary>OPEN, CLOSE or DEALLOCATE of a cursor.</summary>
+internal sealed record CursorStmt(string Kind, string Name) : Statement;
+
+internal sealed record FetchStmt(string Cursor, IReadOnlyList<string> Into) : Statement
+{
+    public bool Bulk { get; init; }
+}
+
+/// <summary>MySQL's DECLARE CONTINUE HANDLER FOR NOT FOUND statement.</summary>
+internal sealed record HandlerStmt(Statement Handler) : Statement;
+
+/// <summary>SELECT ... INTO variables.</summary>
+internal sealed record SelectIntoStmt(IReadOnlyList<string> Names, QueryStmt Query) : Statement
+{
+    /// <summary>BULK COLLECT INTO: each variable receives a collection of all the values of its column.</summary>
+    public bool Bulk { get; init; }
+}
+
+/// <summary>THROW, RAISERROR or SIGNAL: the statement fails with the message.</summary>
+internal sealed record RaiseStmt(Expr? Message) : Statement;
 
 /// <summary>CREATE [OR REPLACE] TRIGGER, with the parsed definition.</summary>
 internal sealed record CreateTriggerStmt(TriggerDef Definition, bool OrReplace) : Statement;

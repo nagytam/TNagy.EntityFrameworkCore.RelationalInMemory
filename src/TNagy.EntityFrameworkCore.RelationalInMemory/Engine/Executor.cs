@@ -9,7 +9,7 @@ namespace TNagy.EntityFrameworkCore.RelationalInMemory.Engine;
 /// Runs one statement against a catalog. Writes go to a catalog that the caller owns, so a failing statement
 /// leaves the caller's catalog as it was.
 /// </summary>
-internal sealed class Executor : ISubqueryRunner, ISequenceHost
+internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
 {
     private readonly Catalog _catalog;
     private readonly IReadOnlyDictionary<string, object?> _parameters;
@@ -32,11 +32,62 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
     /// <summary>Common table expressions visible to the statement being run, by name.</summary>
     private Dictionary<string, QueryResult> _ctes = new(StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>True inside a transaction, where DEFERRABLE INITIALLY DEFERRED keys wait for the commit.</summary>
+    internal bool DeferForeignKeys { get; init; }
+
     public QueryResult Run(Statement statement) => statement switch
     {
+        TryStmt attempt => Try(attempt),
+        ReturnStmt value => Return(value),
+        NoOpStmt => QueryResult.Empty(),
+        PackageVariablesStmt package => DefinePackage(package),
+        PackageSetStmt set => SetPackageVariable(set),
+        CreateFtsStmt fts => CreateFts(fts),
+        ReturnRowsStmt rows => ReturnRows(rows),
+        AppendOnlyStmt appendOnly => MakeAppendOnly(appendOnly),
+        CreateXmlSchemaStmt schema => CreateXmlSchema(schema),
+        CopyStmt copy => Copy(copy),
+        CreatePropertyGraphStmt graph => CreatePropertyGraph(graph),
+        DynamicStmt dynamic => Dynamic(dynamic),
+        OutputIntoStmt output => OutputInto(output),
+        ForRangeStmt loop => ForRange(loop),
+        ForQueryStmt loop => ForQuery(loop),
+        LoopStmt loop => Loop(loop),
+        LabelStmt label => Labelled(label),
+        DeclareCursorStmt cursor => DeclareCursor(cursor),
+        CursorStmt cursor => CursorStatement(cursor),
+        FetchStmt fetch => Fetch(fetch),
+        HandlerStmt handler => Handle(handler),
+        SelectIntoStmt into => SelectInto(into),
+        InsertStmt view when InsteadOf(view.Table, "INSERT") => InsertInstead(view),
+        UpdateStmt view when InsteadOf(view.Table, "UPDATE") => UpdateInstead(view),
+        DeleteStmt view when InsteadOf(view.Table, "DELETE") => DeleteInstead(view),
+        InsertStmt write when NeedsCapture(write.Table) => WithStatementTriggers(write.Table, ["INSERT"], () => Insert(write)),
+        UpdateStmt write when NeedsCapture(write.Table) => WithStatementTriggers(write.Table, ["UPDATE"], () => Update(write)),
+        DeleteStmt write when NeedsCapture(write.Table) => WithStatementTriggers(write.Table, ["DELETE"], () => Delete(write)),
+        MergeStmt { Target.Table: { } target } write when NeedsCapture(target) => WithStatementTriggers(target, [], () => Merge(write)),
+        DeclareStmt declare => Declare(declare),
+        SetVariableStmt set => SetVariable(set),
+        SetRowStmt set => SetRow(set),
+        AssignSelectStmt assign => AssignSelect(assign),
+        IfStmt branch => If(branch),
+        WhileStmt loop => While(loop),
+        BlockStmt block => RunBlock(block.Statements),
+        FlowStmt flow => Flow(flow),
+        RaiseStmt raise => Raise(raise),
+        InsertStmt view when _catalog.FindObject("view:" + view.Table) is ViewDef target => Run(ThroughView(view, target)),
+        UpdateStmt view when _catalog.FindObject("view:" + view.Table) is ViewDef target => Run(ThroughView(view, target)),
+        DeleteStmt view when _catalog.FindObject("view:" + view.Table) is ViewDef target => Run(ThroughView(view, target)),
+        CreateMaterializedViewStmt view => CreateMaterializedView(view),
+        RefreshMaterializedViewStmt view => RefreshMaterializedView(view),
+        CreateTableAsStmt create => CreateTableAs(create),
+        CreateTypeStmt type => CreateType(type),
+        CreateFunctionStmt function => CreateFunction(function),
+        DropObjectStmt drop => DropObject(drop),
         QueryStmt query => RunQuery(query, outer: null),
         CreateSequenceStmt sequence => CreateSequence(sequence),
         DropSequenceStmt sequence => DropSequence(sequence),
+        AlterSequenceStmt sequence => AlterSequence(sequence),
         TruncateStmt truncate => Truncate(truncate),
         CreateViewStmt view => CreateView(view),
         DropViewStmt view => DropView(view),
@@ -52,6 +103,8 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
         DeleteStmt delete => Statement(() => Delete(delete)),
         CreateTableStmt create => CreateTable(create),
         CreateIndexStmt index => CreateIndex(index),
+        CreateTempStmt temporary => CreateTemp(temporary),
+        CreateExclusionStmt exclusion => CreateExclusion(exclusion),
         DropTableStmt drop => DropTable(drop),
         DropIndexStmt dropIndex => DropIndex(dropIndex),
         RenameIndexStmt renameIndex => RenameIndex(renameIndex),
@@ -118,6 +171,10 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
         }
 
         _catalog.SetObject(key, null);
+        foreach (var trigger in TriggersOn(s.Name).ToList())
+        {
+            _catalog.SetObject("trigger:" + trigger.Name, null);
+        }
         return QueryResult.Empty();
     }
 
@@ -185,7 +242,9 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
                     $"{s.Name} has no parameter {name ?? $"at position {position}"}.");
             }
 
-            if (!supplied.TryAdd(parameter.Name, Evaluator.Eval(expr, constant)))
+            // A variable that only receives an OUTPUT value need not exist yet.
+            var unset = parameter.Output && expr is Parameter variable && !_parameters.ContainsKey(variable.Name);
+            if (!supplied.TryAdd(parameter.Name, unset ? null : Evaluator.Eval(expr, constant)))
             {
                 throw new RelationalInMemoryException(RelationalInMemoryErrorCode.InvalidValue, $"Parameter {parameter.Name} is supplied more than once.");
             }
@@ -202,6 +261,10 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
             {
                 bound[parameter.Name] = Evaluator.Eval(defaultExpr, constant);
             }
+            else if (parameter.Output)
+            {
+                bound[parameter.Name] = null;
+            }
             else
             {
                 throw new RelationalInMemoryException(
@@ -216,25 +279,43 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
         }
 
         var inner = new Executor(_catalog, bound, _foreignKeys) { NestingDepth = NestingDepth + 1, ConnectionState = ConnectionState };
-        QueryResult? resultSet = null;
-        long affected = 0;
-        foreach (var statement in procedure.Body)
+        var result = inner.RunBlock(procedure.Body);
+        var outputs = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
+        for (var i = 0; i < s.Args.Count; i++)
         {
-            var result = inner.Run(statement);
-            affected += result.RowsAffected;
-            if (result.Columns.Length > 0)
+            var (name, expr) = s.Args[i];
+            var parameter = name is null ? procedure.Params[i] : procedure.Params.First(p => string.Equals(p.Name, name, StringComparison.OrdinalIgnoreCase));
+            if (parameter.Output && expr is Parameter target && (s.OutputArgs?.Contains(i) == true || DialectScope.Current is not RelationalInMemoryCompatibility.SqlServer))
             {
-                resultSet = result;
+                var value = bound[parameter.Name];
+                outputs[target.Name] = value;
+                ((IDictionary<string, object?>)_parameters)[target.Name] = value;
             }
         }
 
-        return resultSet ?? new QueryResult(QueryResult.NoColumns, [], affected);
+        // PostgreSQL returns the OUT parameters as a row when the caller passes no variable for them.
+        var returned = s.Args.Count > 0 ? procedure.Params.Where((p, i) => p.Output && i < s.Args.Count && s.Args[i].Value is not Parameter).ToList() : [];
+        if (result.Columns.Length == 0 && returned.Count > 0)
+        {
+            return new QueryResult(returned.Select(p => p.Name).ToArray(), [returned.Select(p => bound[p.Name]).ToArray()], result.RowsAffected);
+        }
+
+        return new QueryResult(result.Columns, result.Rows, result.RowsAffected) { Decimals = result.Decimals, Outputs = outputs };
     }
 
     private QueryResult CreateTrigger(CreateTriggerStmt s)
     {
         var definition = s.Definition;
-        _catalog.Get(definition.Table);
+        if (definition.Instead && _catalog.FindObject("view:" + definition.Table) is not ViewDef)
+        {
+            throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotSupported, "INSTEAD OF triggers are supported on views only.");
+        }
+
+        if (!definition.Instead)
+        {
+            _catalog.Get(definition.Table);
+        }
+
         var key = "trigger:" + definition.Name;
         var existing = _catalog.FindObject(key);
         if (existing is not null && !s.OrReplace)
@@ -269,39 +350,77 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
     /// Runs the triggers of a table for one event and timing. Each row reference NEW.col or OLD.col in the trigger's
     /// condition and body is replaced by a bound parameter, so row values never become SQL text.
     /// </summary>
-    private void FireTriggers(TableData table, string @event, bool before, object?[]? oldRow, object?[]? newRow)
+    private bool FireTriggers(TableData table, string @event, bool before, object?[]? oldRow, object?[]? newRow)
     {
         var triggers = _catalog.Objects.OfType<TriggerDef>()
-            .Where(t => t.Before == before
+            .Where(t => t.Before == before && !t.Instead && !t.PerStatement
                 && t.Events.Contains(@event, StringComparer.OrdinalIgnoreCase)
                 && string.Equals(t.Table, table.Def.Name, StringComparison.OrdinalIgnoreCase))
             .ToList();
         foreach (var trigger in triggers)
         {
-            if (NestingDepth >= MaxNestingDepth)
+            if (RunRowTrigger(trigger, table.Def, oldRow, newRow))
             {
-                throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotSupported, "Procedures and triggers are nested too deeply.");
+                continue;
             }
 
-            var bound = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
-            if (trigger.Condition is { } condition)
+            // The row is skipped. A change already cascaded to other rows could not be taken back.
+            if (@event != "INSERT" && HasReferentialActions(table.Def.Name))
             {
-                var probe = BindRowReferences("SELECT 1 WHERE " + condition, trigger, table.Def, oldRow, newRow, bound);
-                var matched = new Executor(_catalog, bound, _foreignKeys) { NestingDepth = NestingDepth + 1, ConnectionState = ConnectionState }
-                    .Run(Parser.ParseStatement(probe, trigger.Compatibility));
-                if (matched.Rows.Count == 0)
-                {
-                    continue;
-                }
+                throw Unsupported($"Trigger {trigger.Name} cannot skip a row of {table.Def.Name}, which has referential actions.");
             }
 
-            var inner = new Executor(_catalog, bound, _foreignKeys) { NestingDepth = NestingDepth + 1, ConnectionState = ConnectionState };
-            foreach (var body in trigger.Body)
+            return false;
+        }
+
+        return true;
+    }
+
+    private bool HasReferentialActions(string table) => _catalog.Tables.Any(t => t.Def.ForeignKeys.Any(fk =>
+        fk.PrincipalTable.Equals(table, StringComparison.OrdinalIgnoreCase)));
+
+    /// <summary>False when a BEFORE trigger function returned NULL, which skips the row.</summary>
+    private bool RunRowTrigger(TriggerDef trigger, TableDef def, object?[]? oldRow, object?[]? newRow)
+    {
+        if (NestingDepth >= MaxNestingDepth)
+        {
+            throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotSupported, "Procedures and triggers are nested too deeply.");
+        }
+
+        if (trigger.Body is [var call] && call.StartsWith("EXECUTE", StringComparison.OrdinalIgnoreCase))
+        {
+            return RunTriggerFunction(trigger, call, def, oldRow, newRow);
+        }
+
+        var bound = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
+        if (trigger.Condition is { } condition)
+        {
+            var probe = BindRowReferences("SELECT 1 WHERE " + condition, trigger, def, oldRow, newRow, bound);
+            var matched = new Executor(_catalog, bound, _foreignKeys) { NestingDepth = NestingDepth + 1, ConnectionState = ConnectionState }
+                .Run(Parser.ParseStatement(probe, trigger.Compatibility));
+            if (matched.Rows.Count == 0)
             {
-                var text = BindRowReferences(body, trigger, table.Def, oldRow, newRow, bound);
-                inner.Run(Parser.ParseStatement(text, trigger.Compatibility));
+                return true;
             }
         }
+
+        var inner = new Executor(_catalog, bound, _foreignKeys)
+        {
+            NestingDepth = NestingDepth + 1,
+            ConnectionState = ConnectionState,
+            _triggerRow = trigger.Before && newRow is not null ? (def, newRow) : null,
+        };
+        foreach (var body in trigger.Body)
+        {
+            var text = BindRowReferences(body, trigger, def, oldRow, newRow, bound);
+            inner.Run(Parser.ParseStatement(text, trigger.Compatibility));
+            if (inner._flow is not null)
+            {
+                break;
+            }
+        }
+
+        return true;
     }
 
     /// <summary>
@@ -320,7 +439,8 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
                 || !(string.Equals(token.Text, "NEW", StringComparison.OrdinalIgnoreCase) || string.Equals(token.Text, "OLD", StringComparison.OrdinalIgnoreCase))
                 || tokens[i + 1].Kind != TokenKind.Symbol
                 || tokens[i + 1].Text != "."
-                || tokens[i + 2].Kind is not (TokenKind.Word or TokenKind.QuotedIdentifier))
+                || tokens[i + 2].Kind is not (TokenKind.Word or TokenKind.QuotedIdentifier)
+                || (i > 0 && string.Equals(tokens[i - 1].Text, "SET", StringComparison.OrdinalIgnoreCase)))
             {
                 continue;
             }
@@ -355,7 +475,13 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
 
     private QueryResult CreateSequence(CreateSequenceStmt s)
     {
-        _catalog.Sequences.Create(s.Name, s.Start, s.Increment, s.IfNotExists);
+        _catalog.Sequences.Create(s.Name, s.Start, s.Increment, s.IfNotExists, s.Minimum, s.Maximum, s.Cycle);
+        return QueryResult.Empty();
+    }
+
+    private QueryResult AlterSequence(AlterSequenceStmt s)
+    {
+        _catalog.Sequences.Alter(s.Name, s.Restart, s.Increment);
         return QueryResult.Empty();
     }
 
@@ -369,6 +495,7 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
     private QueryResult Truncate(TruncateStmt s)
     {
         var current = _catalog.Get(s.Table);
+        RefuseIfAppendOnly(current.Def.Name);
         if (current.Def.Versioning is not null)
         {
             throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotSupported, $"TRUNCATE is not supported on the system-versioned table {s.Table}.");
@@ -380,6 +507,12 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
                 !string.Equals(t.Def.Name, s.Table, StringComparison.OrdinalIgnoreCase)
                 && t.Rows.Count > 0
                 && t.Def.ForeignKeys.Any(fk => string.Equals(fk.PrincipalTable, s.Table, StringComparison.OrdinalIgnoreCase)));
+            if (referencing is not null && s.Cascade)
+            {
+                Truncate(s with { Table = referencing.Def.Name });
+                return Truncate(s);
+            }
+
             if (referencing is not null)
             {
                 throw new RelationalInMemoryException(
@@ -420,7 +553,11 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
     {
         SelectStmt select => Select(select, outer),
         SetOpStmt operation => SetOperation(operation, outer),
+        ForJsonStmt json => ForJson(json, outer),
+        ExplainStmt explain => Explain(explain),
         WithStmt with => With(with, outer),
+        WriteQuery write => Run(write.Write),
+        SummarizeStmt summarize => Summarize(summarize),
         _ => throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotSupported, "Query not supported here."),
     };
 
@@ -497,7 +634,7 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
                 $"table {cte.Name} has {cte.Columns.Count} columns named but {result.Columns.Length} values.");
         }
 
-        return new QueryResult(cte.Columns.ToArray(), result.Rows, 0);
+        return new QueryResult(cte.Columns.ToArray(), result.Rows, 0) { Decimals = result.Decimals };
     }
 
     /// <summary>
@@ -580,10 +717,10 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
             // A compound query orders by its result columns: by position, or by a name the first SELECT gives them.
             var positions = ResultPositions(op.OrderBy, left.Columns);
             var terms = op.OrderBy.Select((term, k) => (Term: term, Position: positions[k])).ToList();
-            rows = SqlOrdering.SortRows(rows, row => terms.Select(t => row[t.Position]).ToArray(), op.OrderBy, new bool?[op.OrderBy.Count]);
+            rows = SqlOrdering.SortRows(rows, row => terms.Select(t => row[t.Position]).ToArray(), op.OrderBy, new bool?[op.OrderBy.Count], terms.Select(t => left.Decimals?[t.Position] == true).ToArray());
         }
 
-        return new QueryResult(left.Columns, Page(rows, op.Limit, op.Offset, outer), 0);
+        return new QueryResult(left.Columns, Page(rows, op.Limit, op.Offset, outer), 0) { Decimals = left.Decimals };
     }
 
     private static int[] ResultPositions(IReadOnlyList<OrderItem> order, string[] columns) =>
@@ -647,11 +784,22 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
     {
         var (scope, rows) = Source(s.From, s.Joins, s.Where);
         var items = ExpandItems(s.Items, scope);
+        if (s.Hierarchy is { } hierarchy)
+        {
+            (scope, rows) = Expand(hierarchy, scope, rows);
+        }
+
         var baseContext = new EvalContext(scope, EvalContext.NoRow, _parameters, this, outer);
+
+        if (s.GroupBy is [ColumnRef { Table: null } all] && all.Column.Equals("ALL", StringComparison.OrdinalIgnoreCase))
+        {
+            // GROUP BY ALL groups by every item that holds no aggregate.
+            s = s with { GroupBy = items.Where(i => !Evaluator.ContainsAggregate(i.Expr)).Select(i => i.Expr).ToList() };
+        }
 
         if (s.Where is not null)
         {
-            rows = rows.Where(row => Evaluator.Predicate(s.Where, baseContext.WithRow(row)) == true).ToList();
+            rows = Filtered(s.Where, rows, baseContext);
         }
 
         var aggregate = s.GroupBy.Count > 0
@@ -681,7 +829,7 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
         {
             foreach (var row in rows)
             {
-                units.Add(new EvalContext(scope, row, _parameters, this, outer, null, windows, units.Count));
+                units.Add(new EvalContext(scope, row, _parameters, this, outer, null, windows, units.Count) { RowNumber = units.Count + 1 });
             }
         }
 
@@ -704,7 +852,8 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
         if (s.OrderBy.Count > 0)
         {
             var ignoreCase = s.OrderBy.Select(o => Evaluator.CollationOf(o.Expr, baseContext)).ToArray();
-            outputs = SqlOrdering.SortRows(outputs, o => o.Keys, s.OrderBy, ignoreCase);
+            var orderDecimals = s.OrderBy.Select(o => Evaluator.IsExactDecimal(OrderExpression(o.Expr, items), baseContext)).ToArray();
+            outputs = SqlOrdering.SortRows(outputs, o => o.Keys, s.OrderBy, ignoreCase, orderDecimals);
         }
 
         // DISTINCT ON keeps the first row of each set of equal values, after the ORDER BY has put the preferred row first.
@@ -716,8 +865,11 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
 
         var result = s.WithTies && s.OrderBy.Count > 0 && s.Limit is not null
             ? PageWithTies(outputs, s, outer)
+            : s.TopPercent && s.Limit is not null
+            ? outputs.Select(o => o.Values).Take((int)Math.Ceiling(outputs.Count * Math.Clamp(Convert.ToDouble(Evaluator.Eval(s.Limit, new EvalContext(new Scope([]), EvalContext.NoRow, _parameters, this, outer)), System.Globalization.CultureInfo.InvariantCulture), 0, 100) / 100)).ToList()
             : Page(outputs.Select(o => o.Values).ToList(), s.Limit, s.Offset, outer);
-        return new QueryResult(items.Select(i => i.Name).ToArray(), result, 0);
+        var decimals = items.Select(i => Evaluator.IsExactDecimal(i.Expr, baseContext)).ToArray();
+        return new QueryResult(items.Select(i => i.Name).ToArray(), result, 0) { Decimals = decimals.Any(d => d) ? decimals : null };
     }
 
     /// <summary>
@@ -847,7 +999,7 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
                 foreach (var column in scope.Columns)
                 {
                     // A column hidden by a USING join is not part of *.
-                    if (!column.Hidden && !column.RowId && (item.StarTable is null || string.Equals(column.Table, item.StarTable, StringComparison.OrdinalIgnoreCase)))
+                    if (!column.Hidden && !column.RowId && item.Except?.Contains(column.Column, StringComparer.OrdinalIgnoreCase) != true && (item.StarTable is null || string.Equals(column.Table, item.StarTable, StringComparison.OrdinalIgnoreCase)))
                     {
                         result.Add(new Projection(new ColumnRef(column.Table, column.Column), column.Column, null));
                     }
@@ -888,6 +1040,20 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
     /// ORDER BY keys. A position (a bare integer) sorts by that output column, and a bare name that matches a select alias
     /// sorts by that output column.
     /// </summary>
+    /// <summary>The expression an ORDER BY term sorts by: the select item it names by position or alias, or itself.</summary>
+    private static Expr OrderExpression(Expr expr, List<Projection> items)
+    {
+        if (expr is Literal { Value: long position } && position >= 1 && position <= items.Count)
+        {
+            return items[(int)position - 1].Expr;
+        }
+
+        var alias = expr is ColumnRef { Table: null } column
+            ? items.FindIndex(i => string.Equals(i.Alias, column.Column, StringComparison.OrdinalIgnoreCase))
+            : -1;
+        return alias >= 0 ? items[alias].Expr : expr;
+    }
+
     private object?[] OrderKeys(IReadOnlyList<OrderItem> order, List<Projection> items, object?[] values, EvalContext context)
     {
         var keys = new object?[order.Count];
@@ -1097,7 +1263,9 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
         var subquery = join.Source.Subquery;
         // A subquery's columns are read from a run on a NULL row, so they are known even when the left side is empty.
         // JSON_TABLE's columns are known from its definition.
-        var rightColumns = join.Source.JsonTable is { } spec
+        var rightColumns = join.Source.Function is not null
+            ? TableFunctionColumns(join.Source)
+            : join.Source.JsonTable is { } spec
             ? JsonColumnNames(spec).Select(c => new ScopeColumn(join.Source.Alias, c)).ToList()
             : RunQuery(subquery!, new EvalContext(left, new object?[left.Columns.Count], _parameters, this))
                 .Columns.Select(c => new ScopeColumn(join.Source.Alias, c)).ToList();
@@ -1107,7 +1275,9 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
         foreach (var leftRow in rows)
         {
             var context = new EvalContext(left, leftRow, _parameters, this);
-            var derived = join.Source.JsonTable is { } jsonSpec
+            var derived = join.Source.Function is not null
+                ? TableFunctionRows(join.Source, context).Rows
+                : join.Source.JsonTable is { } jsonSpec
                 ? JsonTableRows(jsonSpec, context).Rows
                 : RunQuery(subquery!, context).Rows;
             var matched = false;
@@ -1174,6 +1344,51 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
 
     private (Scope Scope, List<object?[]> Rows) Load(FromSource source, Expr? where = null)
     {
+        var (scope, rows) = LoadSource(source, where);
+        if (source.ColumnAliases is { } names)
+        {
+            var visible = scope.Columns.Where(c => !c.Hidden && !c.RowId).ToList();
+            if (names.Count > visible.Count)
+            {
+                throw new RelationalInMemoryException(RelationalInMemoryErrorCode.InvalidValue, $"{source.Alias} has {visible.Count} columns but {names.Count} aliases.");
+            }
+
+            scope = new Scope(scope.Columns.Select((c, i) => i < names.Count ? c with { Column = names[i] } : c).ToList());
+        }
+
+        return (scope, source.Sample is { } sample ? Sampled(rows, sample) : rows);
+    }
+
+    private (Scope Scope, List<object?[]> Rows) LoadSource(FromSource source, Expr? where)
+    {
+        if (source.Function is not null)
+        {
+            if (source.Ordinality)
+            {
+                var (functionScope, functionRows) = TableFunctionRows(source, outer: null);
+                return (
+                    new Scope(functionScope.Columns.Append(new ScopeColumn(source.Alias, "ordinality")).ToList()),
+                    functionRows.Select((r, i) => (object?[])[.. r, (long)(i + 1)]).ToList());
+            }
+
+            return TableFunctionRows(source, outer: null);
+        }
+
+        if (source.Pivot is { } pivot)
+        {
+            return Pivoted(source.Alias, pivot);
+        }
+
+        if (source.Unpivot is { } unpivot)
+        {
+            return Unpivoted(source.Alias, unpivot);
+        }
+
+        if (source.Table is { } systemName && SystemView(source.Alias, systemName) is { } systemView)
+        {
+            return systemView;
+        }
+
         if (source.JsonTable is { } jsonTable)
         {
             var (columns, jsonRows) = JsonTableRows(jsonTable, new EvalContext(new Scope([]), EvalContext.NoRow, _parameters, this));
@@ -1193,13 +1408,13 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
         if (source.Subquery is not null)
         {
             var derived = RunQuery(source.Subquery, outer: null);
-            var columns = derived.Columns.Select(c => new ScopeColumn(source.Alias, c)).ToList();
+            var columns = derived.Columns.Select((c, i) => new ScopeColumn(source.Alias, c, ExactDecimal: derived.Decimals?[i] == true)).ToList();
             return (new Scope(columns), derived.Rows);
         }
 
         if (_ctes.TryGetValue(source.Table!, out var cte))
         {
-            var columns = cte.Columns.Select(c => new ScopeColumn(source.Alias, c)).ToList();
+            var columns = cte.Columns.Select((c, i) => new ScopeColumn(source.Alias, c, ExactDecimal: cte.Decimals?[i] == true)).ToList();
             return (new Scope(columns), cte.Rows);
         }
 
@@ -1215,7 +1430,7 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
             {
                 var expanded = RunQuery(view.Query, outer: null);
                 var names = view.Columns ?? expanded.Columns;
-                return (new Scope(names.Select(c => new ScopeColumn(source.Alias, c)).ToList()), expanded.Rows);
+                return (new Scope(names.Select((c, i) => new ScopeColumn(source.Alias, c, ExactDecimal: expanded.Decimals?[i] == true)).ToList()), expanded.Rows);
             }
             finally
             {
@@ -1321,12 +1536,16 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
             }
 
             CheckRow(def, row);
-            WriteInsert(table, row);
+            if (!WriteInsert(table, row))
+            {
+                continue;
+            }
+
             inserted.Add(row);
             _writtenRows.Add((def, row));
         }
 
-        return Returning(s.Returning, def, inserted, inserted.Count);
+        return Returning(s.Returning, def, inserted.Select(r => ((object?[]?)null, (object?[]?)r, "INSERT")), inserted.Count);
     }
 
     /// <summary>A row for an insert. The listed columns take their values; an unlisted column takes its default, or NULL.</summary>
@@ -1380,7 +1599,11 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
         CheckRow(def, row);
         CheckReferencedKeyChange(def, old, row);
         table.AssignSequence(row);
-        WriteUpdate(table, rowId, row);
+        if (!WriteUpdate(table, rowId, row))
+        {
+            return null;
+        }
+
         _writtenRows.Add((def, row));
         return row;
     }
@@ -1412,7 +1635,8 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
         var setColumns = s.Sets.Select(set => WritableColumnIndex(def, set.Column)).ToArray();
 
         var updated = new List<object?[]>();
-        foreach (var rowId in MatchingRowIds(table, s.Where, s.Alias))
+        var replaced = new List<object?[]>();
+        foreach (var rowId in Limited(table, MatchingRowIds(table, s.Where, s.Alias), s.RowLimit, s.Alias))
         {
             var old = table.Rows[rowId];
             var context = new EvalContext(scope, RowEvaluator.WithRowId(def, old, rowId), _parameters, this);
@@ -1427,12 +1651,17 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
             CheckRow(def, row);
             CheckReferencedKeyChange(def, old, row);
             table.AssignSequence(row);
-            WriteUpdate(table, rowId, row);
+            if (!WriteUpdate(table, rowId, row))
+            {
+                continue;
+            }
+
             updated.Add(row);
+            replaced.Add(old);
             _writtenRows.Add((def, row));
         }
 
-        return Returning(s.Returning, def, updated, updated.Count, s.Alias);
+        return Returning(s.Returning, def, updated.Select((r, i) => ((object?[]?)replaced[i], (object?[]?)r, "UPDATE")), updated.Count, s.Alias);
     }
 
     private QueryResult Delete(DeleteStmt s)
@@ -1446,7 +1675,7 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
 
         var removed = new List<object?[]>();
         long affected = 0;
-        foreach (var rowId in MatchingRowIds(table, s.Where, s.Alias))
+        foreach (var rowId in Limited(table, MatchingRowIds(table, s.Where, s.Alias), s.RowLimit, s.Alias))
         {
             if (!table.Rows.TryGetValue(rowId, out var old))
             {
@@ -1454,12 +1683,14 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
                 continue;
             }
 
-            removed.Add(old);
-            affected++;
-            DeleteRow(def.Name, rowId);
+            if (DeleteRow(def.Name, rowId))
+            {
+                removed.Add(old);
+                affected++;
+            }
         }
 
-        return Returning(s.Returning, def, removed, affected, s.Alias);
+        return Returning(s.Returning, def, removed.Select(r => ((object?[]?)r, (object?[]?)null, "DELETE")), affected, s.Alias);
     }
 
     /// <summary>UPDATE ... FROM: each target row is updated by the first row of the FROM tables that satisfies the WHERE clause.</summary>
@@ -1471,6 +1702,7 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
         var setColumns = s.Sets.Select(set => WritableColumnIndex(def, set.Column)).ToArray();
 
         var updated = new List<object?[]>();
+        var replaced = new List<object?[]>();
         foreach (var rowId in table.Rows.Keys.ToList())
         {
             var old = table.Rows[rowId];
@@ -1492,14 +1724,19 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
                 CheckRow(def, row);
                 CheckReferencedKeyChange(def, old, row);
                 table.AssignSequence(row);
-                WriteUpdate(table, rowId, row);
+                if (!WriteUpdate(table, rowId, row))
+                {
+                    break;
+                }
+
                 updated.Add(row);
+                replaced.Add(old);
                 _writtenRows.Add((def, row));
                 break;
             }
         }
 
-        return Returning(s.Returning, def, updated, updated.Count, s.Alias);
+        return Returning(s.Returning, def, updated.Select((r, i) => ((object?[]?)replaced[i], (object?[]?)r, "UPDATE")), updated.Count, s.Alias);
     }
 
     /// <summary>DELETE ... USING: a target row is deleted when some row of the USING tables satisfies the WHERE clause with it.</summary>
@@ -1525,12 +1762,14 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
                 continue;
             }
 
-            removed.Add(old);
-            affected++;
-            DeleteRow(def.Name, rowId);
+            if (DeleteRow(def.Name, rowId))
+            {
+                removed.Add(old);
+                affected++;
+            }
         }
 
-        return Returning(s.Returning, def, removed, affected, s.Alias);
+        return Returning(s.Returning, def, removed.Select(r => ((object?[]?)r, (object?[]?)null, "DELETE")), affected, s.Alias);
     }
 
     /// <summary>
@@ -1553,7 +1792,7 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
         var nullTarget = new object?[def.Columns.Count];
         var nullSource = new object?[sourceScope.Columns.Count];
         var touched = new HashSet<long>();
-        var returned = new List<object?[]>();
+        var returned = new List<(object?[]? Old, object?[]? New, string Action)>();
         // The target rows that existed before the merge began. Rows the merge inserts are not candidates for NOT MATCHED BY SOURCE.
         var existing = table.Rows.Keys.ToList();
         long affected = 0;
@@ -1563,9 +1802,12 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
         {
             if (clause.Action == "DELETE")
             {
-                DeleteRow(def.Name, rowId);
-                returned.Add(old);
-                affected++;
+                if (DeleteRow(def.Name, rowId))
+                {
+                    returned.Add((old, null, "DELETE"));
+                    affected++;
+                }
+
                 return;
             }
 
@@ -1580,9 +1822,13 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
             CheckRow(def, row);
             CheckReferencedKeyChange(def, old, row);
             table.AssignSequence(row);
-            WriteUpdate(table, rowId, row);
+            if (!WriteUpdate(table, rowId, row))
+            {
+                return;
+            }
+
             _writtenRows.Add((def, row));
-            returned.Add(row);
+            returned.Add((old, row, "UPDATE"));
             affected++;
         }
 
@@ -1644,9 +1890,13 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
             var newRow = NewRow(def, targets, insert.Values, unmatched);
             table.AssignSequence(newRow);
             CheckRow(def, newRow);
-            WriteInsert(table, newRow);
+            if (!WriteInsert(table, newRow))
+            {
+                continue;
+            }
+
             _writtenRows.Add((def, newRow));
-            returned.Add(newRow);
+            returned.Add((null, newRow, "INSERT"));
             affected++;
         }
 
@@ -1805,19 +2055,44 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
     private string StatementTime => _statementTime ??= DialectScope.Clock.GetUtcNow().UtcDateTime.ToString(TemporalFormat, CultureInfo.InvariantCulture);
 
     /// <summary>Replaces a row. In a system-versioned table the replaced version moves to the history table first.</summary>
-    private void WriteUpdate(TableData table, long rowId, object?[] row)
+    private bool WriteUpdate(TableData table, long rowId, object?[] row)
     {
+        RefuseIfAppendOnly(table.Def.Name);
         var old = (object?[])table.Rows[rowId].Clone();
-        FireTriggers(table, "UPDATE", before: true, old, row);
+        for (var i = 0; i < table.Def.Columns.Count; i++)
+        {
+            var column = table.Def.Columns[i];
+            if (column.OnUpdate is { } onUpdate && Equals(row[i], old[i]) && !row.SequenceEqual(old))
+            {
+                row[i] = SqlValue.Coerce(Value(onUpdate), column.Affinity, column.Name, column.MaxLength);
+            }
+        }
+
+        if (!FireTriggers(table, "UPDATE", before: true, old, row))
+        {
+            return false;
+        }
+
+        CheckRow(table.Def, row);
+        CheckExclusions(table, row, rowId);
+        _capture?.Add(table.Def.Name, "UPDATE", old, row);
         ArchiveVersion(table, rowId);
         table.Update(rowId, row);
         FireTriggers(table, "UPDATE", before: false, old, row);
+        return true;
     }
 
     /// <summary>Inserts a row, running the table's INSERT triggers before and after the write.</summary>
-    private void WriteInsert(TableData table, object?[] row)
+    private bool WriteInsert(TableData table, object?[] row)
     {
-        FireTriggers(table, "INSERT", before: true, oldRow: null, row);
+        if (!FireTriggers(table, "INSERT", before: true, oldRow: null, row))
+        {
+            return false;
+        }
+
+        CheckRow(table.Def, row);
+        CheckExclusions(table, row, null);
+        _capture?.Add(table.Def.Name, "INSERT", null, row);
         var rowId = table.Insert(row);
         if (ConnectionState is { } state)
         {
@@ -1827,16 +2102,24 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
         }
 
         FireTriggers(table, "INSERT", before: false, oldRow: null, row);
+        return true;
     }
 
     /// <summary>Deletes a row. In a system-versioned table the deleted version moves to the history table.</summary>
-    private void WriteDelete(TableData table, long rowId)
+    private bool WriteDelete(TableData table, long rowId)
     {
+        RefuseIfAppendOnly(table.Def.Name);
         var old = (object?[])table.Rows[rowId].Clone();
-        FireTriggers(table, "DELETE", before: true, old, newRow: null);
+        if (!FireTriggers(table, "DELETE", before: true, old, newRow: null))
+        {
+            return false;
+        }
+
+        _capture?.Add(table.Def.Name, "DELETE", old, null);
         ArchiveVersion(table, rowId);
         table.Delete(rowId);
         FireTriggers(table, "DELETE", before: false, old, newRow: null);
+        return true;
     }
 
     private void ArchiveVersion(TableData table, long rowId)
@@ -1945,7 +2228,7 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
     }
 
     /// <summary>Deletes a row, applying the delete action of every foreign key that refers to it.</summary>
-    private void DeleteRow(string tableName, long rowId)
+    private bool DeleteRow(string tableName, long rowId)
     {
         var table = _catalog.GetForWrite(tableName);
         var row = table.Rows[rowId];
@@ -1990,6 +2273,13 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
                             SetDependentsNull(child, fk, dependents);
                             break;
 
+                        case ReferentialAction.SetDefault:
+                            SetDependents(child, fk, dependents, (childDef, i) => DefaultValueOf(childDef, childDef.Columns[fk.ColumnPosition(childDef, i)]));
+                            break;
+
+                        case ReferentialAction.NoAction when fk.Deferred && DeferForeignKeys:
+                            break;
+
                         case ReferentialAction.NoAction:
                             // Checked at the end of the statement: a dependent the statement also deletes is no violation.
                             _pendingNoAction.Add((child, fk, key));
@@ -2003,10 +2293,7 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
         }
 
         // A cascade through a self-referencing key can remove this row too.
-        if (table.Rows.ContainsKey(rowId))
-        {
-            WriteDelete(table, rowId);
-        }
+        return !table.Rows.ContainsKey(rowId) || WriteDelete(table, rowId);
     }
 
     private List<long> DependentRowIds(string child, ForeignKeyDef fk, object?[] key)
@@ -2020,28 +2307,69 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
             .ToList();
     }
 
-    private void SetDependentsNull(string child, ForeignKeyDef fk, List<long> dependents)
+    private void SetDependentsNull(string child, ForeignKeyDef fk, List<long> dependents) =>
+        SetDependents(child, fk, dependents, (_, _) => null);
+
+    /// <summary>Writes new foreign key values into the dependent rows, then applies the actions of keys that refer to them.</summary>
+    private void SetDependents(string child, ForeignKeyDef fk, List<long> dependents, Func<TableDef, int, object?> value)
     {
         var childTable = _catalog.GetForWrite(child);
         var columns = fk.Columns.Select(c => ColumnIndex(childTable.Def, c)).ToArray();
         foreach (var dependent in dependents)
         {
-            var row = (object?[])childTable.Rows[dependent].Clone();
-            foreach (var column in columns)
+            var old = childTable.Rows[dependent];
+            var row = (object?[])old.Clone();
+            for (var i = 0; i < columns.Length; i++)
             {
-                row[column] = null;
+                row[columns[i]] = value(childTable.Def, i);
             }
 
             CheckRow(childTable.Def, row);
+            CheckReferencedKeyChange(childTable.Def, old, row);
             WriteUpdate(childTable, dependent, row);
+            _writtenRows.Add((childTable.Def, row));
+        }
+    }
+
+    private object? DefaultValueOf(TableDef def, ColumnDef column)
+    {
+        if (column.Default is not { } expression)
+        {
+            return null;
+        }
+
+        var value = Evaluator.Eval(expression, new EvalContext(RowEvaluator.ScopeOf(def), EvalContext.NoRow, _parameters, this));
+        return SqlValue.Coerce(value, column.Affinity, column.Name, column.MaxLength);
+    }
+
+    /// <summary>
+    /// The checks a commit makes for the keys declared DEFERRABLE INITIALLY DEFERRED: every row of their tables must have
+    /// its principal row.
+    /// </summary>
+    internal void CheckDeferredForeignKeys()
+    {
+        foreach (var table in _catalog.Tables)
+        {
+            if (table.Def.ForeignKeys.Any(fk => fk.Deferred))
+            {
+                foreach (var row in table.Rows.Values)
+                {
+                    CheckForeignKeys(table.Def, row, deferredOnly: true);
+                }
+            }
         }
     }
 
     /// <summary>Checks that the foreign keys of a written row have a principal row in the state the statement leaves.</summary>
-    private void CheckForeignKeys(TableDef def, object?[] row)
+    private void CheckForeignKeys(TableDef def, object?[] row, bool deferredOnly = false)
     {
         foreach (var fk in def.ForeignKeys)
         {
+            if (fk.Deferred ? DeferForeignKeys && !deferredOnly : deferredOnly)
+            {
+                continue;
+            }
+
             var key = fk.Columns.Select(c => row[ColumnIndex(def, c)]).ToArray();
             if (key.Any(k => k is null))
             {
@@ -2085,8 +2413,28 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
                     continue;
                 }
 
-                if (fk.OnDelete == ReferentialAction.NoAction)
+                switch (fk.OnUpdate)
                 {
+                    case ReferentialAction.Cascade:
+                        SetDependents(child, fk, DependentRowIds(child, fk, oldKey), (_, i) => newKey[i]);
+                        continue;
+
+                    case ReferentialAction.SetNull:
+                        SetDependentsNull(child, fk, DependentRowIds(child, fk, oldKey));
+                        continue;
+
+                    case ReferentialAction.SetDefault:
+                        SetDependents(child, fk, DependentRowIds(child, fk, oldKey), (childDef, i) => DefaultValueOf(childDef, childDef.Columns[fk.ColumnPosition(childDef, i)]));
+                        continue;
+                }
+
+                if (fk.OnUpdate == ReferentialAction.NoAction)
+                {
+                    if (fk.Deferred && DeferForeignKeys)
+                    {
+                        continue;
+                    }
+
                     // The key may be restored by another row of this statement; checked at the end of the statement.
                     _pendingNoAction.Add((child, fk, oldKey));
                     continue;
@@ -2138,6 +2486,22 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
 
         for (var i = 0; i < def.Columns.Count; i++)
         {
+            var store = def.Columns[i].StoreType;
+            if (row[i] is long number && StoreTypes.IntegerRange(store) is var (low, high) && (number < low || number > high))
+            {
+                throw new RelationalInMemoryException(
+                    RelationalInMemoryErrorCode.InvalidValue,
+                    $"Arithmetic overflow: {number} is out of range for column {def.Name}.{def.Columns[i].Name} of type {store}.");
+            }
+
+            if (row[i] is string fixedText && StoreTypes.PaddedLength(store) is { } length && fixedText.Length < length)
+            {
+                row[i] = fixedText.PadRight(length);
+            }
+        }
+
+        for (var i = 0; i < def.Columns.Count; i++)
+        {
             if (def.Columns[i].NotNull && row[i] is null)
             {
                 throw new RelationalInMemoryException(
@@ -2146,7 +2510,7 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
             }
         }
 
-        var context = new EvalContext(RowEvaluator.ScopeOf(def), row, _parameters, null);
+        var context = new EvalContext(RowEvaluator.ScopeOf(def), row, _parameters, this);
         // Redshift and Snowflake do not enforce CHECK constraints: they are declared, and a row that breaks one is accepted.
         var checks = Dialect.EnforcesChecks(DialectScope.Current) ? def.Checks : Array.Empty<CheckDef>();
         foreach (var check in checks)
@@ -2172,17 +2536,29 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
             RelationalInMemoryErrorCode.ForeignKeyViolation,
             $"FOREIGN KEY constraint failed on {table}({string.Join(", ", columns)}): {reason}.");
 
-    private QueryResult Returning(IReadOnlyList<SelectItem>? items, TableDef def, List<object?[]> rows, long affected, string? alias = null)
+    private QueryResult Returning(
+        IReadOnlyList<SelectItem>? items, TableDef def, IEnumerable<(object?[]? Old, object?[]? New, string Action)> changes, long affected, string? alias = null)
     {
         if (items is null)
         {
             return QueryResult.Empty(affected);
         }
 
-        var scope = RowEvaluator.ScopeOf(def, alias);
+        // OUTPUT reads inserted.* and deleted.*; RETURNING reads the new row, or the old one of a delete. Both can read the action.
+        var output = items is OutputList;
+        var table = RowEvaluator.ScopeOf(def, alias).Columns;
+        var scope = new Scope(output
+            ? RowEvaluator.ScopeOf(def, "inserted").Columns.Concat(RowEvaluator.ScopeOf(def, "deleted").Columns).ToList()
+            : table);
+        var extended = new Scope(scope.Columns.Append(new ScopeColumn(string.Empty, "$action", null)).ToList());
         var projections = ExpandItems(items, scope);
-        var context = new EvalContext(scope, EvalContext.NoRow, _parameters, this);
-        var projected = rows.Select(row => Project(projections, context.WithRow(row))).ToList();
+        var context = new EvalContext(extended, EvalContext.NoRow, _parameters, this);
+        var empty = new object?[def.Columns.Count];
+        var projected = changes.Select(change =>
+        {
+            var current = output ? Concat(change.New ?? empty, change.Old ?? empty) : change.New ?? change.Old!;
+            return Project(projections, context.WithRow([.. current, change.Action]));
+        }).ToList();
         return new QueryResult(projections.Select(p => p.Name).ToArray(), projected, affected);
     }
 
@@ -2299,6 +2675,8 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
 
         _catalog.Remove(s.Table);
 
+        ForgetTableObjects(s.Table);
+
         // The triggers on a dropped table go with it.
         foreach (var key in _catalog.Objects.OfType<TriggerDef>()
             .Where(t => string.Equals(t.Table, s.Table, StringComparison.OrdinalIgnoreCase))
@@ -2313,6 +2691,12 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
 
     private QueryResult AlterTable(AlterTableStmt s)
     {
+        if (s.Actions is [AddExclusionAction add])
+        {
+            return CreateExclusion(add.Create);
+        }
+
+        RefuseUnsafeAlter(s);
         new AlterTableRunner(_catalog, _foreignKeys).Run(s);
         return QueryResult.Empty();
     }
@@ -2332,6 +2716,12 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
 
     private QueryResult DropIndex(DropIndexStmt s)
     {
+        if (_catalog.FindObject("exclusion:" + s.Name) is not null)
+        {
+            _catalog.SetObject("exclusion:" + s.Name, null);
+            return QueryResult.Empty();
+        }
+
         var owner = _catalog.Tables
             .Select(t => (Table: t, Index: t.Def.Indexes.FirstOrDefault(i => string.Equals(i.Name, s.Name, StringComparison.OrdinalIgnoreCase))))
             .FirstOrDefault(pair => pair.Index is not null);
@@ -2496,7 +2886,7 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
                             fk.PrincipalTable,
                             fk.Columns[seq],
                             fk.PrincipalColumns[seq],
-                            "NO ACTION",
+                            ActionText(fk.OnUpdate),
                             ActionText(fk.OnDelete),
                             "NONE",
                         });
@@ -2551,6 +2941,7 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
     {
         ReferentialAction.Cascade => "CASCADE",
         ReferentialAction.SetNull => "SET NULL",
+        ReferentialAction.SetDefault => "SET DEFAULT",
         ReferentialAction.Restrict => "RESTRICT",
         _ => "NO ACTION",
     };

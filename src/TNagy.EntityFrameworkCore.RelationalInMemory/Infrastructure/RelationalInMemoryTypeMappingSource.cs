@@ -38,12 +38,13 @@ public sealed class RelationalInMemoryTypeMappingSource : RelationalTypeMappingS
         RelationalTypeMapping Map(StoreKind kind, ValueConverter? converter = null) =>
             new RelationalInMemoryTypeMapping(clrType, Dialect.TypeName(_compatibility, kind), _compatibility, converter);
 
-        if (clrType == typeof(int) || clrType == typeof(uint))
+        // An unsigned type is stored in the next wider signed type, so its largest value fits, as the real providers do.
+        if (clrType == typeof(int) || clrType == typeof(ushort))
         {
             return Map(StoreKind.Int32);
         }
 
-        if (clrType == typeof(long))
+        if (clrType == typeof(long) || clrType == typeof(uint))
         {
             return Map(StoreKind.Int64);
         }
@@ -58,7 +59,7 @@ public sealed class RelationalInMemoryTypeMappingSource : RelationalTypeMappingS
                     s => ulong.Parse(s, NumberStyles.None, CultureInfo.InvariantCulture)));
         }
 
-        if (clrType == typeof(short) || clrType == typeof(ushort) || clrType == typeof(byte) || clrType == typeof(sbyte))
+        if (clrType == typeof(short) || clrType == typeof(byte) || clrType == typeof(sbyte))
         {
             return Map(StoreKind.Int16);
         }

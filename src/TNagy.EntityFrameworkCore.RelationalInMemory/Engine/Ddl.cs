@@ -66,7 +66,7 @@ internal static class Ddl
 
         foreach (var fk in def.ForeignKeys)
         {
-            var action = ActionText(compatibility, fk.OnDelete);
+            var action = ActionText(compatibility, fk.OnDelete) + UpdateText(compatibility, fk.OnUpdate) + (fk.Deferred ? " DEFERRABLE INITIALLY DEFERRED" : string.Empty);
             var constraint = fk.Name is null ? string.Empty : $"CONSTRAINT {Quote(compatibility, fk.Name)} ";
             parts.Add(
                 $"{constraint}FOREIGN KEY ({Columns(compatibility, fk.Columns)}) REFERENCES {Quote(compatibility, fk.PrincipalTable)} ({Columns(compatibility, fk.PrincipalColumns)}){action}");
@@ -146,6 +146,7 @@ internal static class Ddl
         {
             ReferentialAction.Cascade => "CASCADE",
             ReferentialAction.SetNull => "SET NULL",
+            ReferentialAction.SetDefault => "SET DEFAULT",
             ReferentialAction.Restrict => Dialect.IsSqlServerFamily(compatibility) || compatibility is RelationalInMemoryCompatibility.Firebird
                 ? "NO ACTION"
                 : "RESTRICT",
@@ -159,6 +160,15 @@ internal static class Ddl
 
         return $" ON DELETE {text}";
     }
+
+    private static string UpdateText(RelationalInMemoryCompatibility compatibility, ReferentialAction action) =>
+        !Dialect.EnforcesForeignKeys(compatibility) || action == ReferentialAction.NoAction ? string.Empty : " ON UPDATE " + action switch
+        {
+            ReferentialAction.Cascade => "CASCADE",
+            ReferentialAction.SetNull => "SET NULL",
+            ReferentialAction.SetDefault => "SET DEFAULT",
+            _ => "RESTRICT",
+        };
 
     /// <summary>The key columns of an index, with DESC after each descending column.</summary>
     private static string IndexColumns(RelationalInMemoryCompatibility compatibility, IndexDef index) =>

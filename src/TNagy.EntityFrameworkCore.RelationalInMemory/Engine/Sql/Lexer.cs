@@ -24,9 +24,9 @@ internal readonly record struct Token(TokenKind Kind, string Text, object? Value
 /// </summary>
 internal sealed class Lexer
 {
-    private static readonly string[] ThreeCharSymbols = ["<=>", "!~*", "->>", "#>>"];
+    private static readonly string[] ThreeCharSymbols = ["<=>", "<->", "<#>", "!~*", "->>", "#>>"];
 
-    private static readonly string[] TwoCharSymbols = ["<=", ">=", "<>", "!=", "==", "||", "::", "<<", ">>", "!~", "~*", "&&", "->", "@>", "<@", "?|", "?&", "#>"];
+    private static readonly string[] TwoCharSymbols = ["@@", "<=", ">=", "<>", "!=", "==", "||", "::", "<<", ">>", "!~", "~*", "&&", "->", "@>", "<@", "?|", "?&", "#>"];
 
     private readonly string _sql;
     private readonly RelationalInMemoryCompatibility _compatibility;
@@ -90,6 +90,43 @@ internal sealed class Lexer
             return ReadString(start);
         }
 
+        if (c == '$' && string.Compare(_sql, _pos, "$action", 0, 7, StringComparison.OrdinalIgnoreCase) == 0)
+        {
+            _pos += 7;
+            return new Token(TokenKind.Word, "$action", "$action", start, _pos);
+        }
+
+        // PostgreSQL's dollar quoting, $$body$$ or $tag$body$tag$, and positional parameters $1.
+        if (c == '$')
+        {
+            var close = _pos + 1;
+            while (close < _sql.Length && (char.IsLetterOrDigit(_sql[close]) || _sql[close] == '_'))
+            {
+                close++;
+            }
+
+            if (close < _sql.Length && _sql[close] == '$' && !(close > _pos + 1 && char.IsDigit(_sql[_pos + 1])))
+            {
+                var tag = _sql[_pos..(close + 1)];
+                var end = _sql.IndexOf(tag, close + 1, StringComparison.Ordinal);
+                if (end < 0)
+                {
+                    throw Error("Unterminated dollar-quoted text.", start);
+                }
+
+                var body = _sql[(close + 1)..end];
+                _pos = end + tag.Length;
+                return new Token(TokenKind.String, body, body, start, _pos);
+            }
+
+            if (close > _pos + 1 && _sql[(_pos + 1)..close].All(char.IsDigit))
+            {
+                var number = _sql[(_pos + 1)..close];
+                _pos = close;
+                return new Token(TokenKind.Parameter, number, number, start, _pos);
+            }
+        }
+
         // In the MySQL family a double quote starts a string (ANSI_QUOTES is off); elsewhere it quotes an identifier.
         if (c == '"' && StringsAreMySqlStyle)
         {
@@ -130,9 +167,17 @@ internal sealed class Lexer
             return new Token(TokenKind.Blob, hex, Convert.FromHexString(hex.Length % 2 == 0 ? hex : "0" + hex), start, _pos);
         }
 
-        if (char.IsLetter(c) || c == '_')
+        // SQL Server's temporary table names, #name and ##name.
+        var temporaryName = c == '#' && Dialect.IsSqlServerFamily(_compatibility) && _pos + 1 < _sql.Length
+            && (char.IsLetter(_sql[_pos + 1]) || _sql[_pos + 1] == '_' || _sql[_pos + 1] == '#');
+        if (temporaryName)
         {
-            while (_pos < _sql.Length && (char.IsLetterOrDigit(_sql[_pos]) || _sql[_pos] == '_' || _sql[_pos] == '$' || _sql[_pos] == '#'))
+            _pos++;
+        }
+
+        if (char.IsLetter(c) || c == '_' || temporaryName)
+        {
+            while (_pos < _sql.Length && (char.IsLetterOrDigit(_sql[_pos]) || _sql[_pos] == '_' || _sql[_pos] == '$' || (_sql[_pos] == '#' && !(_pos + 1 < _sql.Length && _sql[_pos + 1] == '>'))))
             {
                 _pos++;
             }
@@ -140,12 +185,25 @@ internal sealed class Lexer
             return new Token(TokenKind.Word, _sql[start.._pos], null, start, _pos);
         }
 
-        if (char.IsDigit(c) || (c == '.' && _pos + 1 < _sql.Length && char.IsDigit(_sql[_pos + 1])))
+        if (char.IsDigit(c) || (c == '.' && _pos + 1 < _sql.Length && char.IsDigit(_sql[_pos + 1]) && !(_pos > 0 && _sql[_pos - 1] == '.')))
         {
             return ReadNumber(start);
         }
 
-        if ((c == '@' || c == ':') && _pos + 1 < _sql.Length && (char.IsLetter(_sql[_pos + 1]) || _sql[_pos + 1] == '_'))
+        // SQL Server's system functions, @@ROWCOUNT and @@IDENTITY.
+        if (c == '@' && _pos + 2 < _sql.Length && _sql[_pos + 1] == '@' && char.IsLetter(_sql[_pos + 2]))
+        {
+            _pos += 2;
+            while (_pos < _sql.Length && (char.IsLetterOrDigit(_sql[_pos]) || _sql[_pos] == '_'))
+            {
+                _pos++;
+            }
+
+            return new Token(TokenKind.Word, _sql[start.._pos], null, start, _pos);
+        }
+
+        if ((c == '@' || c == ':') && _pos + 1 < _sql.Length && (char.IsLetter(_sql[_pos + 1]) || _sql[_pos + 1] == '_'
+            || (c == ':' && char.IsDigit(_sql[_pos + 1]) && _compatibility == RelationalInMemoryCompatibility.Oracle)))
         {
             _pos++;
             while (_pos < _sql.Length && (char.IsLetterOrDigit(_sql[_pos]) || _sql[_pos] == '_'))
@@ -175,7 +233,7 @@ internal sealed class Lexer
             }
         }
 
-        if ("()+-*/%=<>,.;|&^~!#?[]".Contains(c))
+        if ("()+-*/%=<>,.;|&^~!#?[]:{}".Contains(c))
         {
             _pos++;
             return new Token(TokenKind.Symbol, c.ToString(), null, start, _pos);
@@ -232,7 +290,8 @@ internal sealed class Lexer
             _pos++;
         }
 
-        if (_pos < _sql.Length && _sql[_pos] == '.')
+        // "1..5" is a FOR range, not the number 1. followed by .5
+        if (_pos < _sql.Length && _sql[_pos] == '.' && !(_pos + 1 < _sql.Length && _sql[_pos + 1] == '.'))
         {
             isReal = true;
             _pos++;

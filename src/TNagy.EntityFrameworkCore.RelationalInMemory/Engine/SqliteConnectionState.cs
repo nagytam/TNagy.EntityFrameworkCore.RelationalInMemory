@@ -11,4 +11,7 @@ internal sealed class SqliteConnectionState
     public long TotalChanges { get; set; }
 
     public long LastInsertRowId { get; set; }
+
+    /// <summary>Package variables, by name and the ordinal of the package body, so that replacing the body resets them.</summary>
+    public Dictionary<string, object?> PackageValues { get; } = new(StringComparer.OrdinalIgnoreCase);
 }

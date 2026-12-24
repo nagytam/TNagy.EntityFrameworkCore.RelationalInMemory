@@ -10,7 +10,7 @@ namespace TNagy.EntityFrameworkCore.RelationalInMemory.Engine;
 /// </summary>
 /// <remarks>
 /// Not supported: a column that is part of a key, index or check constraint cannot be renamed or dropped while it is in use;
-/// renaming a table that a view mentions; generated columns added later; primary keys dropped; identity columns added later.
+/// renaming a table that a view mentions; identity columns added later, and dropping a primary key that a foreign key refers to.
 /// </remarks>
 internal sealed class AlterTableRunner
 {
@@ -49,6 +49,7 @@ internal sealed class AlterTableRunner
                 case AddCheckAction check: AddCheck(table, check.Check); break;
                 case AddPrimaryKeyAction primaryKey: AddPrimaryKey(table, primaryKey.Columns); break;
                 case DropConstraintAction drop: DropConstraint(table, drop); break;
+                case DropPrimaryKeyAction: DropPrimaryKey(table); break;
                 default:
                     throw NotSupported("This ALTER TABLE action is not supported.");
             }
@@ -72,9 +73,28 @@ internal sealed class AlterTableRunner
             throw NotSupported($"Column {column.Name} already exists in {table}.");
         }
 
-        if (column.Generated is not null || column.Autoincrement)
+        if (column.Autoincrement)
         {
-            throw NotSupported($"Column {column.Name} cannot be added by ALTER TABLE: generated and identity columns are not supported.");
+            throw NotSupported($"Column {column.Name} cannot be added by ALTER TABLE: identity columns are not supported.");
+        }
+
+        if (column.Generated is { } generated)
+        {
+            var generatedDef = Define(def, columns: def.Columns.Append(column).ToList());
+            var scope = RowEvaluator.ScopeOf(generatedDef);
+            Install(Rebuild(current, generatedDef, row =>
+            {
+                object?[] extended = [.. row, null];
+                var value = Evaluator.Eval(generated, new EvalContext(scope, extended, NoParameters, runner: null));
+                extended[^1] = SqlValue.Coerce(value, column.Affinity, column.Name, column.MaxLength);
+                if (column.NotNull && extended[^1] is null)
+                {
+                    throw NotNullViolation($"Column {column.Name} contains null values.");
+                }
+
+                return extended;
+            }));
+            return;
         }
 
         var fill = DefaultValue(column, def);
@@ -396,6 +416,14 @@ internal sealed class AlterTableRunner
             updated = Define(def, checks: def.Checks.Where(c => !Named(c.Name, action.Name)).ToList());
         }
 
+        // The primary key's name is not kept, so the dialects' default names stand for it.
+        if (updated is null && def.PrimaryKey is not null
+            && new[] { "PRIMARY", "PK_" + table, table + "_pkey", table + "_pk", "PK" }.Any(n => Same(n, action.Name)))
+        {
+            DropPrimaryKey(table);
+            return;
+        }
+
         if (updated is null)
         {
             if (action.IfExists)
@@ -407,6 +435,23 @@ internal sealed class AlterTableRunner
         }
 
         Install(current.WithDefinition(updated));
+    }
+
+    private void DropPrimaryKey(string table)
+    {
+        var current = _catalog.Get(table);
+        var def = current.Def;
+        var key = def.PrimaryKey ?? throw NotFound($"Table {table} has no primary key.");
+        if (OtherTablesReferencing(table).Append(current).Any(t => t.Def.ForeignKeys.Any(fk =>
+            string.Equals(fk.PrincipalTable, table, StringComparison.OrdinalIgnoreCase)
+            && fk.PrincipalColumns.Length == key.Length && fk.PrincipalColumns.All(c => key.Any(k => Same(k, c))))))
+        {
+            throw NotSupported($"The primary key of {table} cannot be dropped: a foreign key refers to it.");
+        }
+
+        var columns = def.Columns.Select(c => c with { Autoincrement = false }).ToList();
+        var updated = new TableDef(def.Name, columns, null, def.ForeignKeys, def.Checks, def.Indexes) { Versioning = def.Versioning };
+        Install(Rebuild(current, updated, row => row));
     }
 
     // ---- helpers ----

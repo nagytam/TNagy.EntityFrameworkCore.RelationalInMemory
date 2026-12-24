@@ -7,11 +7,20 @@ namespace TNagy.EntityFrameworkCore.RelationalInMemory.Engine;
 /// </summary>
 internal sealed class SequenceStore
 {
-    private sealed class State(long next, long increment)
+    private sealed class State(long next, long increment, long? minimum, long? maximum, bool cycle)
     {
         public long Next { get; set; } = next;
 
-        public long Increment { get; } = increment;
+        public long Increment { get; set; } = increment;
+
+        public long? Minimum { get; } = minimum;
+
+        public long? Maximum { get; } = maximum;
+
+        public bool Cycle { get; } = cycle;
+
+        /// <summary>True when the last value was at a bound and the sequence does not cycle.</summary>
+        public bool Exhausted { get; set; }
 
         /// <summary>The last value handed out, or null before the first NEXTVAL.</summary>
         public long? Last { get; set; }
@@ -29,7 +38,7 @@ internal sealed class SequenceStore
     }
 
     /// <summary>Creates a sequence. Returns false, without changing anything, when it exists and <paramref name="ifNotExists"/> is set.</summary>
-    public bool Create(string name, long start, long increment, bool ifNotExists)
+    public bool Create(string name, long start, long increment, bool ifNotExists, long? minimum = null, long? maximum = null, bool cycle = false)
     {
         lock (_gate)
         {
@@ -48,7 +57,12 @@ internal sealed class SequenceStore
                 throw new RelationalInMemoryException(RelationalInMemoryErrorCode.InvalidValue, "INCREMENT BY must not be zero.");
             }
 
-            _sequences[name] = new State(start, increment);
+            if (minimum > maximum || start < minimum || start > maximum)
+            {
+                throw new RelationalInMemoryException(RelationalInMemoryErrorCode.InvalidValue, $"START of sequence {name} is outside MINVALUE and MAXVALUE.");
+            }
+
+            _sequences[name] = new State(start, increment, minimum, maximum, cycle);
             return true;
         }
     }
@@ -70,10 +84,50 @@ internal sealed class SequenceStore
         lock (_gate)
         {
             var state = Find(name);
+            if (state.Exhausted)
+            {
+                throw new RelationalInMemoryException(RelationalInMemoryErrorCode.InvalidValue, $"Sequence {name} has reached its limit.");
+            }
+
             var value = state.Next;
-            state.Next += state.Increment;
+            var high = state.Maximum ?? long.MaxValue;
+            var low = state.Minimum ?? long.MinValue;
+            var fits = state.Increment > 0 ? value <= high - state.Increment : value >= low - state.Increment;
+            if (fits)
+            {
+                state.Next = value + state.Increment;
+            }
+            else if (state.Cycle)
+            {
+                state.Next = state.Increment > 0 ? state.Minimum ?? 1 : state.Maximum ?? -1;
+            }
+            else
+            {
+                state.Exhausted = true;
+            }
+
             state.Last = value;
             return value;
+        }
+    }
+
+    /// <summary>ALTER SEQUENCE: restarts or changes the step.</summary>
+    public void Alter(string name, long? restart, long? increment)
+    {
+        lock (_gate)
+        {
+            var state = Find(name);
+            if (increment == 0)
+            {
+                throw new RelationalInMemoryException(RelationalInMemoryErrorCode.InvalidValue, "INCREMENT BY must not be zero.");
+            }
+
+            state.Increment = increment ?? state.Increment;
+            if (restart is { } value)
+            {
+                state.Next = value;
+                state.Exhausted = false;
+            }
         }
     }
 
