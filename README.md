@@ -779,6 +779,45 @@ var options = new DbContextOptionsBuilder<AppDbContext>()
 - A `ConnectionLost` fault closes the connection, as a lost connection does. The open transaction is rolled back, and the next
   command opens the connection again.
 - `Injected` counts the faults raised. A failing statement has no effect.
+- `FailAt(index, code)` fails one statement by its position in the run, counting every statement from zero and ignoring
+  the SQL, so a test can break the Nth statement of a scenario. Commits are not counted.
+- `FailRandomly(code, probability, seed, sqlContains)` fails each matching statement with the given probability. The
+  seed makes the failures repeatable: the same seed and statement sequence fail the same statements.
+- `Log` lists every fault raised, with its statement position (null for a commit), the SQL and the error code. `Clear()`
+  removes the rules and keeps the log. `StatementsSeen` counts the statements the injector has checked.
+
+### Diagnostics: failure dumps and parse trees
+
+`RelationalInMemoryDiagnostics` has two helpers for debugging and for test failure messages.
+
+`DumpFailure(context, maxStatements)` describes what the context's database did: its dialect, the writer lock and the
+open transactions, the most recent recorded statements with their parameters, durations and errors, the injected
+faults, and any excessive-statement violations. Append it to an assertion message:
+
+```csharp
+try
+{
+    await service.TransferAsync(from, to, amount);
+}
+catch (Exception)
+{
+    Console.Error.WriteLine(RelationalInMemoryDiagnostics.DumpFailure(context));
+    throw;
+}
+```
+
+The lock state is read from the named database registry, so it appears only for a named database that is still alive.
+Statements appear only when the context was built with `RecordStatements()`, and faults only with `InjectFaults()`.
+
+`DumpParseTree(sql, compatibility)` parses a statement with the engine's parser and returns its tree, one node per line
+with its properties indented. `DumpExpressionTree(sql, compatibility)` does the same for a standalone expression. The
+engine has no separate query planner, so the parse tree is the plan it evaluates. A parse failure raises the engine's
+`RelationalInMemoryException`:
+
+```csharp
+Console.WriteLine(RelationalInMemoryDiagnostics.DumpParseTree(
+    "SELECT \"Name\" FROM \"Customers\" WHERE \"Id\" = @id"));
+```
 
 ### Retrying transient failures
 
