@@ -89,6 +89,9 @@ public class CompatibilityTests : RelationalInMemoryTestBase
     [DataRow(RelationalInMemoryCompatibility.Informix)]
     [DataRow(RelationalInMemoryCompatibility.Databricks)]
     [DataRow(RelationalInMemoryCompatibility.AzureSynapse)]
+    [DataRow(RelationalInMemoryCompatibility.Sybase)]
+    [DataRow(RelationalInMemoryCompatibility.Ingres)]
+    [DataRow(RelationalInMemoryCompatibility.Doris)]
     public void EveryDialect_RunsTheSameEntityWorkflow(RelationalInMemoryCompatibility compatibility)
     {
         using var context = ContextFor(compatibility);
@@ -104,10 +107,11 @@ public class CompatibilityTests : RelationalInMemoryTestBase
         Assert.AreEqual("Alice", context.Customers.Include(c => c.Orders).Single().Name);
 
         // The order references the customer with ON DELETE RESTRICT, so the raw delete is rejected where keys are enforced.
-        // Redshift, Snowflake, Databricks and Azure Synapse declare the foreign key without enforcing it, so the delete goes through there.
+        // Redshift, Snowflake, Databricks, Azure Synapse and Doris declare the foreign key without enforcing it, so the delete goes through there.
         var failure = FailureOf(context, "DELETE FROM Customers");
         if (compatibility is RelationalInMemoryCompatibility.Redshift or RelationalInMemoryCompatibility.Snowflake
-            or RelationalInMemoryCompatibility.Databricks or RelationalInMemoryCompatibility.AzureSynapse)
+            or RelationalInMemoryCompatibility.Databricks or RelationalInMemoryCompatibility.AzureSynapse
+            or RelationalInMemoryCompatibility.Doris)
         {
             Assert.IsNull(failure, "the foreign key is declared but not enforced");
         }
@@ -356,6 +360,9 @@ public class CompatibilityTests : RelationalInMemoryTestBase
     [DataRow(RelationalInMemoryCompatibility.Informix)]
     [DataRow(RelationalInMemoryCompatibility.Databricks)]
     [DataRow(RelationalInMemoryCompatibility.AzureSynapse)]
+    [DataRow(RelationalInMemoryCompatibility.Sybase)]
+    [DataRow(RelationalInMemoryCompatibility.Ingres)]
+    [DataRow(RelationalInMemoryCompatibility.Doris)]
     public void Backup_RoundTrips_InEveryDialect(RelationalInMemoryCompatibility compatibility)
     {
         var file = Path.Combine(Path.GetTempPath(), $"compat-{Guid.NewGuid():N}.xml");

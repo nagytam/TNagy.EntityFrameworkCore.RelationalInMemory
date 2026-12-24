@@ -39,7 +39,7 @@ internal sealed class Lexer
     }
 
     private bool IsMySqlFamily => _compatibility is RelationalInMemoryCompatibility.MySql or RelationalInMemoryCompatibility.MariaDb
-        or RelationalInMemoryCompatibility.TiDb;
+        or RelationalInMemoryCompatibility.TiDb or RelationalInMemoryCompatibility.Doris;
 
     /// <summary>Databricks writes backslash escapes in strings and reads a double quote as a string, as the MySQL family does.</summary>
     private bool StringsAreMySqlStyle => IsMySqlFamily || _compatibility == RelationalInMemoryCompatibility.Databricks;
