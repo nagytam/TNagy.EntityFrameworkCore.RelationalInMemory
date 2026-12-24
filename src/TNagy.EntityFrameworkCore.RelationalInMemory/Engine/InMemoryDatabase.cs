@@ -123,6 +123,23 @@ internal sealed class InMemoryDatabase
     /// <summary>True when the committed state has at least one table.</summary>
     public bool HasTables() => Committed.Tables.Any();
 
+    /// <summary>Puts a restored database in this one's place, once no transaction is writing.</summary>
+    public void Replace(Catalog restored)
+    {
+        AcquireWriter();
+        try
+        {
+            lock (_publishGate)
+            {
+                Committed = restored;
+            }
+        }
+        finally
+        {
+            WriterLock.Release();
+        }
+    }
+
     /// <summary>Removes every table and row. Used by <c>EnsureDeleted</c> on an unnamed database.</summary>
     public void Reset()
     {

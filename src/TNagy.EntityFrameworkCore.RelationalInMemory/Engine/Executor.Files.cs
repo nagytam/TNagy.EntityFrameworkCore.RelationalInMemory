@@ -74,13 +74,7 @@ internal sealed partial class Executor
     private QueryResult Copy(CopyStmt s)
     {
         DemandSuperuser("read or write files");
-        // SQL run against a test database must not reach the rest of the machine's files.
-        var temporary = Path.GetFullPath(Path.GetTempPath());
-        var path = Path.GetFullPath(s.Path);
-        if (!path.StartsWith(Path.TrimEndingDirectorySeparator(temporary) + Path.DirectorySeparatorChar, StringComparison.Ordinal))
-        {
-            throw Unsupported($"COPY reads and writes files under the temporary directory only ({temporary}), not {s.Path}.");
-        }
+        var path = TemporaryFiles.Require(s.Path, "COPY");
 
         s = s with { Path = path };
         try

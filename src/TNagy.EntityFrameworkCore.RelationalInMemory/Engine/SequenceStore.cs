@@ -29,6 +29,30 @@ internal sealed class SequenceStore
         public long? Last { get; set; }
     }
 
+    /// <summary>One sequence as a backup saves it.</summary>
+    internal sealed record Definition(long Next, long Start, long Increment, long? Minimum, long? Maximum, bool Cycle, bool Exhausted);
+
+    public IReadOnlyList<(string Name, Definition State)> Definitions()
+    {
+        lock (_gate)
+        {
+            return _sequences.OrderBy(s => s.Key, StringComparer.OrdinalIgnoreCase)
+                .Select(s => (s.Key, new Definition(s.Value.Next, s.Value.Start, s.Value.Increment, s.Value.Minimum, s.Value.Maximum, s.Value.Cycle, s.Value.Exhausted)))
+                .ToList();
+        }
+    }
+
+    public void SetState(string name, long next, long start, bool exhausted)
+    {
+        lock (_gate)
+        {
+            var state = Find(name);
+            state.Next = next;
+            state.Start = start;
+            state.Exhausted = exhausted;
+        }
+    }
+
     private readonly Dictionary<string, State> _sequences = new(StringComparer.OrdinalIgnoreCase);
     private readonly object _gate = new();
 

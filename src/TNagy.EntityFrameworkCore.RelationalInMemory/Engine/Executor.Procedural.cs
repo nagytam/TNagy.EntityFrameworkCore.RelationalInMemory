@@ -274,7 +274,7 @@ internal sealed partial class Executor
     private bool InsteadOf(string table, string @event) =>
         _catalog.FindObject("view:" + table) is ViewDef && TriggersOn(table).Any(t => !t.Disabled && t.Instead && t.Events.Contains(@event));
 
-    private bool NeedsCapture(string table) => _capture is null && TriggersOn(table).Any(t => !t.Disabled && t.PerStatement && !t.Instead);
+    private bool NeedsCapture(string table) => _capture is null && ConnectionState?.IgnoreSecurityPolicies != true && TriggersOn(table).Any(t => !t.Disabled && t.PerStatement && !t.Instead);
 
     private QueryResult WithStatementTriggers(string name, string[] events, Func<QueryResult> write)
     {

@@ -372,7 +372,8 @@ Tests are in `BatchStatementTests`.
 | MySQL | `DESCRIBE table`, `RENAME TABLE`, `HANDLER` reads in table order |
 | `FLASHBACK TABLE ... TO BEFORE DROP`, `PURGE` | Oracle. A dropped table is kept without its foreign keys |
 | `DBCC` | The consistency checks and cache clearing do nothing; `CHECKIDENT ... RESEED` sets the identity counter |
-| Refused | `ATTACH`, `DETACH`, `BACKUP`, `RESTORE`, `KILL`, `COPY` to `STDOUT` or from `STDIN` (ADO.NET has no surface for the stream), other `DBCC` commands, two-phase commit |
+| `BACKUP`, `RESTORE` | SQL Server, TiDB and H2 forms and SQLite's `VACUUM INTO`, over the XML backup |
+| Refused | `ATTACH`, `DETACH`, `KILL`, transaction log, differential and file backups, `COPY` to `STDOUT` or from `STDIN` (ADO.NET has no surface for the stream), other `DBCC` commands, two-phase commit |
 
 ## Features covered by their own test files
 
@@ -407,6 +408,7 @@ Tests are in `BatchStatementTests`.
 | Composite foreign keys are enforced after a restore | `Backup_KeepsCompositeForeignKeys_AndRejectsOrphansAfterRestore` |
 | Unsupported or foreign files are rejected | `Restore_RejectsAnUnsupportedVersion`, `Restore_RejectsAFileThatIsNotABackup` |
 | Streams and open transactions | `Backup_AndRestore_WorkWithStreams`, `Restore_InsideAnOpenTransaction_IsRejected`, `Backup_InsideAnOpenTransaction_SeesUncommittedRows` |
+| SQL `BACKUP` and `RESTORE`, sequences and triggers across a restore | `BackupStatementTests` |
 
 ## Comparison with the EF Core InMemory provider
 
