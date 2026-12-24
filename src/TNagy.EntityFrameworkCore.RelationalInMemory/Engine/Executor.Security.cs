@@ -47,6 +47,12 @@ internal sealed partial class Executor
 
     private void Demand(string table, string privilege)
     {
+        // A table variable belongs to the batch that declares it.
+        if (table.StartsWith('@'))
+        {
+            return;
+        }
+
         if (Restricted is not { } role || (_readsTransitionTables && table is "inserted" or "deleted"))
         {
             return;
@@ -71,7 +77,7 @@ internal sealed partial class Executor
     /// <summary>A role may run queries, data changes and procedural code; everything that changes the schema or security is refused.</summary>
     private void DemandFor(Statement statement)
     {
-        if (statement is not (QueryStmt or InsertStmt or UpdateStmt or DeleteStmt or MergeStmt or TruncateStmt or WithWriteStmt
+        if (statement is not (DeclareTableStmt or OnlyStmt or QueryStmt or InsertStmt or UpdateStmt or DeleteStmt or MergeStmt or TruncateStmt or WithWriteStmt
             or ExecStmt or DynamicStmt or OutputIntoStmt or SessionContextStmt or SetRoleStmt or SetSettingStmt or NoOpStmt or BlockStmt or IfStmt or WhileStmt
             or TryStmt or ReturnStmt or ReturnRowsStmt or ForRangeStmt or ForQueryStmt or LoopStmt or LabelStmt or DeclareCursorStmt
             or CursorStmt or FetchStmt or HandlerStmt or SelectIntoStmt or DeclareStmt or SetVariableStmt or SetRowStmt or AssignSelectStmt

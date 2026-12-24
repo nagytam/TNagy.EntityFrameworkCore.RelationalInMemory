@@ -147,7 +147,7 @@ internal static partial class Evaluator
     {
         "COUNT", "SUM", "AVG", "MIN", "MAX", "TOTAL", "GROUP_CONCAT", "STRING_AGG", "LISTAGG",
         "STDDEV", "STDDEV_POP", "STDDEV_SAMP", "VARIANCE", "VAR_POP", "VAR_SAMP",
-        "BOOL_AND", "BOOL_OR", "EVERY", "ARRAY_AGG", "JSON_ARRAYAGG",
+        "BOOL_AND", "BOOL_OR", "EVERY", "ARRAY_AGG", "#COLLECT", "JSON_ARRAYAGG",
         "PERCENTILE_CONT", "PERCENTILE_DISC", "MODE",
         "JSON_AGG", "JSONB_AGG", "JSON_OBJECT_AGG", "JSONB_OBJECT_AGG", "JSON_OBJECTAGG", "ANY_VALUE", "MEDIAN",
         "BIT_AND", "BIT_OR", "BIT_XOR", "CORR", "COVAR_POP", "COVAR_SAMP",
@@ -240,6 +240,10 @@ internal static partial class Evaluator
 
             case ArrayExpr arrayExpr:
                 return ArrayValues.Format(arrayExpr.Items.Select(item => Eval(item, ctx)).ToList());
+
+            // PostgreSQL holds a composite value as its record text.
+            case RowExpr { Explicit: true } record when HasRecords:
+                return RecordText(record.Items.Select(item => Eval(item, ctx)));
 
             case RowExpr:
                 throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotSupported, "A row value is only supported in a comparison, IN or OVERLAPS.");
@@ -426,7 +430,7 @@ internal static partial class Evaluator
             return left is null || right is null ? null : Bool(false);
         }
 
-        if ((binary.Left is RowExpr || binary.Right is RowExpr) && IsRowComparison(binary.Op))
+        if ((binary.Left is RowExpr || binary.Right is RowExpr) && IsRowComparison(binary.Op) && !ComparesRecord(binary))
         {
             return EvalRowComparison(binary, ctx);
         }
@@ -1353,7 +1357,7 @@ internal static partial class Evaluator
             return builtin;
         }
 
-        var keepNulls = name is "ARRAY_AGG" or "JSON_ARRAYAGG" or "JSON_AGG" or "JSONB_AGG";
+        var keepNulls = name is "#COLLECT" or "ARRAY_AGG" or "JSON_ARRAYAGG" or "JSON_AGG" or "JSONB_AGG";
         var values = new List<object>();
         var nullable = new List<object?>();
         foreach (var row in rows)
@@ -1396,6 +1400,11 @@ internal static partial class Evaluator
         if (values.Count == 0)
         {
             return null;
+        }
+
+        if (name == "#COLLECT")
+        {
+            return values.ToArray();
         }
 
         if (name is "JSON_AGG" or "JSONB_AGG")

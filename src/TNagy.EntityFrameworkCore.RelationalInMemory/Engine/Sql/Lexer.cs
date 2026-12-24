@@ -96,6 +96,19 @@ internal sealed class Lexer
             return new Token(TokenKind.Word, "$action", "$action", start, _pos);
         }
 
+        // SQL Server's graph pseudo-columns, $node_id, $edge_id, $from_id and $to_id.
+        if (c == '$' && Dialect.IsSqlServerFamily(_compatibility))
+        {
+            foreach (var pseudo in new[] { "$node_id", "$edge_id", "$from_id", "$to_id" })
+            {
+                if (string.Compare(_sql, _pos, pseudo, 0, pseudo.Length, StringComparison.OrdinalIgnoreCase) == 0)
+                {
+                    _pos += pseudo.Length;
+                    return new Token(TokenKind.Word, pseudo, pseudo, start, _pos);
+                }
+            }
+        }
+
         // PostgreSQL's dollar quoting, $$body$$ or $tag$body$tag$, and positional parameters $1.
         if (c == '$')
         {

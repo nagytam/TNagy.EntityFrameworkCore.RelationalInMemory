@@ -18,6 +18,26 @@ internal static partial class Evaluator
         }
     }
 
+    private static bool HasRecords => DialectScope.Current is RelationalInMemoryCompatibility.PostgreSql or RelationalInMemoryCompatibility.CockroachDb;
+
+    // A composite column compared with ROW(..) compares the record text.
+    private static bool ComparesRecord(BinaryOp binary) =>
+        HasRecords && (binary.Left is not (RowExpr or ScalarSubquery) || binary.Right is not (RowExpr or ScalarSubquery));
+
+    /// <summary>The text of a record: NULL is empty, and a field with a delimiter or a space is quoted.</summary>
+    internal static string RecordText(IEnumerable<object?> values) => "(" + string.Join(",", values.Select(value =>
+    {
+        if (value is null)
+        {
+            return string.Empty;
+        }
+
+        var text = Convert.ToString(value, System.Globalization.CultureInfo.InvariantCulture)!;
+        return text.Length == 0 || text.Any(c => c is ',' or '(' or ')' or '"' or '\\' || char.IsWhiteSpace(c))
+            ? "\"" + text.Replace("\\", "\\\\", StringComparison.Ordinal).Replace("\"", "\"\"", StringComparison.Ordinal) + "\""
+            : text;
+    })) + ")";
+
     private static object? EvalRowComparison(BinaryOp binary, EvalContext ctx)
     {
         RequireRowComparison(binary.Op);

@@ -89,7 +89,8 @@ internal sealed record SubscriptExpr(Expr Operand, Expr Index) : Expr;
 internal sealed record ArrayExpr(IReadOnlyList<Expr> Items) : Expr;
 
 /// <summary>A parenthesised row, <c>(a, b)</c>. A row is an operand of a comparison, IN or OVERLAPS.</summary>
-internal sealed record RowExpr(IReadOnlyList<Expr> Items) : Expr;
+// Explicit is true when the row is written ROW(..).
+internal sealed record RowExpr(IReadOnlyList<Expr> Items, bool Explicit = false) : Expr;
 
 internal abstract record Statement;
 
@@ -133,6 +134,9 @@ internal sealed record FromSource(
     PivotSpec? Pivot = null,
     UnpivotSpec? Unpivot = null)
 {
+    /// <summary>FROM ONLY table: the rows of child tables are left out.</summary>
+    public bool Only { get; init; }
+
     /// <summary>A table function's WITH ORDINALITY column.</summary>
     public bool Ordinality { get; init; }
 }

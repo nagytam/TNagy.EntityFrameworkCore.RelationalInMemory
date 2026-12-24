@@ -144,7 +144,7 @@ internal sealed partial class Parser
         }
 
         ExpectSymbol(")");
-        return new RowExpr(items);
+        return new RowExpr(items, Explicit: true);
     }
 
     /// <summary>The constraint of ON CONFLICT ON CONSTRAINT name, or null when there is none.</summary>

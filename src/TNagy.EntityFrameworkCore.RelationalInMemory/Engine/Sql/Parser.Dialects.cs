@@ -77,6 +77,11 @@ internal sealed partial class Parser
             return Interval();
         }
 
+        if (SqlServerSyntax && IsWord("MATCH") && IsSymbol("(", 1))
+        {
+            return GraphMatch();
+        }
+
         if (Peek().Text.StartsWith("@@", StringComparison.Ordinal))
         {
             return new Call(Advance().Text, [], false, false);

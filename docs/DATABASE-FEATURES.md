@@ -129,7 +129,7 @@ Definitions are checked when they are created. Errors use these codes:
 | Key, index or foreign key names a missing column; table or index missing | `NotFound` | `CreateTable_PrimaryKeyOnUnknownColumn_IsNotFound`, `CreateTable_UniqueConstraintOnUnknownColumn_IsNotFound`, `CreateTable_ForeignKeyFromUnknownColumn_IsNotFound`, `CreateTable_ForeignKeyToUnknownPrincipalColumn_IsNotFound`, `CreateIndex_OnMissingTable_IsNotFound`, `CreateIndex_OnMissingColumn_IsNotFound`, `DropTable_Missing_IsNotFound_AndIfExistsIsNoOp`, `DropIndex_Missing_IsNotFound` |
 | Foreign key column count differs from the principal's; principal has no primary key | `InvalidValue` | `CreateTable_ForeignKeyColumnCountMismatch_IsInvalidValue`, `CreateTable_ReferencesWithoutColumnList_ToTableWithoutKey_IsInvalidValue` |
 | Column `DEFAULT` clause | Stored with the column, applied when an INSERT omits it (an explicit NULL stays NULL); written to backups | `CreateTable_DefaultValue_IsAccepted_AndAppliedOnInsert`, `DefaultClause_IsAppliedWhenTheColumnIsOmitted_AndNotWhenNullIsGiven`, `EfDefault_SurvivesBackupAndRestore` |
-| Statements outside the subset: `CREATE VIRTUAL TABLE` other than FTS5, `ALTER` actions not listed in the README | `NotSupported` | `CreateView_AndTrigger_AreNotSupported`, `CreateTable_Virtual_IsNotSupported`, `AlterTable_UnknownAction_IsRejected` |
+| Statements outside the subset: `CREATE VIRTUAL TABLE` other than FTS5 and rtree, `ALTER` actions not listed in the README | `NotSupported` | `CreateView_AndTrigger_AreNotSupported`, `CreateTable_Virtual_IsNotSupported`, `AlterTable_UnknownAction_IsRejected` |
 
 Foreign keys and the NOT NULL and CHECK constraints are checked when the statement ends, as SQLite checks immediate
 constraints: a row may reference a row the same statement writes, and a `NO ACTION` key may be deleted together with its
@@ -138,6 +138,26 @@ dependents. `RESTRICT` and cascade or set-null actions are applied at the row th
 Integer columns reject a fractional value (`InvalidValue`) instead of rounding it, except in `Sqlite` mode, where a fractional value is stored as a REAL, as SQLite does. Backups read every table in one
 snapshot-isolation transaction.
 | A failed statement leaves nothing behind, and a transaction's DDL rolls back | Definitions are validated before the table is added | `CreateTable_DuplicateName_IsRejected_AndLeavesTheExistingTable`, `Schema_Failures_RollBackWithTheTransaction` |
+
+## Schema objects
+
+Tested by `SchemaObjectTests`.
+
+| Feature | Behaviour |
+|---------|-----------|
+| PostgreSQL `INHERITS`, `ONLY` | Reading, updating, deleting and truncating a parent includes its children; `INSERT` stays in the table named; added and altered columns reach the children |
+| PostgreSQL `PARTITION BY RANGE` or `LIST`, `PARTITION OF`, `ATTACH` and `DETACH PARTITION` | Rows are routed to partitions (also nested and `DEFAULT`), bounds are checked for overlap and on every write, and an `UPDATE` of the parent moves rows. A unique key must include the partition key. `HASH` is refused |
+| SQL Server `AS NODE`, `AS EDGE`, `MATCH` | `$node_id`, `$edge_id`, `$from_id`, `$to_id` columns; `MATCH` patterns of any fixed length |
+| PostgreSQL composite types | `CREATE TYPE .. AS (..)`, `ROW(..)`, `(value).field`; values are stored in PostgreSQL's record text form |
+| PostgreSQL `ALTER TYPE` | Enum `ADD VALUE`, `RENAME VALUE`; `RENAME TO`; composite `ADD`, `DROP` and `RENAME ATTRIBUTE` |
+| SQL Server table types and table variables | `CREATE TYPE .. AS TABLE`, `DECLARE @t`, table-valued procedure parameters, within one batch or procedure |
+| `ALTER VIEW` (rename, or redefine in SQL Server and MySQL), `CREATE OR ALTER` | A view that other objects name cannot be renamed |
+| Synonyms (SQL Server, Oracle, Db2) | For tables, views, procedures and functions; DDL through a synonym is refused |
+| `CREATE EXTENSION` | Known extensions only; unknown ones are refused |
+| `CREATE RULE .. DO INSTEAD NOTHING`, `CREATE AGGREGATE` | One-argument aggregates over SQL functions, with `FINALFUNC` and `INITCOND` |
+| SQL Server indexes | `CLUSTERED`, `NONCLUSTERED`, `COLUMNSTORE`, `WITH` options, `ALTER INDEX .. REBUILD`, `REORGANIZE`, `DISABLE` (a disabled unique index is not enforced; a rebuild checks it again) |
+| SQLite `rtree`, `rtree_i32` | Id generation, min/max check and SQLite's 32-bit rounding, compared with SQLite |
+| Catalog views | `sys.objects`, `indexes`, `index_columns`, `views`, `procedures`, `triggers`, `synonyms`, `types`, `foreign_keys`, `schemas`, `sequences`; `information_schema.table_constraints`, `key_column_usage`, `routines`; `pg_views`, `pg_indexes`, `pg_extension`, `pg_publication`. `OBJECT_ID` returns the matching id |
 
 ## Operators
 

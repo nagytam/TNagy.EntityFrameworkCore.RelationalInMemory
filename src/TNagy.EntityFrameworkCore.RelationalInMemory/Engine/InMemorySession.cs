@@ -378,6 +378,9 @@ internal sealed partial class InMemorySession : IDisposable
                 case UserTypeDef type:
                     objects.Add(new SchemaObject("type", type.Name, type.Sql));
                     break;
+                case ScriptedDef scripted when scripted.Sql.Length > 0:
+                    objects.Add(new SchemaObject("type", scripted.Key, scripted.Sql));
+                    break;
             }
         }
 
@@ -423,6 +426,9 @@ internal sealed partial class InMemorySession : IDisposable
 
     /// <summary>True when a package declares variables, which a backup does not save.</summary>
     internal bool HasPackageVariables() => ReadCatalog().Objects.OfType<PackageDef>().Any();
+
+    /// <summary>True when the database has objects that no CREATE statement in a backup would bring back.</summary>
+    internal bool HasUnscriptableObjects() => ReadCatalog().Objects.OfType<ScriptedDef>().Any(d => d.Sql.Length == 0 && d is not IndexKindDef);
 
     /// <summary>True when the database has a system-versioned table, whose history a backup does not yet save.</summary>
     internal bool HasSystemVersionedTables() => ReadCatalog().Tables.Any(t => t.Def.Versioning is not null);

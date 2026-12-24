@@ -492,7 +492,7 @@ public class DdlErrorTests : DdlTestBase
     {
         using var context = EmptyContext();
 
-        Assert.AreEqual(RelationalInMemoryErrorCode.NotSupported, FailureOf(context, "CREATE VIRTUAL TABLE T USING rtree(id, x1, x2)"));
+        Assert.AreEqual(RelationalInMemoryErrorCode.NotSupported, FailureOf(context, "CREATE VIRTUAL TABLE T USING fts3(x1)"));
     }
 
     [TestMethod]

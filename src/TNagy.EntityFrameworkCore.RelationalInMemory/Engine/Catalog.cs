@@ -40,7 +40,21 @@ internal sealed class Catalog
     public long CreatedCount => _created;
 
     /// <summary>The view, procedure or trigger stored under the key, or null.</summary>
-    public object? FindObject(string key) => _objects.TryGetValue(key, out var value) ? value : null;
+    public object? FindObject(string key)
+    {
+        if (_objects.TryGetValue(key, out var value))
+        {
+            return value;
+        }
+
+        // A synonym stands for a view, procedure or function as well as for a table.
+        var colon = key.IndexOf(':', StringComparison.Ordinal);
+        return colon > 0 && key[..colon] is "view" or "procedure" or "function" && SynonymTarget(key[(colon + 1)..]) is { } target
+            ? _objects.GetValueOrDefault(key[..(colon + 1)] + target)
+            : null;
+    }
+
+    private string? SynonymTarget(string name) => (_objects.GetValueOrDefault("synonym:" + name) as SynonymDef)?.Target;
 
     /// <summary>Stores or removes a view, procedure or trigger.</summary>
     public void SetObject(string key, object? value)
@@ -75,6 +89,7 @@ internal sealed class Catalog
         RowSecurityDef s => s.Ordinal,
         // Last, because the functions its predicates name may have been replaced after it was created.
         SecurityPolicyDef => long.MaxValue,
+        ScriptedDef s => s.Ordinal,
         _ => 0,
     });
 
@@ -85,7 +100,8 @@ internal sealed class Catalog
 
     public Catalog Clone() => new(new Dictionary<string, TableData>(_tables, StringComparer.OrdinalIgnoreCase), new Dictionary<string, object>(_objects, StringComparer.OrdinalIgnoreCase), Sequences, _created);
 
-    public TableData? Find(string name) => _tables.TryGetValue(name, out var table) ? table : null;
+    public TableData? Find(string name) =>
+        _tables.TryGetValue(name, out var table) ? table : SynonymTarget(name) is { } target ? _tables.GetValueOrDefault(target) : null;
 
     public TableData Get(string name) =>
         Find(name) ?? throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotFound, $"No such table: {name}.");
@@ -94,6 +110,7 @@ internal sealed class Catalog
     public TableData GetForWrite(string name)
     {
         var table = Get(name);
+        name = table.Def.Name;
         if (_writable.Add(name))
         {
             table = table.Clone();

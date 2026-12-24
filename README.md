@@ -888,13 +888,20 @@ or dropping a column is refused while a check, a filtered index or a foreign key
 - The engine implements the SQL that EF Core generates for these dialects plus a common subset of SQL. It is not a
   complete SQL database. Statements outside that subset fail with a `NotSupported` or `SyntaxError` error code.
 - **Not emulated.**
-  - Constraints and tables: virtual tables other than FTS5, and updatable (history-keeping) ledger tables. `WITHOUT OVERLAPS` works over a `PERIOD FOR` pair of
+  - Constraints and tables: virtual tables other than FTS5 and rtree, and updatable (history-keeping) ledger tables. `WITHOUT OVERLAPS` works over a `PERIOD FOR` pair of
     columns, not over a range-typed column. System-versioned tables cannot be backed up (`BackupToXml` refuses them), and
     `TRUNCATE` and `SYSTEM_VERSIONING = OFF` are refused on them.
-  - Tables: `INHERITS`, PostgreSQL partitioned tables, graph `AS NODE` and `AS EDGE`, disabling a constraint, and more
-    than one identity column. The partitions of other databases are accepted and ignored. `NOT VALID` and `WITH NOCHECK`
+  - Tables: disabling a constraint. Only PostgreSQL and CockroachDB allow more than one identity column. The
+    partitions of MySQL, Oracle and others are accepted and ignored. `NOT VALID` and `WITH NOCHECK`
     check the existing rows anyway, a deferrable primary or unique key is checked at once, and a default added as a named
     constraint cannot be dropped by that name. `CREATE SCHEMA` records nothing.
+  - Schema objects: hash partitions; foreign keys that reference a partitioned table; `MERGE`, triggers and row level
+    security on partitioned or inherited tables; graph `SHORTEST_PATH` and edge constraints; `CREATE RULE` other than
+    `DO INSTEAD NOTHING`; window use of user aggregates; foreign data wrappers, servers and tables, subscriptions,
+    assemblies, scheduled events and `CREATE DATABASE` (all refused). Publications, logins (no password check),
+    statistics, full-text catalogs and indexes, partition functions and schemes, tablespaces and the harmless
+    `ALTER DATABASE SET` options are recorded or accepted and change no result. Partitioned, inherited and graph tables
+    and disabled indexes cannot be backed up.
   - Security: privileges on columns, `DENY`, schema, routine and
     sequence privileges (their grants are accepted and not checked), object ownership and passwords. A role other than a
     superuser cannot change the schema, grants or policies, read or write files, back up, or write through a view. A table

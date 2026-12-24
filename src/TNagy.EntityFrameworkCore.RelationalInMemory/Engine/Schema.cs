@@ -96,7 +96,11 @@ internal sealed record ColumnDef(
 /// A user-defined type: an enum (its labels) or a domain (a base type with a default, NOT NULL and a check on VALUE). A
 /// column of the type takes the base type and these rules when its table is created.
 /// </summary>
-internal sealed record UserTypeDef(string Name, string BaseType, bool NotNull, string? CheckSql, string? DefaultSql, string Sql, long Ordinal = 0);
+internal sealed record UserTypeDef(string Name, string BaseType, bool NotNull, string? CheckSql, string? DefaultSql, string Sql, long Ordinal = 0)
+{
+    /// <summary>The attributes of a composite type; null for an enum or a domain.</summary>
+    public IReadOnlyList<(string Name, string Type)>? Attributes { get; init; }
+}
 
 /// <summary>A role or user; there is no difference between them.</summary>
 internal sealed record RoleDef(string Name, bool Superuser, bool BypassRls, IReadOnlyList<string> MemberOf, long Ordinal = 0);
