@@ -3,12 +3,12 @@ namespace TNagy.EntityFrameworkCore.RelationalInMemory.Engine.Sql;
 /// <summary>The built-in functions with their own syntax: PARSE, geometry::, and the functions that make intervals.</summary>
 internal sealed partial class Parser
 {
-    private bool IsSqlServerSyntax => _compatibility is RelationalInMemoryCompatibility.SqlServer or RelationalInMemoryCompatibility.AzureSynapse;
+    private bool IsSqlServerOrSynapse => _compatibility is RelationalInMemoryCompatibility.SqlServer or RelationalInMemoryCompatibility.AzureSynapse;
 
     private Expr? BuiltinKeywordCall()
     {
         // geometry::STGeomFromText(text, srid) is the same as the OGC ST_GeomFromText.
-        if (IsSqlServerSyntax && (IsWord("GEOMETRY") || IsWord("GEOGRAPHY")) && IsSymbol("::", 1) && IsSymbol("(", 3))
+        if (IsSqlServerOrSynapse && (IsWord("GEOMETRY") || IsWord("GEOGRAPHY")) && IsSymbol("::", 1) && IsSymbol("(", 3))
         {
             _index += 2;
             var method = Advance().Text.ToUpperInvariant();
@@ -35,7 +35,7 @@ internal sealed partial class Parser
             return null;
         }
 
-        if (IsSqlServerSyntax && (IsWord("PARSE") || IsWord("TRY_PARSE")))
+        if (IsSqlServerOrSynapse && (IsWord("PARSE") || IsWord("TRY_PARSE")))
         {
             var name = Advance().Text.ToUpperInvariant();
             _index++;
