@@ -90,6 +90,9 @@ internal sealed record ColumnDef(
     /// ROW END. Null for every other column. The engine sets these values on each write.
     /// </summary>
     internal string? RowPeriod { get; init; }
+
+    /// <summary>The name of the default constraint (SQL Server's CONSTRAINT name DEFAULT), or null.</summary>
+    internal string? DefaultName { get; init; }
 }
 
 /// <summary>
@@ -135,7 +138,17 @@ internal sealed record SecurityPolicyDef(string Name, IReadOnlyList<SecurityPred
 }
 
 /// <summary>Marks a table with row level security enabled.</summary>
-internal sealed record RowSecurityDef(string Table, long Ordinal = 0);
+internal sealed record RowSecurityDef(string Table, long Ordinal = 0)
+{
+    /// <summary>FORCE ROW LEVEL SECURITY: the policies apply to the table's owner too.</summary>
+    public bool Force { get; init; }
+
+    /// <summary>False when only FORCE was given: row level security itself is off.</summary>
+    public bool Enabled { get; init; } = true;
+}
+
+/// <summary>The role that owns a table, view, routine, sequence or schema. Without one the superuser owns it.</summary>
+internal sealed record OwnerDef(string Object, string Owner, long Ordinal = 0);
 
 /// <summary>A package's variables. Their values belong to a connection, as they belong to a session in Oracle.</summary>
 internal sealed record PackageDef(string Name, IReadOnlyList<(string Name, Sql.Expr? Default)> Variables, long Ordinal = 0);
@@ -208,6 +221,9 @@ internal sealed record TriggerDef(
     /// <summary>An INSTEAD OF trigger, which replaces the write.</summary>
     public bool Instead { get; init; }
 
+    /// <summary>DISABLE TRIGGER: the trigger does not fire.</summary>
+    public bool Disabled { get; init; }
+
     /// <summary>Fires once per statement, reading the changed rows from the inserted and deleted tables.</summary>
     public bool PerStatement { get; init; }
 }
@@ -234,6 +250,18 @@ internal sealed record ForeignKeyDef(
     /// <summary>DEFERRABLE INITIALLY DEFERRED: inside a transaction, the key is checked at commit.</summary>
     internal bool Deferred { get; init; }
 
+    /// <summary>NOCHECK CONSTRAINT or DISABLE CONSTRAINT: the key is neither checked nor acted on.</summary>
+    internal bool Disabled { get; init; }
+
+    /// <summary>NOT VALID or WITH NOCHECK: the existing rows were never checked. New writes are.</summary>
+    internal bool NotValidated { get; init; }
+
+    /// <summary>DISABLE TRIGGER ALL on the referencing table: its writes are not checked.</summary>
+    internal bool ChildUnchecked { get; init; }
+
+    /// <summary>DISABLE TRIGGER ALL on the referenced table: changes there are not checked or cascaded.</summary>
+    internal bool ParentUnchecked { get; init; }
+
     /// <summary>The position in the table of the i-th referencing column.</summary>
     internal int ColumnPosition(TableDef table, int i) => table.ColumnIndex(Columns[i]);
 }
@@ -243,6 +271,10 @@ internal sealed record CheckDef(string Name, string Sql)
 {
     /// <summary>The parsed expression. Set by the parser.</summary>
     internal Expr? Expression { get; init; }
+
+    internal bool Disabled { get; init; }
+
+    internal bool NotValidated { get; init; }
 }
 
 /// <summary>
@@ -254,6 +286,9 @@ internal sealed record IndexDef(string Name, string[] Columns, bool Unique, stri
     /// <summary>The parsed filter. Set by the parser when <see cref="FilterSql"/> is not null.</summary>
     internal Expr? Filter { get; init; }
 
+    /// <summary>When a unique constraint is checked; see <see cref="KeyTiming"/>.</summary>
+    internal KeyTiming Timing { get; init; }
+
     /// <summary>Non-key columns from an INCLUDE clause. They are stored and checked for existence, but do not order or constrain the index.</summary>
     internal string[]? IncludeColumns { get; init; }
 
@@ -262,6 +297,14 @@ internal sealed record IndexDef(string Name, string[] Columns, bool Unique, stri
 
     /// <summary>Every column the index refers to: its key columns, then its INCLUDE columns.</summary>
     internal IEnumerable<string> ReferencedColumns => IncludeColumns is null ? Columns : Columns.Concat(IncludeColumns);
+}
+
+/// <summary>When a primary or unique key is checked: per row, at the end of the statement, or at commit.</summary>
+internal enum KeyTiming
+{
+    Immediate,
+    DeferrableImmediate,
+    DeferrableDeferred,
 }
 
 /// <summary>The definition of a table.</summary>
@@ -299,6 +342,9 @@ internal sealed class TableDef
 
     /// <summary>The system-versioning settings, or null for an ordinary table.</summary>
     public SystemVersioning? Versioning { get; init; }
+
+    /// <summary>When the primary key is checked; see <see cref="KeyTiming"/>.</summary>
+    public KeyTiming PrimaryKeyTiming { get; init; }
 
     public int ColumnIndex(string name)
     {

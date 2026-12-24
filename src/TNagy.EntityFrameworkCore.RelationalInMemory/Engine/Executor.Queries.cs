@@ -73,6 +73,7 @@ internal sealed partial class Executor
         var rows = new List<object?[]>();
         if (_catalog.FindObject("function:" + call.Name) is FunctionDef { Columns: not null } function)
         {
+            DemandExecute(function.Name);
             return (scope, RunTableFunction(function, args));
         }
 
@@ -329,10 +330,14 @@ internal sealed partial class Executor
         return new QueryResult(["JSON_F52E2B61-18A1-11d1-B105-00805F49916B"], result.Rows.Count == 0 ? [] : [[json]], 0);
     }
 
-    /// <summary>One row per table the statement reads: SEARCH with the index when an equality lookup applies, else SCAN.</summary>
+    /// <summary>
+    /// How the engine reads each table of the statement: SEARCH through the index or primary key when an equality lookup
+    /// applies, else SCAN. Joins are nested loops. There are no costs or row estimates, because the engine has none.
+    /// </summary>
     private QueryResult Explain(ExplainStmt statement)
     {
         var steps = new List<object?[]>();
+        var depth = 0;
         void Add(string detail) => steps.Add([(long)(steps.Count + 2), 0L, 0L, detail]);
         void Read(FromSource source, Expr? where)
         {
@@ -342,11 +347,42 @@ internal sealed partial class Executor
             }
             else if (source.Table is { } name && _catalog.Find(name) is { } table)
             {
-                Add(where is not null && IndexedRowIds(table, where, source.Alias) is not null ? $"SEARCH {name} USING INDEX" : $"SCAN {name}");
+                // A role that may not read every column is never given an index lookup.
+                var masked = ReadScope(table.Def, RowEvaluator.ScopeOf(table.Def, source.Alias)).Columns.Any(c => c.Denied);
+                Add(!masked && IndexLookup(table, where, source.Alias) is { } lookup
+                    ? $"SEARCH {name} USING {(lookup.Name == TableData.PrimaryKeyMap ? "PRIMARY KEY" : "INDEX " + lookup.Name)}"
+                        + $" ({string.Join(" AND ", lookup.Columns.Select(c => c + "=?"))})"
+                    : $"SCAN {name}");
+            }
+            else if (source.Table is { } view && _catalog.FindObject("view:" + view) is ViewDef definition && depth < MaxViewDepth)
+            {
+                depth++;
+                Walk(definition.Query);
+                depth--;
             }
             else
             {
                 Add($"SCAN {source.Alias}");
+            }
+        }
+
+        void Joins(IReadOnlyList<JoinClause> joins)
+        {
+            foreach (var join in joins)
+            {
+                Add($"NESTED LOOP {join.Kind} JOIN");
+                Read(join.Source, null);
+            }
+        }
+
+        // The target of an UPDATE or DELETE: an index narrows it only without FROM or USING.
+        void Change(string name, string? alias, Expr? where, FromItems? others)
+        {
+            Read(new FromSource(name, null, alias ?? name), others is null ? where : null);
+            if (others is not null)
+            {
+                Read(others.First, null);
+                Joins(others.Joins);
             }
         }
 
@@ -360,11 +396,7 @@ internal sealed partial class Executor
                         Read(select.From, select.Joins.Count == 0 ? select.Where : null);
                     }
 
-                    foreach (var join in select.Joins)
-                    {
-                        Read(join.Source, null);
-                    }
-
+                    Joins(select.Joins);
                     if (select.GroupBy.Count > 0)
                     {
                         Add("USE TEMP B-TREE FOR GROUP BY");
@@ -398,10 +430,10 @@ internal sealed partial class Executor
 
                     break;
                 case UpdateStmt update:
-                    Add($"SCAN {update.Table}");
+                    Change(update.Table, update.Alias, update.Where, update.From);
                     break;
                 case DeleteStmt delete:
-                    Add($"SCAN {delete.Table}");
+                    Change(delete.Table, delete.Alias, delete.Where, delete.Using);
                     break;
             }
         }

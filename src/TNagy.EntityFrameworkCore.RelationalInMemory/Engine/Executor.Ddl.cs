@@ -52,7 +52,7 @@ internal sealed partial class Executor
             throw Invalid($"Duplicate column name: {duplicate.Key}");
         }
 
-        return new TableDef(definition.Name, columns, primaryKey, definition.ForeignKeys, checks, indexes) { Versioning = definition.Versioning };
+        return new TableDef(definition.Name, columns, primaryKey, definition.ForeignKeys, checks, indexes) { Versioning = definition.Versioning, PrimaryKeyTiming = definition.PrimaryKeyTiming };
     }
 
     private QueryResult AlterSchema(AlterSchemaStmt s)
@@ -87,6 +87,8 @@ internal sealed partial class Executor
         {
             AlterTable(new AlterTableStmt(table, [new RenameTableAction($"{to}.{table[prefix.Length..]}")]));
         }
+
+        MoveGrants("schema::" + s.Schema, "schema::" + to);
 
         return QueryResult.Empty();
     }

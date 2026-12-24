@@ -226,6 +226,11 @@ internal sealed partial class Parser
             return Delete();
         }
 
+        if (Limits() is { } limit)
+        {
+            return limit;
+        }
+
         if (Security() is { } security)
         {
             return security;
@@ -2087,6 +2092,8 @@ internal sealed partial class Parser
 
         public List<CheckDef> Checks { get; } = [];
 
+        public KeyTiming PrimaryKeyTiming { get; set; }
+
         public List<IndexDef> Indexes { get; } = [];
 
         /// <summary>The columns of a PERIOD FOR SYSTEM_TIME clause, in the order written, or null when there is none.</summary>
@@ -2116,6 +2123,7 @@ internal sealed partial class Parser
                 constraintName = Identifier();
             }
 
+            var before = Mark(parts);
             if (AcceptWord("LIKE"))
             {
                 likes.Add(Like(parts.Columns.Count));
@@ -2196,6 +2204,7 @@ internal sealed partial class Parser
                 ColumnDefinition(parts);
             }
             SkipConstraintTiming();
+            ApplyTiming(parts, before);
         }
         while (AcceptSymbol(","));
 
@@ -2217,6 +2226,7 @@ internal sealed partial class Parser
         SkipStorageOptions();
         var definition = new TableDef(parts.Name, parts.Columns, parts.PrimaryKey, parts.ForeignKeys, parts.Checks, parts.Indexes)
         {
+            PrimaryKeyTiming = parts.PrimaryKeyTiming,
             Versioning = versioning,
         };
         return new CreateTableStmt(definition, ifNotExists) { Like = likes };
@@ -2332,6 +2342,7 @@ internal sealed partial class Parser
         Expr? generated = null;
         string? generatedSql = null;
         string? rowPeriod = null;
+        string? defaultName = null;
         while (true)
         {
             string? constraintName = null;
@@ -2439,6 +2450,7 @@ internal sealed partial class Parser
             }
             else if (AcceptWord("DEFAULT"))
             {
+                defaultName = constraintName;
                 // The text is kept as written, so a backup can write the default back out unchanged.
                 var start = Peek().Start;
                 defaultExpr = Expression();
@@ -2502,7 +2514,7 @@ internal sealed partial class Parser
             Collation = collation,
             Generated = generated,
             GeneratedSql = generatedSql,
-            RowPeriod = rowPeriod,
+            RowPeriod = rowPeriod, DefaultName = defaultName,
         });
     }
 
@@ -2751,6 +2763,7 @@ internal sealed partial class Parser
             }
             else if (IsWord("NOT") && (IsWord("DEFERRABLE", 1) || IsWord("VALID", 1)))
             {
+                _notValid |= IsWord("VALID", 1);
                 _index += 2;
             }
             else if (AcceptWord("DEFERRABLE") || AcceptWord("ENFORCED"))
@@ -2909,12 +2922,15 @@ internal sealed partial class Parser
         var actions = new List<AlterAction>();
         do
         {
+            var first = actions.Count;
+            ResetTiming();
             if (!FurtherAlterAction(table, actions))
             {
                 AlterActions(table, actions);
             }
 
             SkipConstraintTiming();
+            ApplyTiming(actions, first);
         }
         while (AcceptSymbol(",") || IsWord("ADD") || IsWord("CHECK"));
 
@@ -2940,8 +2956,11 @@ internal sealed partial class Parser
 
             do
             {
+                var first = actions.Count;
+                ResetTiming();
                 AddItem(table, actions);
                 SkipConstraintTiming();
+                ApplyTiming(actions, first);
             }
             while (AcceptListItem());
             return;
@@ -3175,7 +3194,7 @@ internal sealed partial class Parser
             var value = Expression();
             var text = _sql[start.._tokens[_index - 1].End];
             ExpectWord("FOR");
-            return new SetDefaultAction(Identifier(), value, text);
+            return new SetDefaultAction(Identifier(), value, text) { ConstraintName = name };
         }
 
         // PostgreSQL: ADD CONSTRAINT name UNIQUE USING INDEX index.

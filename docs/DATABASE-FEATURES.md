@@ -71,7 +71,7 @@ Equality lookups use indexes. For `WHERE col = value` (ANDed with other conditio
 or of an unfiltered index all have such a condition, the engine reads only the rows with that key, in row order. The
 WHERE clause is still applied to them, so the result is the same as a scan. A lookup is not used when the constant is
 NULL, the constant's type is not the column's storage type, or the column has a COLLATE clause; a filtered index is not
-used for lookups. Every other query scans its table. `EXPLAIN` reports only whether an index is used.
+used for lookups. Every other query scans its table. `EXPLAIN` names the primary key or index each table is searched through, or says that it is scanned.
 
 | Lookup | Tests |
 |--------|-------|
@@ -278,6 +278,9 @@ expression is an array operator; EF Core mapping of array and JSON properties; c
 | Property graphs, `COPY`, XML schema collections, temporal keys and `NOT ENFORCED` constraints | `SpecialisedFeatureTests` |
 | `CREATE TABLE … LIKE`, further `ALTER TABLE` forms, `ALTER SCHEMA`, `ALTER POLICY` and security policies | `SchemaChangeAndSecurityPolicyTests` |
 | Roles, `GRANT` and `REVOKE`, row level security, `LOAD DATA` and `BULK INSERT` | `SecurityAndBulkLoadTests` |
+| Column, schema, routine and sequence privileges, SQL Server `DENY`, object owners and `FORCE ROW LEVEL SECURITY` | `LimitsTests` |
+| `NOCHECK`, `DISABLE`/`ENABLE CONSTRAINT` and `TRIGGER`, `NOT VALID`, `VALIDATE CONSTRAINT`, MySQL `foreign_key_checks`, deferrable primary and unique keys, named defaults | `LimitsTests` |
+| `EXPLAIN` access paths; `simple`, `german` and `swedish` text search; `SKIP LOCKED` without another writer | `LimitsTests`, `Tier1ClauseTests` |
 
 ## Backup and restore
 

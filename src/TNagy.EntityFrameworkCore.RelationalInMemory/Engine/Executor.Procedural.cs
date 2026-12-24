@@ -152,7 +152,7 @@ internal sealed partial class Executor
             return rowIds;
         }
 
-        var scope = RowEvaluator.RowIdScope(table.Def, alias);
+        var scope = ReadScope(table.Def, RowEvaluator.RowIdScope(table.Def, alias));
         var keyed = rowIds.Select(id =>
         {
             var context = new EvalContext(scope, RowEvaluator.WithRowId(table.Def, table.Rows[id], id), _parameters, this);
@@ -272,9 +272,9 @@ internal sealed partial class Executor
         _catalog.Objects.OfType<TriggerDef>().Where(t => t.Table.Equals(table, StringComparison.OrdinalIgnoreCase));
 
     private bool InsteadOf(string table, string @event) =>
-        _catalog.FindObject("view:" + table) is ViewDef && TriggersOn(table).Any(t => t.Instead && t.Events.Contains(@event));
+        _catalog.FindObject("view:" + table) is ViewDef && TriggersOn(table).Any(t => !t.Disabled && t.Instead && t.Events.Contains(@event));
 
-    private bool NeedsCapture(string table) => _capture is null && TriggersOn(table).Any(t => t.PerStatement && !t.Instead);
+    private bool NeedsCapture(string table) => _capture is null && TriggersOn(table).Any(t => !t.Disabled && t.PerStatement && !t.Instead);
 
     private QueryResult WithStatementTriggers(string name, string[] events, Func<QueryResult> write)
     {
@@ -290,7 +290,7 @@ internal sealed partial class Executor
         }
 
         var def = _catalog.Get(name).Def;
-        foreach (var trigger in TriggersOn(name).Where(t => t.PerStatement && !t.Instead).ToList())
+        foreach (var trigger in TriggersOn(name).Where(t => !t.Disabled && t.PerStatement && !t.Instead).ToList())
         {
             var fired = trigger.Events.Where(e => events.Contains(e) || capture.Changes.Any(c => c.Event == e)).ToList();
             if (fired.Count == 0)
@@ -370,7 +370,7 @@ internal sealed partial class Executor
 
     private void FireInstead(TableDef view, string @event, List<(object?[]? Old, object?[]? New)> changes)
     {
-        foreach (var trigger in TriggersOn(view.Name).Where(t => t.Instead && t.Events.Contains(@event)).ToList())
+        foreach (var trigger in TriggersOn(view.Name).Where(t => !t.Disabled && t.Instead && t.Events.Contains(@event)).ToList())
         {
             if (trigger.PerStatement)
             {

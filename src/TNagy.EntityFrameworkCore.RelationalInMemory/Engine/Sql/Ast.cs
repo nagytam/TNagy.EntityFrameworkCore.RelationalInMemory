@@ -390,7 +390,11 @@ internal sealed record DropSecurityPolicyStmt(string Name, bool IfExists) : Stat
 internal sealed record SessionContextStmt(Expr Key, Expr Value, Expr? ReadOnly) : Statement;
 
 /// <summary>ALTER COLUMN column SET DEFAULT expr, or DROP DEFAULT when <see cref="Default"/> is null.</summary>
-internal sealed record SetDefaultAction(string Column, Expr? Default, string? DefaultSql) : AlterAction;
+internal sealed record SetDefaultAction(string Column, Expr? Default, string? DefaultSql) : AlterAction
+{
+    /// <summary>SQL Server's name for the default constraint.</summary>
+    public string? ConstraintName { get; init; }
+}
 
 /// <summary>
 /// ALTER COLUMN column [SET DATA] TYPE type. Existing values are converted to the new type. The SQL Server form also sets
@@ -414,7 +418,10 @@ internal sealed record DropIndexAction(string Name, bool IfExists) : AlterAction
 internal sealed record AddCheckAction(CheckDef Check) : AlterAction;
 
 /// <summary>ADD PRIMARY KEY (columns). A table has at most one.</summary>
-internal sealed record AddPrimaryKeyAction(string[] Columns) : AlterAction;
+internal sealed record AddPrimaryKeyAction(string[] Columns) : AlterAction
+{
+    public KeyTiming Timing { get; init; }
+}
 
 /// <summary>DROP CONSTRAINT [IF EXISTS] name: a foreign key, unique constraint or check constraint.</summary>
 internal sealed record DropConstraintAction(string Name, bool IfExists) : AlterAction;
@@ -563,7 +570,16 @@ internal sealed record DropRoleStmt(IReadOnlyList<string> Names, bool IfExists) 
 
 internal sealed record MembershipStmt(IReadOnlyList<string> Roles, IReadOnlyList<string> Members, bool Grant) : Statement;
 
-internal sealed record PermissionStmt(IReadOnlyList<string> Privileges, IReadOnlyList<string> Objects, IReadOnlyList<string> Grantees, bool Grant) : Statement;
+internal sealed record PermissionStmt(IReadOnlyList<string> Privileges, IReadOnlyList<string> Objects, IReadOnlyList<string> Grantees, bool Grant) : Statement
+{
+    /// <summary>SQL Server's DENY.</summary>
+    public bool Deny { get; init; }
+
+    public PermissionKind Kind { get; init; }
+
+    /// <summary>The column list of each privilege, null where it has none; null when no privilege has one.</summary>
+    public IReadOnlyList<string[]?>? Columns { get; init; }
+}
 
 internal sealed record CreatePolicyStmt(PolicyDef Definition) : Statement;
 

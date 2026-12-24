@@ -40,11 +40,6 @@ internal sealed partial class Parser
             return Permission();
         }
 
-        if (IsWord("DENY"))
-        {
-            throw NotSupported("DENY is not supported. Use REVOKE.");
-        }
-
         if (IsWord("CREATE") && IsWord("POLICY", 1))
         {
             return Policy();
@@ -70,16 +65,16 @@ internal sealed partial class Parser
             _ = AcceptIfExists();
             _ = AcceptWord("ONLY");
             var table = ObjectName();
-            // FORCE only matters for a table owner, and tables here have none, so it changes nothing.
             var enable = AcceptWord("ENABLE") ? true : AcceptWord("DISABLE") ? false : (bool?)null;
+            var force = true;
             if (enable is null)
             {
-                _ = AcceptWord("NO");
+                force = !AcceptWord("NO");
                 ExpectWord("FORCE");
             }
 
             _index += 3;
-            return enable is { } on ? new RowSecurityStmt(table, on) : new NoOpStmt("FORCE ROW LEVEL SECURITY");
+            return enable is { } on ? new RowSecurityStmt(table, on) : new ForceRowSecurityStmt(table, force);
         }
 
         return SessionStatement();
@@ -187,8 +182,10 @@ internal sealed partial class Parser
 
     private Statement Permission()
     {
-        var grant = Advance().Text.Equals("GRANT", StringComparison.OrdinalIgnoreCase);
-        if (!grant && IsWord("GRANT") && IsWord("OPTION", 1))
+        var verb = Advance().Text.ToUpperInvariant();
+        var deny = verb == "DENY";
+        var grant = verb == "GRANT";
+        if (verb == "REVOKE" && IsWord("GRANT") && IsWord("OPTION", 1))
         {
             _index += 3;
             while (Peek().Kind != TokenKind.End && !IsSymbol(";"))
@@ -200,84 +197,124 @@ internal sealed partial class Parser
         }
 
         var privileges = new List<string>();
+        var columns = new List<string[]?>();
         do
         {
-            var word = (Peek().Kind == TokenKind.String ? Advance().Text : Advance().Text).ToUpperInvariant();
+            var word = Advance().Text.ToUpperInvariant();
             if (word == "ALL")
             {
                 _ = AcceptWord("PRIVILEGES");
             }
 
-            if (IsSymbol("("))
-            {
-                throw NotSupported("Privileges on single columns are not supported.");
-            }
-
             privileges.Add(word);
+            columns.Add(IsSymbol("(") ? IdentifierList() : null);
         }
         while (AcceptSymbol(","));
 
+        var to = verb == "REVOKE" ? "FROM" : "TO";
         if (!AcceptWord("ON"))
         {
             // GRANT role TO name.
-            if (!(AcceptWord(grant ? "TO" : "FROM")))
+            if (!AcceptWord(to))
             {
                 throw Error("Expected ON, TO or FROM");
             }
 
             var members = NameList();
             SkipGrantTail();
-            // Without ON, a privilege covers the whole database, as in SQL Server.
-            if (privileges.All(p => p is "SELECT" or "INSERT" or "UPDATE" or "DELETE" or "CONNECT" or "EXECUTE"))
+            if (columns.Any(c => c is not null))
             {
-                return new PermissionStmt(privileges, [PermissionDef.AllTables], members, grant);
+                throw Error("Privileges on columns need ON");
+            }
+
+            // Without ON, a privilege covers the whole database, as in SQL Server.
+            if (deny || privileges.All(p => p is "SELECT" or "INSERT" or "UPDATE" or "DELETE" or "CONNECT" or "EXECUTE"))
+            {
+                return new PermissionStmt(privileges, [PermissionDef.AllTables], members, grant) { Deny = deny };
             }
 
             return new MembershipStmt(privileges, members, grant);
         }
 
         var objects = new List<string>();
+        var kind = PermissionKind.Object;
         var ignored = false;
-        if (IsWord("ALL") && IsWord("TABLES", 1))
+        if (IsWord("ALL") && IsWord("IN", 2))
         {
-            _index += 2;
-            ExpectWord("IN");
+            _index++;
+            var what = Advance().Text.ToUpperInvariant();
+            _index++;
             ExpectWord("SCHEMA");
             Identifier();
+            kind = what switch
+            {
+                "TABLES" => PermissionKind.Object,
+                "SEQUENCES" => PermissionKind.Sequence,
+                "FUNCTIONS" or "PROCEDURES" or "ROUTINES" => PermissionKind.Routine,
+                _ => throw NotSupported($"ALL {what} IN SCHEMA is not supported."),
+            };
             objects.Add(PermissionDef.AllTables);
+        }
+        else if (IsWord("DATABASE") || IsWord("TYPE") || (IsWord("ALL") && !IsSymbol(".", 1)))
+        {
+            // Databases and types carry no checks here, so their grants are accepted and not stored.
+            ignored = true;
+            while (Peek().Kind != TokenKind.End && !IsWord("TO") && !IsWord("FROM"))
+            {
+                _index++;
+            }
         }
         else
         {
-            // Schemas, sequences, databases and routines carry no checks here, so their grants are accepted and not stored.
-            ignored = IsWord("SCHEMA") || IsWord("SEQUENCE") || IsWord("DATABASE") || IsWord("FUNCTION") || IsWord("PROCEDURE")
-                || IsWord("ROUTINE") || IsWord("TYPE") || (IsWord("ALL") && !IsSymbol(".", 1));
-            if (ignored)
-            {
-                while (Peek().Kind != TokenKind.End && !IsWord("TO") && !IsWord("FROM"))
-                {
-                    _index++;
-                }
-            }
-            else
+            kind = AcceptWord("SCHEMA") ? PermissionKind.Schema
+                : AcceptWord("SEQUENCE") ? PermissionKind.Sequence
+                : AcceptWord("FUNCTION") || AcceptWord("PROCEDURE") || AcceptWord("ROUTINE") ? PermissionKind.Routine
+                : PermissionKind.Object;
+            if (kind == PermissionKind.Object)
             {
                 _ = AcceptWord("TABLE") || AcceptWord("OBJECT");
-                _ = AcceptSymbol("::");
-                do
-                {
-                    objects.Add(ObjectName());
-                }
-                while (AcceptSymbol(","));
             }
+
+            _ = AcceptSymbol("::");
+            do
+            {
+                objects.Add(kind == PermissionKind.Schema ? Identifier() : ObjectName());
+                if (IsSymbol("("))
+                {
+                    if (kind == PermissionKind.Routine)
+                    {
+                        // The signature: there is no overloading.
+                        SkipParentheses();
+                    }
+                    else
+                    {
+                        // SQL Server: ON table (columns).
+                        var listed = IdentifierList();
+                        for (var i = 0; i < columns.Count; i++)
+                        {
+                            columns[i] ??= listed;
+                        }
+                    }
+                }
+            }
+            while (AcceptSymbol(","));
         }
 
-        if (!AcceptWord(grant ? "TO" : "FROM"))
+        if (!AcceptWord(to))
         {
-            throw Error(grant ? "Expected TO" : "Expected FROM");
+            throw Error("Expected " + to);
         }
 
         var grantees = NameList();
         SkipGrantTail();
-        return ignored ? new NoOpStmt("GRANT") : new PermissionStmt(privileges, objects, grantees, grant);
+        return ignored
+            ? new NoOpStmt("GRANT")
+            : new PermissionStmt(privileges, objects, grantees, grant)
+            {
+                Deny = deny,
+                Kind = kind,
+                Columns = columns.Any(c => c is not null) ? columns : null,
+            };
     }
 
     /// <summary>A table or view. A default schema is dropped, another one is part of the name; *.* and db.* name every table.</summary>

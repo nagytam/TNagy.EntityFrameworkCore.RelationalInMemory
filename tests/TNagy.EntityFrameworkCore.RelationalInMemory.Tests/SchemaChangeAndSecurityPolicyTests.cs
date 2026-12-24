@@ -100,7 +100,8 @@ public sealed class SchemaChangeAndSecurityPolicyTests : SqlFeatureTestBase
         AssertRows(Read(context, "SELECT id, a FROM p ORDER BY id"), "1|NULL", "2|5");
         Exec(context, "ALTER TABLE p DROP COLUMN a, b");
         AssertRows(Read(context, "SELECT * FROM p ORDER BY id"), "1", "2");
-        Refused(context, RelationalInMemoryErrorCode.NotSupported, "ALTER TABLE p NOCHECK CONSTRAINT ck");
+        Exec(context, "ALTER TABLE p NOCHECK CONSTRAINT ck");
+        Exec(context, "INSERT INTO p (id) VALUES (-1)");
     }
 
     [TestMethod]
@@ -135,6 +136,7 @@ public sealed class SchemaChangeAndSecurityPolicyTests : SqlFeatureTestBase
         Exec(context, "GRANT SELECT ON app.x TO ann");
         Exec(context, "ALTER SCHEMA app RENAME TO api");
         Exec(context, "ALTER SCHEMA api OWNER TO postgres");
+        Exec(context, "GRANT USAGE ON SCHEMA api TO ann");
         Exec(context, "SET ROLE ann");
         AssertRows(Read(context, "SELECT * FROM api.x"));
         Exec(context, "RESET ROLE");

@@ -335,14 +335,15 @@ internal sealed class TableData
             yield break;
         }
 
-        if (Def.PrimaryKey is not null)
+        // A deferrable key is not enforced row by row: the executor checks it when the statement or transaction ends.
+        if (Def.PrimaryKey is not null && Def.PrimaryKeyTiming == KeyTiming.Immediate)
         {
             yield return (PrimaryKeyMap, Def.PrimaryKey, false);
         }
 
         foreach (var index in Def.Indexes)
         {
-            if (!index.Unique)
+            if (!index.Unique || index.Timing != KeyTiming.Immediate)
             {
                 continue;
             }
@@ -381,8 +382,17 @@ internal sealed class TableData
 
     /// <summary>True when the primary key or a unique index covers exactly these columns.</summary>
     internal bool HasUniqueKeyOn(IReadOnlyList<string> target) =>
-        (Def.PrimaryKey is not null && SameColumns(Def.PrimaryKey, target))
-        || Def.Indexes.Any(index => index.Unique && SameColumns(index.Columns, target));
+        (Def.PrimaryKey is not null && Def.PrimaryKeyTiming == KeyTiming.Immediate && SameColumns(Def.PrimaryKey, target))
+        || Def.Indexes.Any(index => index.Unique && index.Timing == KeyTiming.Immediate && SameColumns(index.Columns, target));
+
+    /// <summary>Fails when more than one row holds the unique key of <paramref name="row"/>. For the keys checked after the writes.</summary>
+    internal void CheckDuplicate(string lookup, string[] columns, object?[] row)
+    {
+        if (KeyOf(columns, row) is { } key && RowIdsWhere(lookup, key).Count > 1)
+        {
+            throw Violation(lookup, key);
+        }
+    }
 
     private static bool SameColumns(IReadOnlyCollection<string> columns, IReadOnlyCollection<string> other) =>
         columns.Count == other.Count

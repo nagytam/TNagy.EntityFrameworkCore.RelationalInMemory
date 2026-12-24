@@ -59,13 +59,29 @@ internal sealed partial class Parser
         {
             if (IsWord("NOT") && (IsWord("DEFERRABLE", 1) || IsWord("VALID", 1)))
             {
+                _notValid |= IsWord("VALID", 1);
                 _index += 2;
             }
             else if (IsWord("INITIALLY"))
             {
+                _initiallyDeferred = IsWord("DEFERRED", 1);
+                _deferrable |= _initiallyDeferred;
                 _index += 2;
             }
-            else if (!AcceptWord("DEFERRABLE"))
+            else if (AcceptWord("DEFERRABLE"))
+            {
+                _deferrable = true;
+            }
+            else if (AcceptWord("DISABLE"))
+            {
+                _disabled = true;
+            }
+            else if (IsWord("ENABLE") && IsWord("NOVALIDATE", 1))
+            {
+                _notValid = true;
+                _index += 2;
+            }
+            else
             {
                 return;
             }
@@ -130,23 +146,23 @@ internal sealed partial class Parser
     /// <summary>The ALTER TABLE actions beyond the standard ADD, DROP, RENAME and ALTER. False when none starts here.</summary>
     private bool FurtherAlterAction(string table, List<AlterAction> actions)
     {
-        // SQL Server: WITH CHECK | NOCHECK ADD. The existing rows are checked either way.
+        if (ConstraintStateActions(actions))
+        {
+            return true;
+        }
+
+        // SQL Server: WITH CHECK | NOCHECK ADD. NOCHECK leaves the existing rows unchecked.
         if (IsWord("WITH") && (IsWord("CHECK", 1) || IsWord("NOCHECK", 1)))
         {
+            _noCheck = IsWord("NOCHECK", 1);
             _index += 2;
-            return IsWord("ADD") || IsWord("CHECK") ? false : throw Error("Expected ADD or CHECK CONSTRAINT");
+            return IsWord("ADD") ? false : throw Error("Expected ADD or CHECK CONSTRAINT");
         }
 
-        if (IsWord("NOCHECK"))
+        if (IsWord("OWNER") && IsWord("TO", 1))
         {
-            throw NotSupported("Constraints cannot be disabled.");
-        }
-
-        if ((IsWord("CHECK") || IsWord("VALIDATE")) && IsWord("CONSTRAINT", 1))
-        {
-            // Every constraint is always enforced.
             _index += 2;
-            _index++;
+            actions.Add(new OwnerAction(RoleName()));
             return true;
         }
 

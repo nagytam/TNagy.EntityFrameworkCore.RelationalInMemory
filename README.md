@@ -890,27 +890,28 @@ or dropping a column is refused while a check, a filtered index or a foreign key
   - Constraints and tables: virtual tables other than FTS5, and updatable (history-keeping) ledger tables. `WITHOUT OVERLAPS` works over a `PERIOD FOR` pair of
     columns, not over a range-typed column. System-versioned tables cannot be backed up (`BackupToXml` refuses them), and
     `TRUNCATE` and `SYSTEM_VERSIONING = OFF` are refused on them.
-  - Tables: `INHERITS`, PostgreSQL partitioned tables, graph `AS NODE` and `AS EDGE`, disabling a constraint, and more
-    than one identity column. The partitions of other databases are accepted and ignored. `NOT VALID` and `WITH NOCHECK`
-    check the existing rows anyway, a deferrable primary or unique key is checked at once, and a default added as a named
-    constraint cannot be dropped by that name. `CREATE SCHEMA` records nothing.
-  - Security: privileges on columns, `DENY`, schema, routine and
-    sequence privileges (their grants are accepted and not checked), object ownership and passwords. A role other than a
-    superuser cannot change the schema, grants or policies, read or write files, back up, or write through a view. A table
-    with row level security or a security policy cannot be renamed.
+  - Tables: `INHERITS`, PostgreSQL partitioned tables, graph `AS NODE` and `AS EDGE`, and more than one identity column.
+    The partitions of other databases are accepted and ignored. `CREATE SCHEMA` records nothing. Only foreign keys, check
+    constraints and triggers can be disabled, not primary or unique keys. `SET CONSTRAINTS` is refused.
+  - Security: passwords (read and discarded, since no connection is authenticated) and privileges on databases and types
+    (accepted and not stored). A role other than a superuser cannot create objects, alter a table (even one it owns, apart
+    from row level security), create policies, read or write files, back up, or write through a view. Grants on columns do
+    not count for `MERGE`, `ON CONFLICT DO UPDATE` and the `RETURNING` of an insert, which need the table privilege.
+    Sequence grants are not backed up, because sequences are not. A table named in a policy's condition cannot be renamed.
   - Procedural code: package types, cursors and initialisation blocks, access to a package variable from outside its
     package or through `INTO`, unqualified calls between members of one package (write `package.member`), record and object
     types, associative arrays with string keys, and exception conditions other than the constraint violations,
     `NO_DATA_FOUND` and `OTHERS`. A `BEFORE` trigger cannot skip a row of a table that other rows reference by foreign key.
     A database whose packages declare variables cannot be backed up.
   - Queries: in `GRAPH_TABLE`, unbounded quantifiers and several paths in one `MATCH`, and a view over it.
-  - Search and specialised data: languages other than English in full-text search; spheres, reference systems and shapes
+  - Search and specialised data: full-text search configurations other than `simple`, `english`, `german` and `swedish`; spheres, reference systems and shapes
     other than points, lines and polygons in spatial functions; JSON relational duality views; change event streaming.
   - Behaviour: fuzzy matching is ordinal and case-sensitive; collations have only their case rule; date functions read
     and write UTC, with no time zone conversion of stored `DATETIMEOFFSET` values; `DATEPART(weekday)` assumes Sunday is
-    day 1; regular expressions use .NET syntax; `SKIP LOCKED` and `OF` row locks are refused (the lock is
-    database-wide); locking and table hints change nothing; `ANALYZE`, `VACUUM` and similar
-    statements are accepted and do nothing; `EXPLAIN` only reports whether an index is used.
+    day 1; regular expressions use .NET syntax; there are no row locks (`FOR UPDATE` takes the database-wide writer
+    lock, `OF` changes nothing, and `SKIP LOCKED` is refused while another writer holds the lock); table hints change
+    nothing; `ANALYZE`, `VACUUM` and similar statements are accepted and do nothing; `EXPLAIN` reports each table's access
+    path and joins, without costs or row estimates.
 - Query plans are not computed. An equality lookup on the key of the primary key or of an unfiltered index (`WHERE col = value`,
   ANDed with other conditions) reads only the matching rows; every other query scans the table. Filtered indexes are not used
   for lookups, and a lookup is skipped when the column has a COLLATE or the constant is not the column's storage type.
