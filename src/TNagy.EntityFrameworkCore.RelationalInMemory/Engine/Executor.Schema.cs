@@ -69,6 +69,7 @@ internal sealed partial class Executor
         }
 
         EnsurePackageOf(function.Name);
+        DemandExecute(function.Name);
 
         if (function.Defaults is { } defaults && args.Length < function.Parameters.Count && defaults.Skip(args.Length).All(d => d is not null))
         {
@@ -286,6 +287,11 @@ internal sealed partial class Executor
         }
 
         _catalog.SetObject(key, null);
+        if (s.Kind == "FUNCTION")
+        {
+            ForgetSecurity("routine::" + s.Name);
+        }
+
         if (s.Kind == "MATERIALIZED")
         {
             DropTable(new DropTableStmt(s.Name, IfExists: true));
@@ -529,7 +535,12 @@ internal sealed partial class Executor
     {
         var renames = s.Actions.Any(a => a is RenameTableAction or RenameColumnAction);
         var indexed = _catalog.Objects.OfType<ExclusionDef>().Any(x => x.Table.Equals(s.Table, StringComparison.OrdinalIgnoreCase));
-        if ((renames && (indexed || _catalog.FindObject("fts:" + s.Table) is not null || _catalog.FindObject("appendonly:" + s.Table) is not null || HasRowSecurity(s.Table))) || (s.Actions.Any(a => a is RenameTableAction) && _catalog.FindObject("temporary:" + s.Table) is not null))
+        if (s.Actions.Any(a => a is RenameTableAction) && HasRowSecurity(s.Table) && NamedByAPolicy(s.Table))
+        {
+            throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotSupported, $"Table {s.Table} cannot be renamed: a policy names it.");
+        }
+
+        if ((renames && (indexed || _catalog.FindObject("fts:" + s.Table) is not null || _catalog.FindObject("appendonly:" + s.Table) is not null || (s.Actions.Any(a => a is RenameColumnAction) && HasRowSecurity(s.Table)))) || (s.Actions.Any(a => a is RenameTableAction) && _catalog.FindObject("temporary:" + s.Table) is not null))
         {
             throw new RelationalInMemoryException(
                 RelationalInMemoryErrorCode.NotSupported,

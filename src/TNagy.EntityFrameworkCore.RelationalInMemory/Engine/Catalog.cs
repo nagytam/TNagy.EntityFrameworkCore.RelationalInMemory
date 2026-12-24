@@ -87,6 +87,7 @@ internal sealed class Catalog
         PermissionDef g => g.Ordinal,
         PolicyDef p => p.Ordinal,
         RowSecurityDef s => s.Ordinal,
+        OwnerDef w => w.Ordinal,
         // Last, because the functions its predicates name may have been replaced after it was created.
         SecurityPolicyDef => long.MaxValue,
         ScriptedDef s => s.Ordinal,

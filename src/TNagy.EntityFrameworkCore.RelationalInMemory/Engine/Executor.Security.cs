@@ -45,27 +45,6 @@ internal sealed partial class Executor
         return names;
     }
 
-    private void Demand(string table, string privilege)
-    {
-        // A table variable belongs to the batch that declares it.
-        if (table.StartsWith('@'))
-        {
-            return;
-        }
-
-        if (Restricted is not { } role || (_readsTransitionTables && table is "inserted" or "deleted"))
-        {
-            return;
-        }
-
-        var granted = Memberships(role).Any(grantee => new[] { table, PermissionDef.AllTables }.Any(name =>
-            _catalog.FindObject($"grant:{name}:{grantee}") is PermissionDef grant && grant.Privileges.Contains(privilege)));
-        if (!granted)
-        {
-            throw Denied($"Role {role.Name} has no {privilege} permission on {table}.");
-        }
-    }
-
     private void DemandSuperuser(string what)
     {
         if (Restricted is { } role)
@@ -81,7 +60,7 @@ internal sealed partial class Executor
             or ExecStmt or DynamicStmt or OutputIntoStmt or SessionContextStmt or SetRoleStmt or SetSettingStmt or NoOpStmt or BlockStmt or IfStmt or WhileStmt
             or TryStmt or ReturnStmt or ReturnRowsStmt or ForRangeStmt or ForQueryStmt or LoopStmt or LabelStmt or DeclareCursorStmt
             or CursorStmt or FetchStmt or HandlerStmt or SelectIntoStmt or DeclareStmt or SetVariableStmt or SetRowStmt or AssignSelectStmt or SetUserVariablesStmt or OptionStmt
-            or FlowStmt or RaiseStmt or PackageSetStmt or ICommandStmt or ForCursorStmt))
+            or FlowStmt or RaiseStmt or PackageSetStmt or ICommandStmt or ForCursorStmt) && !OwnerMayRun(statement))
         {
             DemandSuperuser("run this statement");
         }
@@ -95,12 +74,18 @@ internal sealed partial class Executor
     /// </summary>
     private Func<object?[], bool>? Policies(TableDef def, string command, bool newRow)
     {
-        if (Restricted is not { BypassRls: false } role || _catalog.FindObject("rls:" + def.Name) is null)
+        if (Restricted is not { BypassRls: false } role || _catalog.FindObject("rls:" + def.Name) is not RowSecurityDef { Enabled: true } security)
         {
             return null;
         }
 
         var memberships = Memberships(role);
+        // As in PostgreSQL, the policies pass the table's owner by unless row level security is forced.
+        if (!security.Force && Owns(memberships, def.Name))
+        {
+            return null;
+        }
+
         var applying = _catalog.Objects.OfType<PolicyDef>()
             .Where(p => p.Table.Equals(def.Name, StringComparison.OrdinalIgnoreCase)
                 && (p.Command == "ALL" || p.Command == command)
@@ -236,6 +221,11 @@ internal sealed partial class Executor
                 throw new RelationalInMemoryException(RelationalInMemoryErrorCode.InvalidValue, $"Role {name} is named by the policy {policy.Name}.");
             }
 
+            if (_catalog.Objects.OfType<OwnerDef>().FirstOrDefault(o => o.Owner.Equals(name, StringComparison.OrdinalIgnoreCase)) is { } owned)
+            {
+                throw new RelationalInMemoryException(RelationalInMemoryErrorCode.InvalidValue, $"Role {name} owns {owned.Object}.");
+            }
+
             _catalog.SetObject("role:" + name, null);
             foreach (var grant in _catalog.Objects.OfType<PermissionDef>().Where(g => g.Grantee.Equals(name, StringComparison.OrdinalIgnoreCase)).ToList())
             {
@@ -252,72 +242,6 @@ internal sealed partial class Executor
     }
 
     private static readonly string[] TablePrivileges = ["SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER"];
-
-    private QueryResult Permission(PermissionStmt s)
-    {
-        var privileges = new List<string>();
-        foreach (var privilege in s.Privileges)
-        {
-            if (privilege == "ALL")
-            {
-                privileges.AddRange(TablePrivileges);
-            }
-            else if (privilege == "USAGE" && s.Objects.Contains(PermissionDef.AllTables))
-            {
-                // MySQL's "no privileges".
-            }
-            else if (TablePrivileges.Contains(privilege))
-            {
-                privileges.Add(privilege);
-            }
-            else if (privilege is not ("EXECUTE" or "USAGE" or "CONNECT" or "SHOW"))
-            {
-                throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotSupported, $"The privilege {privilege} is not supported.");
-            }
-        }
-
-        foreach (var name in s.Objects)
-        {
-            var target = name == PermissionDef.AllTables ? name
-                : _catalog.FindObject("view:" + name) is ViewDef view ? view.Name
-                // EXECUTE on a routine is not checked.
-                : _catalog.FindObject("procedure:" + name) is not null || _catalog.FindObject("function:" + name) is not null ? null
-                : _catalog.Get(name).Def.Name;
-            if (target is null)
-            {
-                continue;
-            }
-
-            foreach (var grantee in s.Grantees)
-            {
-                var to = grantee.Equals("public", StringComparison.OrdinalIgnoreCase) ? "public" : Existing(grantee).Name;
-                var key = $"grant:{target}:{to}";
-                var held = new HashSet<string>(((PermissionDef?)_catalog.FindObject(key))?.Privileges ?? [], StringComparer.Ordinal);
-                if (s.Grant)
-                {
-                    held.UnionWith(privileges);
-                }
-                else
-                {
-                    held.ExceptWith(privileges);
-                }
-
-                _catalog.SetObject(key, held.Count == 0 ? null : new PermissionDef(target, to, held.Order(StringComparer.Ordinal).ToList(), _catalog.NextOrdinal()));
-
-                // Revoking on every table also takes the privilege from the grants on single tables.
-                if (!s.Grant && target == PermissionDef.AllTables)
-                {
-                    foreach (var single in _catalog.Objects.OfType<PermissionDef>().Where(g => g.Grantee.Equals(to, StringComparison.OrdinalIgnoreCase)).ToList())
-                    {
-                        var left = single.Privileges.Except(privileges).ToList();
-                        _catalog.SetObject($"grant:{single.Object}:{single.Grantee}", left.Count == 0 ? null : single with { Privileges = left });
-                    }
-                }
-            }
-        }
-
-        return QueryResult.Empty();
-    }
 
     private QueryResult CreatePolicy(CreatePolicyStmt s)
     {
@@ -359,7 +283,8 @@ internal sealed partial class Executor
     private QueryResult RowSecurity(RowSecurityStmt s)
     {
         var table = _catalog.Get(s.Table).Def.Name;
-        _catalog.SetObject("rls:" + table, s.Enable ? new RowSecurityDef(table, _catalog.NextOrdinal()) : null);
+        var force = (_catalog.FindObject("rls:" + table) as RowSecurityDef)?.Force == true;
+        _catalog.SetObject("rls:" + table, s.Enable || force ? new RowSecurityDef(table, _catalog.NextOrdinal()) { Enabled = s.Enable, Force = force } : null);
         return QueryResult.Empty();
     }
 
@@ -379,6 +304,12 @@ internal sealed partial class Executor
             _catalog.SetObject($"grant:{grant.Object}:{grant.Grantee}", null);
             _catalog.SetObject($"grant:{to}:{grant.Grantee}", grant with { Object = to });
         }
+
+        if (_catalog.FindObject("owner:" + from) is OwnerDef owner)
+        {
+            _catalog.SetObject("owner:" + from, null);
+            _catalog.SetObject("owner:" + to, owner with { Object = to });
+        }
     }
 
     private void ForgetSecurity(string table)
@@ -394,6 +325,7 @@ internal sealed partial class Executor
         }
 
         _catalog.SetObject("rls:" + table, null);
+        _catalog.SetObject("owner:" + table, null);
     }
 
     // ---- the session ----

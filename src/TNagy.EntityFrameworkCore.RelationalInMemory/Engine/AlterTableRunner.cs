@@ -51,13 +51,16 @@ internal sealed partial class AlterTableRunner
                 case DropIndexAction drop: DropIndex(table, drop); break;
                 case RenameIndexAction rename: RenameIndex(table, rename); break;
                 case AddCheckAction check: AddCheck(table, check.Check); break;
-                case AddPrimaryKeyAction primaryKey: AddPrimaryKey(table, primaryKey.Columns); break;
+                case AddPrimaryKeyAction primaryKey: AddPrimaryKey(table, primaryKey.Columns, primaryKey.Timing); break;
                 case DropConstraintAction drop: DropConstraint(table, drop); break;
                 case DropPrimaryKeyAction: DropPrimaryKey(table); break;
                 case ColumnIdentityAction identity: SetColumnIdentity(table, identity); break;
                 case RestartIdentityAction restart: _catalog.GetForWrite(table).ReplaceSequence(restart.Next - 1); break;
                 case RenameConstraintAction rename: RenameConstraint(table, rename); break;
                 case NoChangeAction: break;
+                case OwnerAction: break; // The executor records the owner.
+                case ConstraintStateAction state: SetConstraintState(table, state); break;
+                case TriggerStateAction state: SetTriggerState(table, state); break;
                 default:
                     throw NotSupported("This ALTER TABLE action is not supported.");
             }
@@ -213,7 +216,7 @@ internal sealed partial class AlterTableRunner
     {
         var current = _catalog.Get(table);
         var index = ColumnIndexOrThrow(current.Def, action.Column);
-        var columns = Replaced(current.Def, index, c => c with { Default = action.Default, DefaultSql = action.DefaultSql });
+        var columns = Replaced(current.Def, index, c => c with { Default = action.Default, DefaultSql = action.DefaultSql, DefaultName = action.ConstraintName });
         Install(current.WithDefinition(Define(current.Def, columns: columns)));
     }
 
@@ -370,7 +373,7 @@ internal sealed partial class AlterTableRunner
         var childIndex = key.Columns.Select(def.ColumnIndex).ToArray();
         var parentIndex = principalColumns.Select(principal.Def.ColumnIndex).ToArray();
         var parentKeys = principal.Rows.Values.Select(r => parentIndex.Select(i => r[i]).ToArray()).ToList();
-        foreach (var row in current.Rows.Values)
+        foreach (var row in key.NotValidated || key.Disabled ? [] : current.Rows.Values)
         {
             var value = childIndex.Select(i => row[i]).ToArray();
             if (value.Any(v => v is null))
@@ -425,6 +428,7 @@ internal sealed partial class AlterTableRunner
         }
 
         Install(current.WithDefinition(Define(current.Def, indexes: current.Def.Indexes.Append(index).ToList())));
+        CheckUnique(_catalog.Get(table), index.Columns, index.Name, index.Timing);
     }
 
     /// <summary>Drops an index by name, unique or not. Unlike DROP CONSTRAINT, it does not need the index to be a constraint.</summary>
@@ -456,7 +460,9 @@ internal sealed partial class AlterTableRunner
         var current = _catalog.Get(table);
         var expression = check.Expression ?? throw NotSupported("The check constraint has no expression.");
         // Redshift and Snowflake declare a check constraint without enforcing it, so the existing rows are not tested.
-        IEnumerable<object?[]> rows = Dialect.EnforcesChecks(DialectScope.Current) ? current.Rows.Values : Array.Empty<object?[]>();
+        IEnumerable<object?[]> rows = Dialect.EnforcesChecks(DialectScope.Current) && !check.NotValidated && !check.Disabled
+            ? current.Rows.Values
+            : Array.Empty<object?[]>();
         foreach (var row in rows)
         {
             if (RowEvaluator.Predicate(expression, current.Def, row) == false)
@@ -470,7 +476,7 @@ internal sealed partial class AlterTableRunner
         Install(current.WithDefinition(Define(current.Def, checks: current.Def.Checks.Append(check).ToList())));
     }
 
-    private void AddPrimaryKey(string table, string[] columns)
+    private void AddPrimaryKey(string table, string[] columns, KeyTiming timing)
     {
         var current = _catalog.Get(table);
         var def = current.Def;
@@ -487,7 +493,9 @@ internal sealed partial class AlterTableRunner
         }
 
         var newColumns = def.Columns.Select((c, i) => positions.Contains(i) ? c with { NotNull = true } : c).ToList();
-        Install(current.WithDefinition(Define(def, columns: newColumns, primaryKey: columns)));
+        var keyed = Define(def, columns: newColumns, primaryKey: columns, primaryKeyTiming: timing);
+        Install(current.WithDefinition(keyed));
+        CheckUnique(_catalog.Get(table), columns, TableData.PrimaryKeyMap, timing);
     }
 
     private void DropConstraint(string table, DropConstraintAction action)
@@ -495,7 +503,13 @@ internal sealed partial class AlterTableRunner
         var current = _catalog.Get(table);
         var def = current.Def;
         TableDef? updated = null;
-        if (def.ForeignKeys.Any(fk => Named(fk.Name, action.Name)))
+        if (def.Columns.Any(c => Named(c.DefaultName, action.Name)))
+        {
+            updated = Define(def, columns: def.Columns.Select(c => Named(c.DefaultName, action.Name)
+                ? c with { Default = null, DefaultSql = null, DefaultName = null }
+                : c).ToList());
+        }
+        else if (def.ForeignKeys.Any(fk => Named(fk.Name, action.Name)))
         {
             updated = Define(def, foreignKeys: def.ForeignKeys.Where(fk => !Named(fk.Name, action.Name)).ToList());
         }
@@ -613,7 +627,8 @@ internal sealed partial class AlterTableRunner
         string[]? primaryKey = null,
         IReadOnlyList<ForeignKeyDef>? foreignKeys = null,
         IReadOnlyList<CheckDef>? checks = null,
-        IReadOnlyList<IndexDef>? indexes = null) =>
+        IReadOnlyList<IndexDef>? indexes = null,
+        KeyTiming? primaryKeyTiming = null) =>
         new TableDef(
             name ?? def.Name,
             columns ?? def.Columns,
@@ -623,6 +638,7 @@ internal sealed partial class AlterTableRunner
             indexes ?? def.Indexes)
         {
             Versioning = def.Versioning,
+            PrimaryKeyTiming = primaryKeyTiming ?? def.PrimaryKeyTiming,
         };
 
     private static List<ColumnDef> Replaced(TableDef def, int index, Func<ColumnDef, ColumnDef> change) =>

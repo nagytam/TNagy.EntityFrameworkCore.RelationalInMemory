@@ -83,6 +83,16 @@ internal sealed partial class InMemorySession : IDisposable
 
                 return QueryResult.Empty();
 
+            // MySQL's foreign_key_checks is the session's foreign key switch.
+            case SetForeignKeyChecksStmt checks:
+                if (!IsSuperuser)
+                {
+                    throw new RelationalInMemoryException(RelationalInMemoryErrorCode.PermissionDenied, "Only the superuser may change foreign_key_checks.");
+                }
+
+                ForeignKeys = checks.Enabled && Dialect.EnforcesForeignKeys(_compatibility);
+                return QueryResult.Empty();
+
             case NoOpStmt:
                 return QueryResult.Empty();
 
@@ -134,21 +144,26 @@ internal sealed partial class InMemorySession : IDisposable
     /// FOR UPDATE and FOR SHARE. The engine has one writer lock per database rather than row locks, so a locking read takes that
     /// lock for the rest of its transaction, which blocks other writers as a row lock would for the rows it reads. Outside a
     /// transaction the lock would be released at once, so the read takes none. NOWAIT fails at once when another writer holds the
-    /// lock; SKIP LOCKED is not emulated.
+    /// lock. SKIP LOCKED is exact when no other writer holds the lock, since no row is locked then. While one does, the engine
+    /// does not know which rows it locked, so SKIP LOCKED is refused rather than answered wrongly.
     /// </summary>
     private void LockRows(string locking)
     {
+        var skipLocked = locking.EndsWith("SKIP LOCKED", StringComparison.Ordinal);
+        var lockedElsewhere = _transaction is not { HoldsLock: true } && _database.WriterLock.CurrentCount == 0;
+        if (skipLocked && lockedElsewhere)
+        {
+            throw new RelationalInMemoryException(
+                RelationalInMemoryErrorCode.NotSupported,
+                "SKIP LOCKED is not emulated while another writer holds the database lock: there are no row locks to skip.");
+        }
+
         if (_transaction is not { } transaction)
         {
             return;
         }
 
-        if (locking.EndsWith("SKIP LOCKED", StringComparison.Ordinal))
-        {
-            throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotSupported, "SKIP LOCKED is not emulated.");
-        }
-
-        if (locking.EndsWith("NOWAIT", StringComparison.Ordinal) && !transaction.HoldsLock && _database.WriterLock.CurrentCount == 0)
+        if (locking.EndsWith("NOWAIT", StringComparison.Ordinal) && lockedElsewhere)
         {
             throw new RelationalInMemoryException(
                 RelationalInMemoryErrorCode.LockTimeout,
@@ -246,10 +261,13 @@ internal sealed partial class InMemorySession : IDisposable
         {
             if (transaction.Working is not null)
             {
+                var checker = new Executor(transaction.Working, new Dictionary<string, object?>(), true);
                 if (ForeignKeys)
                 {
-                    new Executor(transaction.Working, new Dictionary<string, object?>(), true).CheckDeferredForeignKeys();
+                    checker.CheckDeferredForeignKeys();
                 }
+
+                checker.CheckDeferredKeys();
 
                 _database.Publish(transaction.Base, transaction.Working);
                 EndTempsAtCommit();
@@ -346,7 +364,8 @@ internal sealed partial class InMemorySession : IDisposable
 
         foreach (var table in tables)
         {
-            foreach (var index in table.Def.Indexes)
+            // A deferrable unique constraint is part of CREATE TABLE.
+            foreach (var index in table.Def.Indexes.Where(i => i.Timing == KeyTiming.Immediate))
             {
                 objects.Add(new SchemaObject("index", index.Name, Ddl.CreateIndex(table.Def.Name, index, compatibility), table.Def.Name));
             }
@@ -365,6 +384,11 @@ internal sealed partial class InMemorySession : IDisposable
                     break;
                 case TriggerDef trigger:
                     objects.Add(new SchemaObject("trigger", trigger.Name, trigger.Sql));
+                    if (trigger.Disabled)
+                    {
+                        objects.Add(new SchemaObject("index", "disabled " + trigger.Name, $"ALTER TABLE {trigger.Table} DISABLE TRIGGER {trigger.Name}", trigger.Table));
+                    }
+
                     break;
                 case FunctionDef function:
                     objects.Add(new SchemaObject("function", function.Name, function.Sql));
@@ -395,11 +419,22 @@ internal sealed partial class InMemorySession : IDisposable
                         $"CREATE ROLE \"{role.Name}\"{(role.Superuser ? " SUPERUSER" : "")}{(role.BypassRls ? " BYPASSRLS" : "")}") { Security = true });
                     break;
                 case PermissionDef grant:
-                    objects.Add(new SchemaObject("index", $"grant {grant.Object} {grant.Grantee}",
-                        $"GRANT {string.Join(", ", grant.Privileges)} ON {(grant.Object == PermissionDef.AllTables ? "*.*" : grant.Object)} TO \"{grant.Grantee}\"") { Security = true });
+                    objects.AddRange(GrantObjects(grant, compatibility));
+                    break;
+                case OwnerDef owner when !owner.Object.StartsWith("sequence::", StringComparison.Ordinal):
+                    objects.Add(new SchemaObject("index", "owner " + owner.Object, OwnerSql(catalog, owner)) { Security = true });
                     break;
                 case RowSecurityDef security:
-                    objects.Add(new SchemaObject("index", "rls " + security.Table, $"ALTER TABLE {security.Table} ENABLE ROW LEVEL SECURITY", security.Table) { Security = true });
+                    if (security.Enabled)
+                    {
+                        objects.Add(new SchemaObject("index", "rls " + security.Table, $"ALTER TABLE {security.Table} ENABLE ROW LEVEL SECURITY", security.Table) { Security = true });
+                    }
+
+                    if (security.Force)
+                    {
+                        objects.Add(new SchemaObject("index", "force rls " + security.Table, $"ALTER TABLE {security.Table} FORCE ROW LEVEL SECURITY", security.Table) { Security = true });
+                    }
+
                     break;
                 case SecurityPolicyDef security:
                     objects.Add(new SchemaObject("index", "securitypolicy " + security.Name, security.Sql) { Security = true });
@@ -426,6 +461,57 @@ internal sealed partial class InMemorySession : IDisposable
         }
 
         return objects;
+    }
+
+    /// <summary>The statements that make one grantee's privileges on one object. Sequences are not saved, so nor are their grants.</summary>
+    private static IEnumerable<SchemaObject> GrantObjects(PermissionDef grant, RelationalInMemoryCompatibility compatibility)
+    {
+        if (grant.Object.StartsWith("sequence::", StringComparison.Ordinal))
+        {
+            yield break;
+        }
+
+        var target = grant.Object == PermissionDef.AllTables ? "*.*"
+            : grant.Object == "routine::*" ? "ALL FUNCTIONS IN SCHEMA public"
+            : grant.Object.StartsWith("routine::", StringComparison.Ordinal) ? "FUNCTION " + grant.Object["routine::".Length..]
+            : grant.Object == "schema::" ? "SCHEMA public"
+            : grant.Object.StartsWith("schema::", StringComparison.Ordinal) ? "SCHEMA " + grant.Object["schema::".Length..]
+            : grant.Object;
+
+        string Written(string privilege) => privilege.IndexOf('(') is var open and > 0
+            ? $"{privilege[..open]} ({Dialect.Quote(compatibility, privilege[(open + 1)..^1])})"
+            : privilege;
+
+        var kinds = grant.Privileges
+            .GroupBy(p => p.StartsWith("DENY ", StringComparison.Ordinal) ? "DENY" : p.StartsWith("NOPUBLIC ", StringComparison.Ordinal) ? "REVOKE" : "GRANT");
+        foreach (var kind in kinds)
+        {
+            var privileges = string.Join(", ", kind.Select(p => Written(kind.Key == "GRANT" ? p : p[(p.IndexOf(' ') + 1)..])));
+            var suffix = kind.Key == "GRANT" ? "" : " " + kind.Key.ToLowerInvariant();
+            yield return new SchemaObject("index", $"grant {grant.Object} {grant.Grantee}{suffix}",
+                $"{kind.Key} {privileges} ON {target} {(kind.Key == "REVOKE" ? "FROM" : "TO")} \"{grant.Grantee}\"") { Security = true };
+        }
+    }
+
+    private static string OwnerSql(Catalog catalog, OwnerDef owner)
+    {
+        var name = owner.Object;
+        var kind = "TABLE";
+        if (name.StartsWith("schema::", StringComparison.Ordinal))
+        {
+            (kind, name) = ("SCHEMA", name.Length == "schema::".Length ? "public" : name["schema::".Length..]);
+        }
+        else if (name.StartsWith("routine::", StringComparison.Ordinal))
+        {
+            name = name["routine::".Length..];
+            kind = catalog.FindObject("procedure:" + name) is null ? "FUNCTION" : "PROCEDURE";
+        }
+        else if (catalog.FindObject("view:" + name) is not null)
+        {
+            kind = "VIEW";
+        }
+
+        return $"ALTER {kind} {name} OWNER TO \"{owner.Owner}\"";
     }
 
     /// <summary>The AUTOINCREMENT counters of the tables that have one. Reflects this session's transaction, if any.</summary>

@@ -147,12 +147,14 @@ public class Tier1ClauseTests : SqlFeatureTestBase
     }
 
     [TestMethod]
-    public void ForUpdate_SkipLocked_IsNotSupported()
+    public void ForUpdate_SkipLocked_ReadsEveryRowWhenNoOtherWriterHoldsTheLock()
     {
         using var context = OpenEngine();
         Setup(context, Sales);
         Exec(context, "BEGIN");
-        var error = ExpectEngineError(context, "SELECT id FROM sale FOR UPDATE SKIP LOCKED");
+        Assert.IsNotEmpty(Read(context, "SELECT id FROM sale FOR UPDATE SKIP LOCKED"));
+        using var second = OpenEngine(DatabaseName);
+        var error = ExpectEngineError(second, "SELECT id FROM sale FOR UPDATE SKIP LOCKED");
         Assert.AreEqual(RelationalInMemoryErrorCode.NotSupported, error.Code);
         Exec(context, "ROLLBACK");
     }

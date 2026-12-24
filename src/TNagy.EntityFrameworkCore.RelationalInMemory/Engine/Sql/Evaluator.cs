@@ -10,7 +10,7 @@ namespace TNagy.EntityFrameworkCore.RelationalInMemory.Engine.Sql;
 /// unqualified references, as the right side of a USING join and the excluded row of an upsert are.
 /// </summary>
 /// <summary>A column of a scope. <see cref="RowId"/> marks SQLite's rowid, which is found by name but is not part of *.</summary>
-internal sealed record ScopeColumn(string Table, string Column, string? Collation = null, bool Hidden = false, bool RowId = false, bool ExactDecimal = false);
+internal sealed record ScopeColumn(string Table, string Column, string? Collation = null, bool Hidden = false, bool RowId = false, bool ExactDecimal = false, bool Denied = false);
 
 /// <summary>The columns a row exposes, in row order.</summary>
 internal sealed class Scope
@@ -52,6 +52,13 @@ internal sealed class Scope
             }
 
             found = i;
+        }
+
+        if (found >= 0 && Columns[found].Denied)
+        {
+            throw new RelationalInMemoryException(
+                RelationalInMemoryErrorCode.PermissionDenied,
+                $"The current role has no permission to read column {Columns[found].Column}.");
         }
 
         return found;

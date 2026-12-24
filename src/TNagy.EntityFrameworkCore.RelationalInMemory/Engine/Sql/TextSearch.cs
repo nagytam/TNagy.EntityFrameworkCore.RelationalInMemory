@@ -6,8 +6,8 @@ namespace TNagy.EntityFrameworkCore.RelationalInMemory.Engine.Sql;
 /// <summary>
 /// A small full-text search: PostgreSQL's to_tsvector and tsquery, SQL Server's CONTAINS and FREETEXT, and MySQL's
 /// MATCH ... AGAINST. Words are runs of letters and digits compared without case. PostgreSQL's functions and FREETEXT
-/// stem English words and skip common stop words; CONTAINS and MATCH compare whole words. Other languages and
-/// configurations are not supported.
+/// stem English words and skip common stop words; CONTAINS and MATCH compare whole words. PostgreSQL's functions also
+/// take the simple, german and swedish configurations.
 /// </summary>
 internal static partial class TextSearch
 {
@@ -41,7 +41,12 @@ internal static partial class TextSearch
             return true;
         }
 
-        // to_tsvector and the tsquery functions take an optional configuration name first, which changes nothing here.
+        if (TryLanguage(name, args, out result))
+        {
+            return true;
+        }
+
+        // to_tsvector and the tsquery functions take an optional configuration name first; english is the default.
         var last = Text(args[^1]);
         switch (name)
         {
@@ -157,7 +162,7 @@ internal static partial class TextSearch
 
             if (token.StartsWith('"'))
             {
-                var phrase = stem is null ? Words(token) : Stems(token);
+                var phrase = stem is null ? Words(token) : Words(token).Select(stem).OfType<string>().ToList();
                 return Enumerable.Range(0, Math.Max(0, document.Count - phrase.Count + 1))
                     .Any(i => document.Skip(i).Take(phrase.Count).SequenceEqual(phrase));
             }

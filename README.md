@@ -892,10 +892,9 @@ or dropping a column is refused while a check, a filtered index or a foreign key
   - Constraints and tables: virtual tables other than FTS5 and rtree, and updatable (history-keeping) ledger tables. `WITHOUT OVERLAPS` works over a `PERIOD FOR` pair of
     columns, not over a range-typed column. System-versioned tables cannot be backed up (`BackupToXml` refuses them), and
     `TRUNCATE` and `SYSTEM_VERSIONING = OFF` are refused on them.
-  - Tables: disabling a constraint. Only PostgreSQL and CockroachDB allow more than one identity column. The
-    partitions of MySQL, Oracle and others are accepted and ignored. `NOT VALID` and `WITH NOCHECK`
-    check the existing rows anyway, a deferrable primary or unique key is checked at once, and a default added as a named
-    constraint cannot be dropped by that name. `CREATE SCHEMA` records nothing.
+  - Tables: only foreign keys, check constraints and triggers can be disabled, not primary or unique keys.
+    `SET CONSTRAINTS` is refused. Only PostgreSQL and CockroachDB allow more than one identity column. The partitions of
+    MySQL, Oracle and others are accepted and ignored. `CREATE SCHEMA` records nothing.
   - Schema objects: hash partitions; foreign keys that reference a partitioned table; `MERGE`, triggers and row level
     security on partitioned or inherited tables; graph `SHORTEST_PATH` and edge constraints; `CREATE RULE` other than
     `DO INSTEAD NOTHING`; window use of user aggregates; foreign data wrappers, servers and tables, subscriptions,
@@ -903,10 +902,11 @@ or dropping a column is refused while a check, a filtered index or a foreign key
     statistics, full-text catalogs and indexes, partition functions and schemes, tablespaces and the harmless
     `ALTER DATABASE SET` options are recorded or accepted and change no result. Partitioned, inherited and graph tables
     and disabled indexes cannot be backed up.
-  - Security: privileges on columns, `DENY`, schema, routine and
-    sequence privileges (their grants are accepted and not checked), object ownership and passwords. A role other than a
-    superuser cannot change the schema, grants or policies, read or write files, back up, or write through a view. A table
-    with row level security or a security policy cannot be renamed.
+  - Security: passwords (read and discarded, since no connection is authenticated) and privileges on databases and types
+    (accepted and not stored). A role other than a superuser cannot create objects, alter a table (even one it owns, apart
+    from row level security), create policies, read or write files, back up, or write through a view. Grants on columns do
+    not count for `MERGE`, `ON CONFLICT DO UPDATE` and the `RETURNING` of an insert, which need the table privilege.
+    Sequence grants are not backed up, because sequences are not. A table named in a policy's condition cannot be renamed.
   - Procedural code: access to a package variable from outside its package or through `INTO`, package variables of record
     or collection types, records or objects nested in records or collections, object methods and object columns, `KEYSET`
     and `DYNAMIC` cursors, `WHERE CURRENT OF`, and MySQL handlers other than `NOT FOUND`. A `BEFORE` trigger cannot skip a
@@ -922,16 +922,17 @@ or dropping a column is refused while a check, a filtered index or a foreign key
     `ITERATE`, reference models and rule `ORDER BY`; in `MATCH_RECOGNIZE`, `SUBSET`, `PERMUTE`, anchors and exclusions;
     `FOR XML EXPLICIT`; set-returning JSON functions in the select list. SQL Server's default recursion limit of 100 is
     not applied, only an explicit `MAXRECURSION`.
-  - Search and specialised data: languages other than English in full-text search; spheres, reference systems and shapes
+  - Search and specialised data: full-text search configurations other than `simple`, `english`, `german` and `swedish`; spheres, reference systems and shapes
     other than points, lines and polygons in spatial functions; JSON relational duality views; change event streaming.
   - Functions: PostgreSQL range types, interval values outside date arithmetic, and filters in JSON paths. `CHECKSUM`,
     `ORA_HASH` and seeded `RAND` give other values than the real database (see
     [docs/DATABASE-FEATURES.md](docs/DATABASE-FEATURES.md)).
   - Behaviour: fuzzy matching is ordinal and case-sensitive; collations have only their case rule; date functions read
     and write UTC, with no time zone conversion of stored `DATETIMEOFFSET` values; `DATEPART(weekday)` assumes Sunday is
-    day 1; regular expressions use .NET syntax; `SKIP LOCKED` and `OF` row locks are refused (the lock is
-    database-wide); locking and table hints change nothing; `ANALYZE`, `VACUUM` and similar
-    statements are accepted and do nothing; `EXPLAIN` only reports whether an index is used.
+    day 1; regular expressions use .NET syntax; there are no row locks (`FOR UPDATE` takes the database-wide writer
+    lock, `OF` changes nothing, and `SKIP LOCKED` is refused while another writer holds the lock); table hints change
+    nothing; `ANALYZE`, `VACUUM` and similar statements are accepted and do nothing; `EXPLAIN` reports each table's access
+    path and joins, without costs or row estimates.
 - **Several statements in one command** (`SELECT 1; SELECT 2`) work in the PostgreSQL, SQL Server, MySQL, SQLite, DuckDB,
   H2, Snowflake and Teradata dialects and their relatives; the others refuse them. See
   [Commands with several statements](docs/DATABASE-FEATURES.md#commands-with-several-statements). The whole command runs
