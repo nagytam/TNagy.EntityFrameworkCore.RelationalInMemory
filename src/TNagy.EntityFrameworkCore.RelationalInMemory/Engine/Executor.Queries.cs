@@ -35,6 +35,11 @@ internal sealed partial class Executor
 
     private List<ScopeColumn> TableFunctionColumns(FromSource source)
     {
+        if (JsonFunctionColumns(source) is { } jsonColumns)
+        {
+            return jsonColumns;
+        }
+
         if (_catalog.FindObject("function:" + source.Function!.Name) is FunctionDef { Columns: { } declared })
         {
             return declared.Select((c, i) => new ScopeColumn(source.Alias, source.ColumnAliases is { } renamed && i < renamed.Count ? renamed[i] : c)).ToList();
@@ -76,6 +81,11 @@ internal sealed partial class Executor
         if (_catalog.FindObject("function:" + call.Name) is FunctionDef { Columns: not null } function)
         {
             return (scope, RunTableFunction(function, args));
+        }
+
+        if (JsonFunctionRows(source, args) is { } jsonRows)
+        {
+            return (scope, jsonRows);
         }
 
         if (args.Length == 0 || args.Any(a => a is null))

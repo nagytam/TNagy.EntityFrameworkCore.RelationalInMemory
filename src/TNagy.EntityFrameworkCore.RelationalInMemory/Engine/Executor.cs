@@ -38,6 +38,7 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
     public QueryResult Run(Statement statement)
     {
         DemandFor(statement);
+        RequireNamedIndex(statement);
         _runDepth++;
         try
         {
@@ -126,7 +127,9 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
         CreateTypeStmt type => CreateType(type),
         CreateFunctionStmt function => CreateFunction(function),
         DropObjectStmt drop => DropObject(drop),
-        QueryStmt query => RunQuery(query, outer: null),
+        QueryStmt query => TopQuery(query),
+        OptionStmt option => WithRecursionLimit(option.MaxRecursion, () => Run(option.Target)),
+        SetUserVariablesStmt set => SetUserVariables(set),
         CreateSequenceStmt sequence => CreateSequence(sequence),
         DropSequenceStmt sequence => DropSequence(sequence),
         AlterSequenceStmt sequence => AlterSequence(sequence),
@@ -626,6 +629,8 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
         SelectStmt select => Select(select, outer),
         SetOpStmt operation => SetOperation(operation, outer),
         ForJsonStmt json => ForJson(json, outer),
+        ForXmlStmt xml => ForXml(xml, outer),
+        OptionQueryStmt option => WithRecursionLimit(option.MaxRecursion, () => RunQuery(option.Query, outer)),
         ExplainStmt explain => Explain(explain),
         WithStmt with => With(with, outer),
         WriteQuery write => Run(write.Write),
@@ -677,7 +682,7 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
         {
             foreach (var cte in ctes)
             {
-                var result = recursive && cte.Query is SetOpStmt { Kind: "UNION" } union
+                var result = (recursive || IsImplicitlyRecursive(cte)) && cte.Query is SetOpStmt { Kind: "UNION" } union
                     ? RecursiveCte(cte, union, outer)
                     : RunQuery(cte.Query, outer);
                 _ctes[cte.Name] = Named(result, cte);
@@ -732,7 +737,7 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
             }
         }
 
-        while (working.Count > 0)
+        for (var depth = 1; working.Count > 0; depth++)
         {
             _ctes[cte.Name] = new QueryResult(columns, working, 0);
             var step = RunQuery(union.Right, outer);
@@ -750,6 +755,7 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
                 }
             }
 
+            CheckRecursion(depth, next.Count);
             produced.AddRange(next);
             working = next;
         }
@@ -854,7 +860,8 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
 
     private QueryResult Select(SelectStmt s, EvalContext? outer)
     {
-        var (scope, rows) = Source(s.From, s.Joins, s.Where);
+        var countsFoundRows = ReferenceEquals(s, _foundRowsSelect);
+        var (scope, rows) = CorrelatedSource(s, outer);
         var items = ExpandItems(s.Items, scope);
         if (s.Hierarchy is { } hierarchy)
         {
@@ -872,6 +879,13 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
         if (s.Where is not null)
         {
             rows = Filtered(s.Where, rows, baseContext);
+        }
+
+        if (s.GroupingSets is { } sets)
+        {
+            // An alias or position in ROLLUP, CUBE or GROUPING SETS names the select item, as it does in GROUP BY.
+            var resolved = sets.Select(set => GroupKeys(set, items, scope)).ToList();
+            s = s with { GroupingSets = resolved, GroupBy = resolved.SelectMany(set => set).Distinct().ToList() };
         }
 
         var aggregate = s.GroupBy.Count > 0
@@ -933,6 +947,11 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
         {
             var firsts = new HashSet<object?[]>(KeyComparer.Instance);
             outputs = outputs.Where(o => firsts.Add(o.On)).ToList();
+        }
+
+        if (countsFoundRows)
+        {
+            RecordFoundRows(s, outputs.Count, outer);
         }
 
         var result = s.WithTies && s.OrderBy.Count > 0 && s.Limit is not null
@@ -1007,7 +1026,7 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
             result.AddRange(groups.Select(group => (group, (IReadOnlySet<Expr>?)ungrouped)));
         }
 
-        return result;
+        return s.RollupOrder ? SubtotalsAfterRows(s, result, baseContext) : result;
     }
 
     /// <summary>
@@ -1244,7 +1263,7 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
     /// </summary>
     /// <summary>The column names of JSON_TABLE or OPENJSON. Without a WITH list, OPENJSON has key, value and type.</summary>
     private static string[] JsonColumnNames(JsonTableSpec spec) =>
-        spec.OpenJson && spec.Columns.Count == 0 ? ["key", "value", "type"] : spec.Columns.Select(c => c.Name).ToArray();
+        spec.OpenJson && spec.Columns.Count == 0 ? ["key", "value", "type"] : Leaves(spec.Columns).Select(c => c.Name).ToArray();
 
     private (string[] Columns, List<object?[]> Rows) JsonTableRows(JsonTableSpec spec, EvalContext context)
     {
@@ -1259,6 +1278,11 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
         if (spec.OpenJson && spec.Columns.Count == 0)
         {
             return (columns, OpenJsonRows(document, root));
+        }
+
+        if (NeedsPathMatching(spec, root))
+        {
+            return (columns, MatchedJsonTableRows(spec, document, root, context));
         }
 
         var elements = ScalarFunctions.TryInvoke("JSON_QUERY", [document, root], DialectScope.Current, out var selected) && selected is string text
@@ -1346,7 +1370,7 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
         var result = new List<object?[]>();
         foreach (var leftRow in rows)
         {
-            var context = new EvalContext(left, leftRow, _parameters, this);
+            var context = new EvalContext(left, leftRow, _parameters, this, _sourceOuter);
             var derived = join.Source.Function is not null
                 ? TableFunctionRows(join.Source, context).Rows
                 : join.Source.JsonTable is { } jsonSpec
@@ -1433,17 +1457,22 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
 
     private (Scope Scope, List<object?[]> Rows) LoadSource(FromSource source, Expr? where)
     {
+        if (QuerySyntaxSource(source) is { } loaded)
+        {
+            return loaded;
+        }
+
         if (source.Function is not null)
         {
             if (source.Ordinality)
             {
-                var (functionScope, functionRows) = TableFunctionRows(source, outer: null);
+                var (functionScope, functionRows) = TableFunctionRows(source, _sourceOuter);
                 return (
                     new Scope(functionScope.Columns.Append(new ScopeColumn(source.Alias, "ordinality")).ToList()),
                     functionRows.Select((r, i) => (object?[])[.. r, (long)(i + 1)]).ToList());
             }
 
-            return TableFunctionRows(source, outer: null);
+            return TableFunctionRows(source, _sourceOuter);
         }
 
         if (source.Pivot is { } pivot)
@@ -1463,7 +1492,7 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
 
         if (source.JsonTable is { } jsonTable)
         {
-            var (columns, jsonRows) = JsonTableRows(jsonTable, new EvalContext(new Scope([]), EvalContext.NoRow, _parameters, this));
+            var (columns, jsonRows) = JsonTableRows(jsonTable, ConstantContext(_sourceOuter));
             return (new Scope(columns.Select(c => new ScopeColumn(source.Alias, c)).ToList()), jsonRows);
         }
 

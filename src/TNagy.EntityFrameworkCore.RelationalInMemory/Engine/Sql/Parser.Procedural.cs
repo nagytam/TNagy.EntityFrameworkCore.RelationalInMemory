@@ -94,6 +94,11 @@ internal sealed partial class Parser
             return new DeclareStmt(variables);
         }
 
+        if (IsMySqlDialect && IsWord("SET") && Peek(1).Kind == TokenKind.Parameter && _sql[Peek(1).Start] == '@')
+        {
+            return SetUserVariables();
+        }
+
         if (IsWord("SET") && Peek(1).Kind == TokenKind.Parameter && IsSymbol("=", 2))
         {
             _index++;

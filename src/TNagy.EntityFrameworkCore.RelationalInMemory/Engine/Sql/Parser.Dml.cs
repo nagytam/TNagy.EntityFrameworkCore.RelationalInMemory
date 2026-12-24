@@ -27,6 +27,7 @@ internal sealed partial class Parser
             alias = AcceptWord("AS") ? Identifier() : null;
         }
 
+        var index = IndexedBy();
         ExpectWord("SET");
         var qualifiers = IsMySqlFamily || IsSqlServerSyntax ? new List<string?>() : null;
         var sets = AssignmentList(qualifiers);
@@ -45,6 +46,7 @@ internal sealed partial class Parser
         return new UpdateStmt(table, alias, sets, where, output ?? Returning(), tables ?? from)
         {
             RowLimit = limit,
+            IndexedBy = index,
             Joined = tables is not null,
             SetQualifiers = qualifiers,
         };
@@ -80,11 +82,12 @@ internal sealed partial class Parser
         }
 
         var alias = AcceptWord("AS") ? Identifier() : null;
+        var index = IndexedBy();
         var output = Output();
         var usingItems = AcceptWord("USING") || (IsSqlServerSyntax && AcceptWord("FROM")) ? ParseFromItems() : null;
         var where = AcceptWord("WHERE") ? Expression() : null;
         var limit = RowLimitClause();
-        return new DeleteStmt(table, alias, where, output ?? Returning(), usingItems) { RowLimit = limit };
+        return new DeleteStmt(table, alias, where, output ?? Returning(), usingItems) { RowLimit = limit, IndexedBy = index };
     }
 
     /// <summary>A table named by DELETE. MySQL also allows name.* there.</summary>

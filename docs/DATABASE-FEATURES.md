@@ -247,6 +247,28 @@ expression is an array operator; EF Core mapping of array and JSON properties; c
 | Window frames `ROWS BETWEEN ... AND ...` and `RANGE BETWEEN n PRECEDING ...` | Any bounds. A `RANGE` frame with an offset needs exactly one `ORDER BY` term (`SyntaxError` otherwise) | `SlidingFrame_ReadsNeighbours`, `Unsupported_Syntax_IsRejectedWithAnError` |
 | A window function in WHERE | `NotSupported` | `Unsupported_Syntax_IsRejectedWithAnError`, `Window_WithAnUnknownFunction_IsNotSupported` |
 
+## Dialect query syntax
+
+Each row is available only in the dialects it names. The tests are in `QuerySyntaxTests`.
+
+| Feature | Behaviour | Tests |
+|---------|-----------|-------|
+| `GROUPS` window frames | Offsets count groups of peers, with `EXCLUDE`. Not in SQL Server or the MySQL family. Needs `ORDER BY` except in SQLite | `GroupsFrames_CountPeerGroups` |
+| Array slices `a[1:2]`, `a[:2]`, `a[2:]` (PostgreSQL, DuckDB) | Bounds are clipped to the array; a NULL bound gives NULL. One dimension only | `ArraySlices` |
+| `json_to_record[set](..) AS x(a int, ..)`, `json_populate_record[set](NULL::table, ..)`, `json_each[_text]`, `json_object_keys` and their `jsonb_` forms (PostgreSQL, CockroachDB) | In `FROM` and joins only, not in the select list | `JsonRecordFunctions` |
+| `FOR XML RAW`, `AUTO`, `PATH` (SQL Server) | `ELEMENTS [XSINIL]`, `ROOT`, `TYPE`, column paths, `@` attributes, `text()`. `AUTO` over a join needs qualified columns. Values are written as stored | `ForXml_RawPathAndAuto` |
+| `OPTION (...)` (SQL Server) | `MAXRECURSION n` fails a recursion deeper than `n`; other hints change nothing. There is no default limit of 100. A `UNION` expression that reads itself is recursive without the `RECURSIVE` keyword (also Oracle) | `OptionHints_AndMaxRecursion` |
+| `GROUP BY ... WITH ROLLUP` (MySQL family, SQL Server; `WITH CUBE` SQL Server) | In the MySQL family each subtotal follows its rows | `MySqlWithRollup_ListsSubtotalsAfterTheirRows` |
+| `@v := expr`, `SET @a = 1, @b = 2` (MySQL family) | Variables last as long as the connection. A bound parameter of the same name wins; reading a variable that was never set is an error, not NULL | `MySqlUserVariables` |
+| `STRAIGHT_JOIN`, `SQL_CALC_FOUND_ROWS`, `FOUND_ROWS()` (MySQL family) | `STRAIGHT_JOIN` is an inner join; the other select modifiers are accepted | `MySqlStraightJoin_AndFoundRows` |
+| `JSON_TABLE` with `$[*]`, `FOR ORDINALITY`, `EXISTS PATH`, `DEFAULT`/`NULL`/`ERROR ON EMPTY`/`ERROR`, `NESTED PATH` | Paths support members, indexes and wildcards, not `**` or filters | `JsonTable_WildcardsOrdinalityAndNestedPaths` |
+| `(+)` outer joins (Oracle) | Become left joins. The marked column must be qualified; `OR`, two marked tables in one predicate, cycles and ANSI joins are refused | `OracleOuterJoinOperator` |
+| `MATCH_RECOGNIZE` (Oracle, Snowflake) | `PARTITION BY`, `ORDER BY`, `MEASURES`, `ONE ROW`/`ALL ROWS PER MATCH`, `AFTER MATCH SKIP`, patterns with sequences, `\|`, groups and greedy or reluctant quantifiers, `PREV`, `NEXT`, `FIRST`, `LAST`, `CLASSIFIER`, `MATCH_NUMBER`, aggregates, `RUNNING`/`FINAL`. No `SUBSET`, `PERMUTE`, anchors or exclusions | `OracleMatchRecognize` |
+| `MODEL` (Oracle), a subset | `PARTITION BY`, `DIMENSION BY`, `MEASURES`, rules in written order with `UPSERT`/`UPDATE`, values, `FOR .. IN`, `ANY` and conditions, `CV()`, aggregates over ranges, `IGNORE NAV`, `RETURN UPDATED ROWS`. No `AUTOMATIC ORDER`, `ITERATE`, `REFERENCE`, `UPSERT ALL` or rule `ORDER BY` | `OracleModel` |
+| `AS OF TIMESTAMP` (Oracle) | Reads system-versioned tables. Other tables keep no history, so it is `NotSupported`, as are `AS OF SCN` and `VERSIONS BETWEEN` | `OracleFlashback_NeedsHistory` |
+| `json_each`, `json_tree` (SQLite) | The same columns as SQLite. `id` and `parent` number the rows of the walk; SQLite's ids are byte offsets and differ | `SqliteJsonEachAndTree_MatchSqlite` |
+| `INDEXED BY`, `NOT INDEXED` (SQLite) | The named index must exist; the plan is not changed | `SqliteIndexedBy` |
+
 ## Inserts and upserts
 
 | Feature | How it is enforced | Tests |

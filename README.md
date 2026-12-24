@@ -335,6 +335,7 @@ you deploy to. `PRAGMA foreign_keys` cannot change inside a transaction, as in S
 | Dialect syntax | `QUALIFY`, `* EXCLUDE`, `GROUP BY ALL`, `CONNECT BY` with `LEVEL`, `INSERT ALL`, `MINUS`, `PIVOT`/`UNPIVOT`, `TABLESAMPLE`, named windows, `FOR JSON`, `TOP … PERCENT`, `ROWNUM`, table functions (`GENERATE_SERIES`, `UNNEST`, `STRING_SPLIT`, …) `WITH ORDINALITY`, `INTERVAL` date arithmetic, writable CTEs, Db2 `FINAL`/`OLD TABLE`, `CREATE TABLE AS` and `SELECT INTO` |
 | Row values | `(a, b) = (1, 2)`, `<>`, `<`, `<=`, `>`, `>=`, `IS [NOT] DISTINCT FROM`, `ROW(...)`, `IN` a list of rows or a subquery, and comparison with a subquery, `ANY` or `ALL`, with three-valued logic. SQL Server refuses them and Oracle refuses the orderings |
 | Query clauses | `FETCH FIRST n ROWS WITH TIES`, `DISTINCT ON (…)`, `GROUP BY ROLLUP`, `CUBE` and `GROUPING SETS` with `GROUPING()`, `CROSS APPLY`, `OUTER APPLY`, `LATERAL` subqueries, `JSON_TABLE` |
+| Dialect query syntax | `GROUPS` frames, array slices, `json_to_record` and related, `FOR XML`, `OPTION`, `WITH ROLLUP`, `@v :=`, `STRAIGHT_JOIN`, `FOUND_ROWS()`, `(+)` joins, `MATCH_RECOGNIZE`, a subset of `MODEL`, `json_each`/`json_tree`, `INDEXED BY`; see the coverage document |
 | Write statements | `MERGE` with `WHEN NOT MATCHED BY SOURCE` and `RETURNING`, `UPDATE … FROM`, `DELETE … USING`, `INSERT … ON CONFLICT` and `ON DUPLICATE KEY UPDATE`, `TRUNCATE TABLE` (with `RESTART IDENTITY`). MySQL multi-table `UPDATE` and `DELETE` and `INSERT … SET`, SQL Server `UPDATE` and `DELETE` with the target named in `FROM`, `SET (a, b) = …`, PostgreSQL `ON CONFLICT ON CONSTRAINT` |
 | Sequences | `CREATE SEQUENCE` (`START WITH`, `INCREMENT BY`, `MINVALUE`, `MAXVALUE`, `CYCLE`, `CACHE`), `ALTER SEQUENCE`, `DROP SEQUENCE`, `NEXTVAL`, `CURRVAL` and `NEXT VALUE FOR`. A sequence can be a column default. Values are not returned after a rollback, as in PostgreSQL and SQL Server |
 | Generated columns | `GENERATED ALWAYS AS (expression) [STORED \| VIRTUAL]` and MySQL's `AS (expression)`. The value is computed on every write. Writing the column directly is an error |
@@ -914,7 +915,11 @@ or dropping a column is refused while a check, a filtered index or a foreign key
   - Data changes: joined `UPDATE` and `DELETE` write tables only (not views), with no `ORDER BY` or `LIMIT`. `MERGE`,
     joined writes, `OUTPUT` and `UPDATE … FROM` are refused on a table with an `INSTEAD OF` trigger. `ON CONFLICT ON
     CONSTRAINT` knows a primary key only as `table_pkey` or `PK_table`, not by a name written with `CONSTRAINT`.
-  - Queries: in `GRAPH_TABLE`, unbounded quantifiers and several paths in one `MATCH`, and a view over it.
+  - Queries: in `GRAPH_TABLE`, unbounded quantifiers and several paths in one `MATCH`, and a view over it. Flashback
+    queries on tables that are not system-versioned (no history is kept) and by SCN. In `MODEL`, `AUTOMATIC ORDER`,
+    `ITERATE`, reference models and rule `ORDER BY`; in `MATCH_RECOGNIZE`, `SUBSET`, `PERMUTE`, anchors and exclusions;
+    `FOR XML EXPLICIT`; set-returning JSON functions in the select list. SQL Server's default recursion limit of 100 is
+    not applied, only an explicit `MAXRECURSION`.
   - Search and specialised data: languages other than English in full-text search; spheres, reference systems and shapes
     other than points, lines and polygons in spatial functions; JSON relational duality views; change event streaming.
   - Functions: PostgreSQL range types, interval values outside date arithmetic, and filters in JSON paths. `CHECKSUM`,

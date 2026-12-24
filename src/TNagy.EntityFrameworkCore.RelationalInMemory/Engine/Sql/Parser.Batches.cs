@@ -66,7 +66,7 @@ internal sealed partial class Parser
 
             parser.ResetStatementState();
             parser._statementStart = parser.Peek().Start;
-            var statement = parser.Finish(parser.Statement());
+            var statement = parser.Finish(parser.StatementOptions(parser.Statement()));
             statements.Add((statement, sql[parser._statementStart..parser._tokens[parser._index - 1].End]));
             if (statement is CreateTypeStmt type)
             {
