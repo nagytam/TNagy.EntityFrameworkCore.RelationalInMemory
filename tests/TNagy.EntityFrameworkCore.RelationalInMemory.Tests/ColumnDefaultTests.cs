@@ -1,3 +1,4 @@
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
@@ -40,7 +41,7 @@ public class ColumnDefaultTests : RelationalInMemoryTestBase
 
     private DefaultsContext CreateDefaultsContext()
     {
-        var options = new DbContextOptionsBuilder<DefaultsContext>().UseRelationalInMemory(DatabaseName).Options;
+        var options = new DbContextOptionsBuilder<DefaultsContext>().UseRelationalInMemory(DatabaseName).ConfigureWarnings(w => w.Ignore(CoreEventId.ManyServiceProvidersCreatedWarning)).Options;
         var context = new DefaultsContext(options);
         context.Database.EnsureCreated();
         return context;

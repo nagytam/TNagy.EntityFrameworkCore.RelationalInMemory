@@ -673,7 +673,7 @@ internal static class ScalarFunctions
     private static object? Extreme(bool greatest, object?[] args, RelationalInMemoryCompatibility dialect)
     {
         // PostgreSQL skips NULL arguments; the other dialects return NULL when any argument is NULL.
-        var skipNulls = dialect == RelationalInMemoryCompatibility.PostgreSql;
+        var skipNulls = dialect is RelationalInMemoryCompatibility.PostgreSql or RelationalInMemoryCompatibility.Databricks;
         if (!skipNulls && args.Any(a => a is null))
         {
             return null;

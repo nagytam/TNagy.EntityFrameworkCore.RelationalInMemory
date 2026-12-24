@@ -1,3 +1,4 @@
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using TNagy.EntityFrameworkCore.RelationalInMemory.Tests.Model;
@@ -11,7 +12,7 @@ public class ConnectionLimitTests : RelationalInMemoryTestBase
         int maxConnections,
         RelationalInMemoryCompatibility compatibility = RelationalInMemoryCompatibility.PostgreSql) =>
         new DbContextOptionsBuilder<TestDbContext>()
-            .UseRelationalInMemory(DatabaseName, true, compatibility)
+            .UseRelationalInMemory(DatabaseName, true, compatibility).ConfigureWarnings(w => w.Ignore(CoreEventId.ManyServiceProvidersCreatedWarning))
             .SimulateConnectionLimit(maxConnections)
             .Options;
 
@@ -140,7 +141,7 @@ public class ConnectionLimitTests : RelationalInMemoryTestBase
     {
         CreateSchema();
         var options = new DbContextOptionsBuilder<TestDbContext>()
-            .UseRelationalInMemory(DatabaseName)
+            .UseRelationalInMemory(DatabaseName).ConfigureWarnings(w => w.Ignore(CoreEventId.ManyServiceProvidersCreatedWarning))
             .SimulateConnectionLimit(1)
             .InjectFaults(f => f.FailNext(RelationalInMemoryErrorCode.ConnectionLost, 1, "Customers"))
             .Options;

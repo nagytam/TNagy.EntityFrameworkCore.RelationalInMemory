@@ -1,3 +1,4 @@
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using TNagy.EntityFrameworkCore.RelationalInMemory.Tests.Model;
@@ -22,7 +23,7 @@ public class StatementTimingTests : RelationalInMemoryTestBase
 
         var recorder = new StatementRecorder();
         var options = new DbContextOptionsBuilder<TestDbContext>()
-            .UseRelationalInMemory(DatabaseName)
+            .UseRelationalInMemory(DatabaseName).ConfigureWarnings(w => w.Ignore(CoreEventId.ManyServiceProvidersCreatedWarning))
             .SimulateBusyDatabase(Delay)
             .RecordStatements(recorder)
             .Options;
@@ -41,7 +42,7 @@ public class StatementTimingTests : RelationalInMemoryTestBase
         CreateContext().Dispose();
         var recorder = new StatementRecorder();
         var options = new DbContextOptionsBuilder<TestDbContext>()
-            .UseRelationalInMemory(DatabaseName)
+            .UseRelationalInMemory(DatabaseName).ConfigureWarnings(w => w.Ignore(CoreEventId.ManyServiceProvidersCreatedWarning))
             .SimulateBusyDatabase(Delay)
             .RecordStatements(recorder)
             .Options;

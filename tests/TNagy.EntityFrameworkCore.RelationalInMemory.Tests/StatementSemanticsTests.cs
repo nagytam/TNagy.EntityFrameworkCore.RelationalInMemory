@@ -1,3 +1,4 @@
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
@@ -37,10 +38,10 @@ public class StatementSemanticsTests : RelationalInMemoryTestBase
 
     private RawContext RawSqlite() =>
         new(new DbContextOptionsBuilder<RawContext>()
-            .UseRelationalInMemory(DatabaseName, true, RelationalInMemoryCompatibility.Sqlite).Options);
+            .UseRelationalInMemory(DatabaseName, true, RelationalInMemoryCompatibility.Sqlite).ConfigureWarnings(w => w.Ignore(CoreEventId.ManyServiceProvidersCreatedWarning)).Options);
 
     private static ItemsContext Items(string name) =>
-        new(new DbContextOptionsBuilder<ItemsContext>().UseRelationalInMemory(name).Options);
+        new(new DbContextOptionsBuilder<ItemsContext>().UseRelationalInMemory(name).ConfigureWarnings(w => w.Ignore(CoreEventId.ManyServiceProvidersCreatedWarning)).Options);
 
     private static void Exec(DbContext context, string sql)
     {

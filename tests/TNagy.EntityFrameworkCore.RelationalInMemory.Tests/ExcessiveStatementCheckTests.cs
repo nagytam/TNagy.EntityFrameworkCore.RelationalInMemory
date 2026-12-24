@@ -1,3 +1,4 @@
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using TNagy.EntityFrameworkCore.RelationalInMemory.Tests.Model;
@@ -24,7 +25,7 @@ public class ExcessiveStatementCheckTests : RelationalInMemoryTestBase
         StatementCheckMode mode = StatementCheckMode.Throw,
         TimeProvider? clock = null) =>
         new DbContextOptionsBuilder<TestDbContext>()
-            .UseRelationalInMemory(DatabaseName)
+            .UseRelationalInMemory(DatabaseName).ConfigureWarnings(w => w.Ignore(CoreEventId.ManyServiceProvidersCreatedWarning))
             .CheckExcessiveStatements(maxStatements, window, maxRepeatedStatements, maxRowsPerStatement, maxStatementDuration, mode, clock)
             .Options;
 
@@ -150,7 +151,7 @@ public class ExcessiveStatementCheckTests : RelationalInMemoryTestBase
     {
         SeedCustomers(1);
         var options = new DbContextOptionsBuilder<TestDbContext>()
-            .UseRelationalInMemory(DatabaseName)
+            .UseRelationalInMemory(DatabaseName).ConfigureWarnings(w => w.Ignore(CoreEventId.ManyServiceProvidersCreatedWarning))
             .SimulateBusyDatabase(queryDelay: TimeSpan.FromMilliseconds(200))
             .CheckExcessiveStatements(maxStatementDuration: TimeSpan.FromMilliseconds(50))
             .Options;
@@ -200,7 +201,7 @@ public class ExcessiveStatementCheckTests : RelationalInMemoryTestBase
     {
         SeedCustomers(2);
         var options = new DbContextOptionsBuilder<TestDbContext>()
-            .UseRelationalInMemory(DatabaseName)
+            .UseRelationalInMemory(DatabaseName).ConfigureWarnings(w => w.Ignore(CoreEventId.ManyServiceProvidersCreatedWarning))
             .CheckExcessiveStatements()
             .Options;
         using var context = new TestDbContext(options);

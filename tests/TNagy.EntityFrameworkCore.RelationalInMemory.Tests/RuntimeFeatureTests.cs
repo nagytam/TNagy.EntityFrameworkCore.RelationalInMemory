@@ -1,3 +1,4 @@
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using System.Data;
 using System.Data.Common;
 using System.Globalization;
@@ -28,7 +29,7 @@ public class RuntimeFeatureTests : RelationalInMemoryTestBase
 
     private DbContextOptions<TestDbContext> BuildOptions(Action<DbContextOptionsBuilder> configure)
     {
-        var builder = new DbContextOptionsBuilder<TestDbContext>().UseRelationalInMemory(DatabaseName);
+        var builder = new DbContextOptionsBuilder<TestDbContext>().UseRelationalInMemory(DatabaseName).ConfigureWarnings(w => w.Ignore(CoreEventId.ManyServiceProvidersCreatedWarning));
         configure(builder);
         return builder.Options;
     }

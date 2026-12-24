@@ -1,3 +1,4 @@
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using System.Data;
 using System.Data.Common;
 using System.Text;
@@ -34,7 +35,7 @@ public class TransferMeterTests : RelationalInMemoryTestBase
 
     private static DbContextOptions<TestDbContext> MeteredOptions(string databaseName, TransferMeter meter) =>
         new DbContextOptionsBuilder<TestDbContext>()
-            .UseRelationalInMemory(databaseName)
+            .UseRelationalInMemory(databaseName).ConfigureWarnings(w => w.Ignore(CoreEventId.ManyServiceProvidersCreatedWarning))
             .MeasureTransfer(meter)
             .Options;
 
@@ -156,7 +157,7 @@ public class TransferMeterTests : RelationalInMemoryTestBase
     [TestMethod]
     public void Meter_IsOffUnlessRequested()
     {
-        var options = new DbContextOptionsBuilder<TestDbContext>().UseRelationalInMemory(DatabaseName).Options;
+        var options = new DbContextOptionsBuilder<TestDbContext>().UseRelationalInMemory(DatabaseName).ConfigureWarnings(w => w.Ignore(CoreEventId.ManyServiceProvidersCreatedWarning)).Options;
 
         Assert.IsNull(options.FindExtension<RelationalInMemoryOptionsExtension>()!.Meter);
     }
@@ -165,7 +166,7 @@ public class TransferMeterTests : RelationalInMemoryTestBase
     public void MeasureTransfer_WithoutMeter_CreatesOneWithADefaultWindow()
     {
         var options = new DbContextOptionsBuilder<TestDbContext>()
-            .UseRelationalInMemory(DatabaseName)
+            .UseRelationalInMemory(DatabaseName).ConfigureWarnings(w => w.Ignore(CoreEventId.ManyServiceProvidersCreatedWarning))
             .MeasureTransfer()
             .Options;
 

@@ -1,3 +1,4 @@
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
@@ -95,7 +96,7 @@ public sealed class DialectProbeTests
     private static void RunDialect(RelationalInMemoryCompatibility dialect, string databaseName, List<string> failures)
     {
         var options = new DbContextOptionsBuilder<ProbeContext>()
-            .UseRelationalInMemory(databaseName, compatibility: dialect)
+            .UseRelationalInMemory(databaseName, compatibility: dialect).ConfigureWarnings(w => w.Ignore(CoreEventId.ManyServiceProvidersCreatedWarning))
             .Options;
 
         using (var setup = new ProbeContext(options))

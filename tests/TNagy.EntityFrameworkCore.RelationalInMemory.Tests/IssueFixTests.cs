@@ -1,3 +1,4 @@
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using TNagy.EntityFrameworkCore.RelationalInMemory.Tests.Model;
@@ -10,7 +11,7 @@ public class UnnamedDatabaseTests
     [TestMethod]
     public void UnnamedDatabase_IsSharedByContextsFromTheSameOptions()
     {
-        var options = new DbContextOptionsBuilder<TestDbContext>().UseRelationalInMemory().Options;
+        var options = new DbContextOptionsBuilder<TestDbContext>().UseRelationalInMemory().ConfigureWarnings(w => w.Ignore(CoreEventId.ManyServiceProvidersCreatedWarning)).Options;
 
         using (var writer = new TestDbContext(options))
         {
@@ -26,8 +27,8 @@ public class UnnamedDatabaseTests
     [TestMethod]
     public void UnnamedDatabases_FromDifferentOptions_AreIsolated()
     {
-        var first = new DbContextOptionsBuilder<TestDbContext>().UseRelationalInMemory().Options;
-        var second = new DbContextOptionsBuilder<TestDbContext>().UseRelationalInMemory().Options;
+        var first = new DbContextOptionsBuilder<TestDbContext>().UseRelationalInMemory().ConfigureWarnings(w => w.Ignore(CoreEventId.ManyServiceProvidersCreatedWarning)).Options;
+        var second = new DbContextOptionsBuilder<TestDbContext>().UseRelationalInMemory().ConfigureWarnings(w => w.Ignore(CoreEventId.ManyServiceProvidersCreatedWarning)).Options;
 
         using (var writer = new TestDbContext(first))
         {
@@ -44,7 +45,7 @@ public class UnnamedDatabaseTests
     [TestMethod]
     public void UnnamedDatabase_IsNotRegisteredAsNamed()
     {
-        var options = new DbContextOptionsBuilder<TestDbContext>().UseRelationalInMemory().Options;
+        var options = new DbContextOptionsBuilder<TestDbContext>().UseRelationalInMemory().ConfigureWarnings(w => w.Ignore(CoreEventId.ManyServiceProvidersCreatedWarning)).Options;
         var name = options.FindExtension<RelationalInMemoryOptionsExtension>()!.DatabaseName;
 
         using var context = new TestDbContext(options);
@@ -56,7 +57,7 @@ public class UnnamedDatabaseTests
     [TestMethod]
     public void UnnamedDatabase_EnsureDeleted_DiscardsData()
     {
-        var options = new DbContextOptionsBuilder<TestDbContext>().UseRelationalInMemory().Options;
+        var options = new DbContextOptionsBuilder<TestDbContext>().UseRelationalInMemory().ConfigureWarnings(w => w.Ignore(CoreEventId.ManyServiceProvidersCreatedWarning)).Options;
 
         using (var context = new TestDbContext(options))
         {
@@ -78,7 +79,7 @@ public class UnnamedDatabaseTests
         var before = GC.GetTotalMemory(forceFullCollection: true);
         for (var i = 0; i < 50; i++)
         {
-            var options = new DbContextOptionsBuilder<TestDbContext>().UseRelationalInMemory().Options;
+            var options = new DbContextOptionsBuilder<TestDbContext>().UseRelationalInMemory().ConfigureWarnings(w => w.Ignore(CoreEventId.ManyServiceProvidersCreatedWarning)).Options;
             using var context = new TestDbContext(options);
             context.Database.EnsureCreated();
         }

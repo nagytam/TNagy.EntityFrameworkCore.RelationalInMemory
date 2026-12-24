@@ -57,7 +57,7 @@ public sealed class RelationalInMemoryQuerySqlGenerator : QuerySqlGenerator
 
         if (selectExpression.Limit is not null)
         {
-            Sql.AppendLine().Append(_compatibility is RelationalInMemoryCompatibility.Db2 or RelationalInMemoryCompatibility.Firebird ? "FETCH FIRST " : "FETCH NEXT ");
+            Sql.AppendLine().Append(_compatibility is RelationalInMemoryCompatibility.Db2 or RelationalInMemoryCompatibility.Firebird or RelationalInMemoryCompatibility.Teradata ? "FETCH FIRST " : "FETCH NEXT ");
             Visit(selectExpression.Limit);
             Sql.Append(" ROWS ONLY");
         }

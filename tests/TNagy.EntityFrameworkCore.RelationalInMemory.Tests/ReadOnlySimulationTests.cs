@@ -1,3 +1,4 @@
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using TNagy.EntityFrameworkCore.RelationalInMemory.Tests.Model;
@@ -11,7 +12,7 @@ public class ReadOnlySimulationTests : RelationalInMemoryTestBase
         bool readOnly = true,
         RelationalInMemoryCompatibility compatibility = RelationalInMemoryCompatibility.PostgreSql) =>
         new DbContextOptionsBuilder<TestDbContext>()
-            .UseRelationalInMemory(DatabaseName, true, compatibility)
+            .UseRelationalInMemory(DatabaseName, true, compatibility).ConfigureWarnings(w => w.Ignore(CoreEventId.ManyServiceProvidersCreatedWarning))
             .SimulateReadOnly(readOnly)
             .Options;
 
@@ -119,7 +120,7 @@ public class ReadOnlySimulationTests : RelationalInMemoryTestBase
     public void ReadOnly_DefaultsToReadOnlyWhenNoArgumentIsGiven()
     {
         var options = new DbContextOptionsBuilder<TestDbContext>()
-            .UseRelationalInMemory(DatabaseName)
+            .UseRelationalInMemory(DatabaseName).ConfigureWarnings(w => w.Ignore(CoreEventId.ManyServiceProvidersCreatedWarning))
             .SimulateReadOnly()
             .Options;
 

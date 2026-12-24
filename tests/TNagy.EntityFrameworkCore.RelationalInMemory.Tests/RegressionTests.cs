@@ -1,3 +1,4 @@
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using TNagy.EntityFrameworkCore.RelationalInMemory.Tests.Model;
@@ -96,8 +97,8 @@ public class RegressionTests : RelationalInMemoryTestBase
     public void ForeignKeys_LastUseRelationalInMemoryCallWins_WhenOffThenOn()
     {
         var options = new DbContextOptionsBuilder<TestDbContext>()
-            .UseRelationalInMemory(DatabaseName, enforceForeignKeys: false)
-            .UseRelationalInMemory(DatabaseName, enforceForeignKeys: true)
+            .UseRelationalInMemory(DatabaseName, enforceForeignKeys: false).ConfigureWarnings(w => w.Ignore(CoreEventId.ManyServiceProvidersCreatedWarning))
+            .UseRelationalInMemory(DatabaseName, enforceForeignKeys: true).ConfigureWarnings(w => w.Ignore(CoreEventId.ManyServiceProvidersCreatedWarning))
             .Options;
 
         using var context = new TestDbContext(options);
@@ -115,8 +116,8 @@ public class RegressionTests : RelationalInMemoryTestBase
     public void ForeignKeys_LastUseRelationalInMemoryCallWins_WhenOnThenOff()
     {
         var options = new DbContextOptionsBuilder<TestDbContext>()
-            .UseRelationalInMemory(DatabaseName, enforceForeignKeys: true)
-            .UseRelationalInMemory(DatabaseName, enforceForeignKeys: false)
+            .UseRelationalInMemory(DatabaseName, enforceForeignKeys: true).ConfigureWarnings(w => w.Ignore(CoreEventId.ManyServiceProvidersCreatedWarning))
+            .UseRelationalInMemory(DatabaseName, enforceForeignKeys: false).ConfigureWarnings(w => w.Ignore(CoreEventId.ManyServiceProvidersCreatedWarning))
             .Options;
 
         using var context = new TestDbContext(options);
@@ -149,7 +150,7 @@ public class RegressionTests : RelationalInMemoryTestBase
         // Schema creation is not raced here: concurrent EnsureCreated has the same limits as any SQL database.
         Parallel.For(0, 32, _ =>
         {
-            var options = new DbContextOptionsBuilder<TestDbContext>().UseRelationalInMemory(DatabaseName).Options;
+            var options = new DbContextOptionsBuilder<TestDbContext>().UseRelationalInMemory(DatabaseName).ConfigureWarnings(w => w.Ignore(CoreEventId.ManyServiceProvidersCreatedWarning)).Options;
             using var context = new TestDbContext(options);
             context.Database.OpenConnection();
             context.Database.CloseConnection();

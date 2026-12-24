@@ -1,3 +1,4 @@
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using TNagy.EntityFrameworkCore.RelationalInMemory.Tests.Model;
@@ -19,7 +20,7 @@ public class ExtendedOperatorTests : RelationalInMemoryTestBase
     private TestDbContext Open(RelationalInMemoryCompatibility compatibility)
     {
         var context = new TestDbContext(new DbContextOptionsBuilder<TestDbContext>()
-            .UseRelationalInMemory(DatabaseName, true, compatibility)
+            .UseRelationalInMemory(DatabaseName, true, compatibility).ConfigureWarnings(w => w.Ignore(CoreEventId.ManyServiceProvidersCreatedWarning))
             .Options);
         context.Database.OpenConnection();
         return context;

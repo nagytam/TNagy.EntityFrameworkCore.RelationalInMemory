@@ -25,13 +25,17 @@ internal enum StoreKind
 internal static class Dialect
 {
     private static bool IsMySqlFamily(RelationalInMemoryCompatibility c) =>
-        c is RelationalInMemoryCompatibility.MySql or RelationalInMemoryCompatibility.MariaDb;
+        c is RelationalInMemoryCompatibility.MySql or RelationalInMemoryCompatibility.MariaDb or RelationalInMemoryCompatibility.TiDb;
+
+    /// <summary>True for SQL Server and Azure Synapse, which share the T-SQL rules.</summary>
+    public static bool IsSqlServerFamily(RelationalInMemoryCompatibility c) =>
+        c is RelationalInMemoryCompatibility.SqlServer or RelationalInMemoryCompatibility.AzureSynapse;
 
     /// <summary>Writes an identifier the way the dialect quotes it.</summary>
     public static string Quote(RelationalInMemoryCompatibility c, string name) => c switch
     {
-        RelationalInMemoryCompatibility.SqlServer => "[" + name.Replace("]", "]]", StringComparison.Ordinal) + "]",
-        _ when IsMySqlFamily(c) => "`" + name.Replace("`", "``", StringComparison.Ordinal) + "`",
+        _ when IsSqlServerFamily(c) => "[" + name.Replace("]", "]]", StringComparison.Ordinal) + "]",
+        _ when IsMySqlFamily(c) || c == RelationalInMemoryCompatibility.Databricks => "`" + name.Replace("`", "``", StringComparison.Ordinal) + "`",
         _ => "\"" + name.Replace("\"", "\"\"", StringComparison.Ordinal) + "\"",
     };
 
@@ -61,6 +65,25 @@ internal static class Dialect
             StoreKind.Time or StoreKind.TimeOfDay => "time",
             _ => throw Unknown(c, kind),
         },
+        RelationalInMemoryCompatibility.AzureSynapse => kind switch
+        {
+            StoreKind.Int16 => "smallint",
+            StoreKind.Int32 => "int",
+            StoreKind.Int64 => "bigint",
+            StoreKind.Boolean => "bit",
+            StoreKind.Single => "real",
+            StoreKind.Double => "float",
+            StoreKind.Decimal => "decimal(18, 2)",
+            StoreKind.UnsignedInt64 => "numeric(20, 0)",
+            StoreKind.Text => "nvarchar(4000)",
+            StoreKind.Binary => "varbinary(8000)",
+            StoreKind.Guid => "uniqueidentifier",
+            StoreKind.DateTime => "datetime2",
+            StoreKind.Date => "date",
+            StoreKind.DateTimeOffset => "datetimeoffset",
+            StoreKind.Time or StoreKind.TimeOfDay => "time",
+            _ => throw Unknown(c, kind),
+        },
         RelationalInMemoryCompatibility.PostgreSql => kind switch
         {
             StoreKind.Int16 => "smallint",
@@ -81,7 +104,7 @@ internal static class Dialect
             StoreKind.TimeOfDay => "time",
             _ => throw Unknown(c, kind),
         },
-        RelationalInMemoryCompatibility.MySql => MySqlTypeName(kind),
+        RelationalInMemoryCompatibility.MySql or RelationalInMemoryCompatibility.TiDb => MySqlTypeName(kind),
         RelationalInMemoryCompatibility.MariaDb => kind switch
         {
             StoreKind.Guid => "uuid",
@@ -234,6 +257,126 @@ internal static class Dialect
             StoreKind.TimeOfDay => "TIME",
             _ => throw Unknown(c, kind),
         },
+        RelationalInMemoryCompatibility.Derby => kind switch
+        {
+            StoreKind.Int16 => "SMALLINT",
+            StoreKind.Int32 => "INTEGER",
+            StoreKind.Int64 => "BIGINT",
+            StoreKind.Boolean => "BOOLEAN",
+            StoreKind.Single => "REAL",
+            StoreKind.Double => "DOUBLE",
+            StoreKind.Decimal => "DECIMAL(18, 2)",
+            StoreKind.UnsignedInt64 => "DECIMAL(20, 0)",
+            StoreKind.Text => "VARCHAR(32672)",
+            StoreKind.Binary => "BLOB(2G)",
+            StoreKind.Guid => "CHAR(36)",
+            StoreKind.DateTime => "TIMESTAMP",
+            StoreKind.Date => "DATE",
+            StoreKind.DateTimeOffset => "VARCHAR(64)",
+            StoreKind.Time => "VARCHAR(32)",
+            StoreKind.TimeOfDay => "TIME",
+            _ => throw Unknown(c, kind),
+        },
+        RelationalInMemoryCompatibility.CockroachDb => kind switch
+        {
+            StoreKind.Int16 => "INT2",
+            StoreKind.Int32 => "INT4",
+            StoreKind.Int64 => "INT8",
+            StoreKind.Boolean => "BOOL",
+            StoreKind.Single => "FLOAT4",
+            StoreKind.Double => "FLOAT8",
+            StoreKind.Decimal => "DECIMAL(18, 2)",
+            StoreKind.UnsignedInt64 => "DECIMAL(20, 0)",
+            StoreKind.Text => "STRING",
+            StoreKind.Binary => "BYTES",
+            StoreKind.Guid => "UUID",
+            StoreKind.DateTime => "TIMESTAMP",
+            StoreKind.Date => "DATE",
+            StoreKind.DateTimeOffset => "TIMESTAMPTZ",
+            StoreKind.Time => "INTERVAL",
+            StoreKind.TimeOfDay => "TIME",
+            _ => throw Unknown(c, kind),
+        },
+        RelationalInMemoryCompatibility.SapHana => kind switch
+        {
+            StoreKind.Int16 => "SMALLINT",
+            StoreKind.Int32 => "INTEGER",
+            StoreKind.Int64 => "BIGINT",
+            StoreKind.Boolean => "BOOLEAN",
+            StoreKind.Single => "REAL",
+            StoreKind.Double => "DOUBLE",
+            StoreKind.Decimal => "DECIMAL(18, 2)",
+            StoreKind.UnsignedInt64 => "DECIMAL(20, 0)",
+            StoreKind.Text => "NVARCHAR(5000)",
+            StoreKind.Binary => "VARBINARY(5000)",
+            StoreKind.Guid => "VARCHAR(36)",
+            StoreKind.DateTime => "TIMESTAMP",
+            StoreKind.Date => "DATE",
+            StoreKind.DateTimeOffset => "VARCHAR(64)",
+            StoreKind.Time => "VARCHAR(32)",
+            StoreKind.TimeOfDay => "TIME",
+            _ => throw Unknown(c, kind),
+        },
+        RelationalInMemoryCompatibility.Teradata => kind switch
+        {
+            StoreKind.Int16 => "SMALLINT",
+            StoreKind.Int32 => "INTEGER",
+            StoreKind.Int64 => "BIGINT",
+            StoreKind.Boolean => "BYTEINT",
+            StoreKind.Single => "FLOAT",
+            StoreKind.Double => "FLOAT",
+            StoreKind.Decimal => "DECIMAL(18, 2)",
+            StoreKind.UnsignedInt64 => "DECIMAL(20, 0)",
+            StoreKind.Text => "VARCHAR(64000)",
+            StoreKind.Binary => "VARBYTE(64000)",
+            StoreKind.Guid => "CHAR(36)",
+            StoreKind.DateTime => "TIMESTAMP(6)",
+            StoreKind.Date => "DATE",
+            StoreKind.DateTimeOffset => "TIMESTAMP(6) WITH TIME ZONE",
+            StoreKind.Time => "INTERVAL DAY TO SECOND",
+            StoreKind.TimeOfDay => "TIME",
+            _ => throw Unknown(c, kind),
+        },
+        RelationalInMemoryCompatibility.Informix => kind switch
+        {
+            StoreKind.Int16 => "SMALLINT",
+            StoreKind.Int32 => "INTEGER",
+            StoreKind.Int64 => "INT8",
+            StoreKind.Boolean => "BOOLEAN",
+            StoreKind.Single => "SMALLFLOAT",
+            StoreKind.Double => "FLOAT",
+            StoreKind.Decimal => "DECIMAL(18, 2)",
+            StoreKind.UnsignedInt64 => "DECIMAL(20, 0)",
+            StoreKind.Text => "LVARCHAR",
+            StoreKind.Binary => "BYTE",
+            StoreKind.Guid => "CHAR(36)",
+            StoreKind.DateTime => "DATETIME YEAR TO FRACTION(3)",
+            StoreKind.Date => "DATE",
+            StoreKind.DateTimeOffset => "VARCHAR(64)",
+            StoreKind.Time => "INTERVAL HOUR TO SECOND",
+            StoreKind.TimeOfDay => "DATETIME HOUR TO SECOND",
+            _ => throw Unknown(c, kind),
+        },
+        RelationalInMemoryCompatibility.Databricks => kind switch
+        {
+            StoreKind.Int16 => "SMALLINT",
+            StoreKind.Int32 => "INT",
+            StoreKind.Int64 => "BIGINT",
+            StoreKind.Boolean => "BOOLEAN",
+            StoreKind.Single => "FLOAT",
+            StoreKind.Double => "DOUBLE",
+            StoreKind.Decimal => "DECIMAL(18, 2)",
+            StoreKind.UnsignedInt64 => "DECIMAL(20, 0)",
+            StoreKind.Text => "STRING",
+            StoreKind.Binary => "BINARY",
+            StoreKind.Guid => "STRING",
+            StoreKind.DateTime => "TIMESTAMP_NTZ",
+            StoreKind.Date => "DATE",
+            StoreKind.DateTimeOffset => "TIMESTAMP",
+            StoreKind.Time => "INTERVAL DAY TO SECOND",
+            StoreKind.TimeOfDay => "STRING",
+            _ => throw Unknown(c, kind),
+        },
         _ => kind switch
         {
             StoreKind.Int16 => "SMALLINT",
@@ -269,7 +412,8 @@ internal static class Dialect
         var n = size.Value.ToString(System.Globalization.CultureInfo.InvariantCulture);
         return c switch
         {
-            RelationalInMemoryCompatibility.SqlServer => $"nvarchar({n})",
+            RelationalInMemoryCompatibility.SqlServer or RelationalInMemoryCompatibility.AzureSynapse => $"nvarchar({n})",
+            RelationalInMemoryCompatibility.SapHana => $"NVARCHAR({n})",
             RelationalInMemoryCompatibility.Oracle => $"VARCHAR2({n})",
             RelationalInMemoryCompatibility.Db2 => $"VARCHAR({n})",
             _ => $"varchar({n})",
@@ -291,7 +435,7 @@ internal static class Dialect
         var s = (scale ?? 0).ToString(System.Globalization.CultureInfo.InvariantCulture);
         return c switch
         {
-            RelationalInMemoryCompatibility.SqlServer => $"decimal({p}, {s})",
+            RelationalInMemoryCompatibility.SqlServer or RelationalInMemoryCompatibility.AzureSynapse => $"decimal({p}, {s})",
             RelationalInMemoryCompatibility.PostgreSql => $"numeric({p}, {s})",
             RelationalInMemoryCompatibility.Oracle => $"NUMBER({p}, {s})",
             RelationalInMemoryCompatibility.Db2 => $"DECIMAL({p}, {s})",
@@ -326,7 +470,7 @@ internal static class Dialect
     /// <summary>The column clause that makes an integer primary key generate its values.</summary>
     public static string IdentityClause(RelationalInMemoryCompatibility c) => c switch
     {
-        RelationalInMemoryCompatibility.SqlServer => "IDENTITY(1,1)",
+        RelationalInMemoryCompatibility.SqlServer or RelationalInMemoryCompatibility.AzureSynapse => "IDENTITY(1,1)",
         RelationalInMemoryCompatibility.Redshift => "IDENTITY(1, 1)",
         RelationalInMemoryCompatibility.Snowflake => "AUTOINCREMENT",
         RelationalInMemoryCompatibility.Sqlite => "PRIMARY KEY AUTOINCREMENT",
@@ -338,7 +482,9 @@ internal static class Dialect
     private static bool HasTrueAndFalse(RelationalInMemoryCompatibility c) =>
         c is RelationalInMemoryCompatibility.PostgreSql or RelationalInMemoryCompatibility.Firebird
             or RelationalInMemoryCompatibility.DuckDb or RelationalInMemoryCompatibility.H2 or RelationalInMemoryCompatibility.HsqlDb
-            or RelationalInMemoryCompatibility.Redshift or RelationalInMemoryCompatibility.Snowflake;
+            or RelationalInMemoryCompatibility.Redshift or RelationalInMemoryCompatibility.Snowflake
+            or RelationalInMemoryCompatibility.Derby or RelationalInMemoryCompatibility.CockroachDb or RelationalInMemoryCompatibility.SapHana
+            or RelationalInMemoryCompatibility.Informix or RelationalInMemoryCompatibility.Databricks;
 
     /// <summary>Literal for a boolean value. PostgreSQL and the newer dialects have TRUE and FALSE; the others use 1 and 0.</summary>
     public static string BooleanLiteral(RelationalInMemoryCompatibility c, bool value) =>
@@ -348,9 +494,10 @@ internal static class Dialect
 
     /// <summary>True when NULL sorts before every other value in ascending order.</summary>
     public static bool NullsSortFirst(RelationalInMemoryCompatibility c) =>
-        c is RelationalInMemoryCompatibility.SqlServer or RelationalInMemoryCompatibility.Sqlite
-            or RelationalInMemoryCompatibility.Firebird or RelationalInMemoryCompatibility.H2 or RelationalInMemoryCompatibility.HsqlDb
-        || IsMySqlFamily(c);
+        c is RelationalInMemoryCompatibility.Sqlite or RelationalInMemoryCompatibility.Firebird or RelationalInMemoryCompatibility.H2
+            or RelationalInMemoryCompatibility.HsqlDb or RelationalInMemoryCompatibility.CockroachDb or RelationalInMemoryCompatibility.SapHana
+            or RelationalInMemoryCompatibility.Teradata or RelationalInMemoryCompatibility.Databricks
+        || IsSqlServerFamily(c) || IsMySqlFamily(c);
 
     /// <summary>True when NULL sorts last in both directions of ORDER BY (DuckDB). Elsewhere NULL's place follows the direction.</summary>
     public static bool NullsAlwaysLast(RelationalInMemoryCompatibility c) => c == RelationalInMemoryCompatibility.DuckDb;
@@ -367,17 +514,19 @@ internal static class Dialect
     /// them, as their documentation says: a duplicate key or an orphan row is accepted. NOT NULL is always enforced.
     /// </summary>
     public static bool EnforcesKeys(RelationalInMemoryCompatibility c) =>
-        c is not (RelationalInMemoryCompatibility.Redshift or RelationalInMemoryCompatibility.Snowflake);
+        c is not (RelationalInMemoryCompatibility.Redshift or RelationalInMemoryCompatibility.Snowflake
+            or RelationalInMemoryCompatibility.Databricks or RelationalInMemoryCompatibility.AzureSynapse);
 
     /// <summary>True when the dialect enforces foreign keys. See <see cref="EnforcesKeys"/>.</summary>
     public static bool EnforcesForeignKeys(RelationalInMemoryCompatibility c) => EnforcesKeys(c);
 
     /// <summary>True when the dialect enforces CHECK constraints. Redshift and Snowflake do not.</summary>
-    public static bool EnforcesChecks(RelationalInMemoryCompatibility c) => EnforcesKeys(c);
+    public static bool EnforcesChecks(RelationalInMemoryCompatibility c) =>
+        c is not (RelationalInMemoryCompatibility.Redshift or RelationalInMemoryCompatibility.Snowflake or RelationalInMemoryCompatibility.AzureSynapse);
 
     /// <summary>True when text comparisons ignore ASCII letter case (the default collation of SQL Server and MySQL family).</summary>
     public static bool CaseInsensitiveText(RelationalInMemoryCompatibility c) =>
-        c == RelationalInMemoryCompatibility.SqlServer || IsMySqlFamily(c);
+        IsSqlServerFamily(c) || (IsMySqlFamily(c) && c != RelationalInMemoryCompatibility.TiDb);
 
     /// <summary>True when an empty string is stored and read as NULL (Oracle).</summary>
     public static bool EmptyStringIsNull(RelationalInMemoryCompatibility c) =>
@@ -388,15 +537,16 @@ internal static class Dialect
     /// MySQL family, Oracle and Db2). PostgreSQL and SQLite compare the text exactly.
     /// </summary>
     public static bool PadsTrailingSpaces(RelationalInMemoryCompatibility c) =>
-        c is RelationalInMemoryCompatibility.SqlServer or RelationalInMemoryCompatibility.Oracle or RelationalInMemoryCompatibility.Db2
-            or RelationalInMemoryCompatibility.Firebird or RelationalInMemoryCompatibility.HsqlDb
-        || IsMySqlFamily(c);
+        c is RelationalInMemoryCompatibility.Oracle or RelationalInMemoryCompatibility.Db2
+            or RelationalInMemoryCompatibility.Firebird or RelationalInMemoryCompatibility.HsqlDb or RelationalInMemoryCompatibility.Derby
+        || IsSqlServerFamily(c) || IsMySqlFamily(c);
 
     /// <summary>True when a cast of a fraction to an integer rounds to the nearest integer. The others truncate.</summary>
     public static bool CastRoundsToInteger(RelationalInMemoryCompatibility c) =>
         c is RelationalInMemoryCompatibility.PostgreSql or RelationalInMemoryCompatibility.Oracle
             or RelationalInMemoryCompatibility.Firebird or RelationalInMemoryCompatibility.DuckDb or RelationalInMemoryCompatibility.H2
             or RelationalInMemoryCompatibility.Redshift or RelationalInMemoryCompatibility.Snowflake
+            or RelationalInMemoryCompatibility.CockroachDb
         || IsMySqlFamily(c);
 
     /// <summary>
@@ -412,10 +562,11 @@ internal static class Dialect
     /// <summary>True when CONCAT returns NULL if any argument is NULL (the MySQL family and Db2). The others skip NULL arguments.</summary>
     public static bool ConcatReturnsNullOnNull(RelationalInMemoryCompatibility c) =>
         c is RelationalInMemoryCompatibility.Db2 or RelationalInMemoryCompatibility.HsqlDb or RelationalInMemoryCompatibility.Snowflake
+            or RelationalInMemoryCompatibility.Databricks
         || IsMySqlFamily(c);
 
     /// <summary>True when AVG of integers returns an integer, truncated (SQL Server). The others return the exact average.</summary>
-    public static bool AverageOfIntegersIsInteger(RelationalInMemoryCompatibility c) => c == RelationalInMemoryCompatibility.SqlServer;
+    public static bool AverageOfIntegersIsInteger(RelationalInMemoryCompatibility c) => IsSqlServerFamily(c);
 
     /// <summary>True when a SUBSTRING that starts at position 0 returns an empty string (the MySQL family).</summary>
     public static bool SubstringFromZeroIsEmpty(RelationalInMemoryCompatibility c) => IsMySqlFamily(c);
@@ -441,7 +592,8 @@ internal static class Dialect
 
     /// <summary>True when <c>/</c> on two integers yields a fraction (the MySQL family and Oracle), not a truncated integer.</summary>
     public static bool DivideReturnsFraction(RelationalInMemoryCompatibility c) =>
-        IsMySqlFamily(c) || c is RelationalInMemoryCompatibility.Oracle or RelationalInMemoryCompatibility.DuckDb or RelationalInMemoryCompatibility.Snowflake;
+        IsMySqlFamily(c) || c is RelationalInMemoryCompatibility.Oracle or RelationalInMemoryCompatibility.DuckDb or RelationalInMemoryCompatibility.Snowflake
+            or RelationalInMemoryCompatibility.Databricks or RelationalInMemoryCompatibility.CockroachDb;
 
     /// <summary>True when LIKE ignores ASCII letter case: SQL Server, the MySQL family and SQLite. PostgreSQL, Oracle and Db2 are case-sensitive.</summary>
     public static bool LikeIgnoresCase(RelationalInMemoryCompatibility c) =>
@@ -449,8 +601,8 @@ internal static class Dialect
 
     /// <summary>True when the dialect pages with OFFSET ... FETCH (SQL Server, Oracle, Db2), rather than LIMIT ... OFFSET.</summary>
     public static bool UsesFetchPaging(RelationalInMemoryCompatibility c) =>
-        c is RelationalInMemoryCompatibility.SqlServer or RelationalInMemoryCompatibility.Oracle or RelationalInMemoryCompatibility.Db2
-            or RelationalInMemoryCompatibility.Firebird;
+        c is RelationalInMemoryCompatibility.Oracle or RelationalInMemoryCompatibility.Db2 or RelationalInMemoryCompatibility.Firebird
+            or RelationalInMemoryCompatibility.Teradata or RelationalInMemoryCompatibility.Derby || IsSqlServerFamily(c);
 
     /// <summary>The standard SQLSTATE and the native error number the dialect reports for an engine error.</summary>
     public static (int NativeNumber, string SqlState) ErrorOf(RelationalInMemoryCompatibility c, RelationalInMemoryErrorCode code)
@@ -475,7 +627,7 @@ internal static class Dialect
                 RelationalInMemoryErrorCode.TooManyConnections => (14, "HY000"),
                 _ => (1, "HY000"),
             },
-            RelationalInMemoryCompatibility.SqlServer => code switch
+            RelationalInMemoryCompatibility.SqlServer or RelationalInMemoryCompatibility.AzureSynapse => code switch
             {
                 RelationalInMemoryErrorCode.PrimaryKeyViolation => (2627, "23000"),
                 RelationalInMemoryErrorCode.UniqueViolation => (2601, "23000"),
@@ -495,7 +647,8 @@ internal static class Dialect
                 RelationalInMemoryErrorCode.TooManyConnections => (10928, "08004"),
                 _ => (50000, "0A000"),
             },
-            RelationalInMemoryCompatibility.PostgreSql or RelationalInMemoryCompatibility.DuckDb or RelationalInMemoryCompatibility.Redshift => code switch
+            RelationalInMemoryCompatibility.PostgreSql or RelationalInMemoryCompatibility.DuckDb or RelationalInMemoryCompatibility.Redshift
+                or RelationalInMemoryCompatibility.CockroachDb => code switch
             {
                 RelationalInMemoryErrorCode.PrimaryKeyViolation or RelationalInMemoryErrorCode.UniqueViolation => (23505, "23505"),
                 RelationalInMemoryErrorCode.ForeignKeyViolation => (23503, "23503"),
@@ -514,7 +667,7 @@ internal static class Dialect
                 RelationalInMemoryErrorCode.TooManyConnections => (53300, "53300"),
                 _ => (0, "0A000"),
             },
-            RelationalInMemoryCompatibility.MySql or RelationalInMemoryCompatibility.MariaDb => code switch
+            RelationalInMemoryCompatibility.MySql or RelationalInMemoryCompatibility.MariaDb or RelationalInMemoryCompatibility.TiDb => code switch
             {
                 RelationalInMemoryErrorCode.PrimaryKeyViolation or RelationalInMemoryErrorCode.UniqueViolation => (1062, "23000"),
                 RelationalInMemoryErrorCode.ForeignKeyViolation => (1452, "23000"),
@@ -622,6 +775,34 @@ internal static class Dialect
                 RelationalInMemoryErrorCode.ReadOnly => (0, "25006"),
                 RelationalInMemoryErrorCode.TooManyConnections => (0, "08004"),
                 _ => (0, "40001"),
+            },
+            // Derby reports the same native number, 30000, for every statement error. Its SQLSTATEs are its own.
+            RelationalInMemoryCompatibility.Derby => code switch
+            {
+                RelationalInMemoryErrorCode.PrimaryKeyViolation or RelationalInMemoryErrorCode.UniqueViolation => (30000, "23505"),
+                RelationalInMemoryErrorCode.ForeignKeyViolation => (30000, "23503"),
+                RelationalInMemoryErrorCode.NotNullViolation => (30000, "23502"),
+                RelationalInMemoryErrorCode.CheckViolation => (30000, "23513"),
+                RelationalInMemoryErrorCode.SyntaxError => (30000, "42X01"),
+                RelationalInMemoryErrorCode.NotFound => (30000, "42X05"),
+                RelationalInMemoryErrorCode.InvalidValue => (30000, "22001"),
+                RelationalInMemoryErrorCode.LockTimeout => (30000, "40XL1"),
+                RelationalInMemoryErrorCode.WriteConflict or RelationalInMemoryErrorCode.Deadlock => (30000, "40001"),
+                _ => (30000, "HY000"),
+            },
+            // Not verified against a server: the native numbers are 0, and the SQLSTATEs are the standard codes.
+            RelationalInMemoryCompatibility.CockroachDb or RelationalInMemoryCompatibility.SapHana or RelationalInMemoryCompatibility.Teradata
+                or RelationalInMemoryCompatibility.Informix or RelationalInMemoryCompatibility.Databricks => code switch
+            {
+                RelationalInMemoryErrorCode.PrimaryKeyViolation or RelationalInMemoryErrorCode.UniqueViolation => (0, "23505"),
+                RelationalInMemoryErrorCode.ForeignKeyViolation => (0, "23503"),
+                RelationalInMemoryErrorCode.NotNullViolation => (0, "23502"),
+                RelationalInMemoryErrorCode.CheckViolation => (0, "23514"),
+                RelationalInMemoryErrorCode.SyntaxError => (0, "42000"),
+                RelationalInMemoryErrorCode.NotFound => (0, "42S02"),
+                RelationalInMemoryErrorCode.InvalidValue => (0, "22001"),
+                RelationalInMemoryErrorCode.LockTimeout or RelationalInMemoryErrorCode.WriteConflict or RelationalInMemoryErrorCode.Deadlock => (0, "40001"),
+                _ => (0, "HY000"),
             },
             _ => code switch
             {

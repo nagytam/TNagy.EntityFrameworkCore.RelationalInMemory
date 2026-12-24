@@ -146,7 +146,7 @@ internal static class Ddl
         {
             ReferentialAction.Cascade => "CASCADE",
             ReferentialAction.SetNull => "SET NULL",
-            ReferentialAction.Restrict => compatibility is RelationalInMemoryCompatibility.SqlServer or RelationalInMemoryCompatibility.Firebird
+            ReferentialAction.Restrict => Dialect.IsSqlServerFamily(compatibility) || compatibility is RelationalInMemoryCompatibility.Firebird
                 ? "NO ACTION"
                 : "RESTRICT",
             _ => "NO ACTION",

@@ -1,3 +1,4 @@
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using TNagy.EntityFrameworkCore.RelationalInMemory.Tests.Model;
@@ -23,7 +24,7 @@ public class ComplexSqlFixTests : SqlFeatureTestBase
     private TestDbContext OpenDialect(RelationalInMemoryCompatibility compatibility)
     {
         var context = new TestDbContext(new DbContextOptionsBuilder<TestDbContext>()
-            .UseRelationalInMemory($"{DatabaseName}-{compatibility}", true, compatibility)
+            .UseRelationalInMemory($"{DatabaseName}-{compatibility}", true, compatibility).ConfigureWarnings(w => w.Ignore(CoreEventId.ManyServiceProvidersCreatedWarning))
             .Options);
         context.Database.OpenConnection();
         return context;
@@ -64,7 +65,7 @@ public class ComplexSqlFixTests : SqlFeatureTestBase
     public void DerivedTable_WithoutAlias_StillNeedsAliasInSqlServer()
     {
         using var context = new TestDbContext(new DbContextOptionsBuilder<TestDbContext>()
-            .UseRelationalInMemory(DatabaseName, true, RelationalInMemoryCompatibility.SqlServer)
+            .UseRelationalInMemory(DatabaseName, true, RelationalInMemoryCompatibility.SqlServer).ConfigureWarnings(w => w.Ignore(CoreEventId.ManyServiceProvidersCreatedWarning))
             .Options);
         context.Database.OpenConnection();
 
@@ -200,7 +201,7 @@ public class ComplexSqlFixTests : SqlFeatureTestBase
     public void GroupBy_SelectAlias_IsRejectedInSqlServer()
     {
         using var context = new TestDbContext(new DbContextOptionsBuilder<TestDbContext>()
-            .UseRelationalInMemory(DatabaseName, true, RelationalInMemoryCompatibility.SqlServer)
+            .UseRelationalInMemory(DatabaseName, true, RelationalInMemoryCompatibility.SqlServer).ConfigureWarnings(w => w.Ignore(CoreEventId.ManyServiceProvidersCreatedWarning))
             .Options);
         context.Database.OpenConnection();
         foreach (var statement in Employees)
