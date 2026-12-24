@@ -71,7 +71,7 @@ Equality lookups use indexes. For `WHERE col = value` (ANDed with other conditio
 or of an unfiltered index all have such a condition, the engine reads only the rows with that key, in row order. The
 WHERE clause is still applied to them, so the result is the same as a scan. A lookup is not used when the constant is
 NULL, the constant's type is not the column's storage type, or the column has a COLLATE clause; a filtered index is not
-used for lookups. Every other query scans its table. `EXPLAIN` reports only whether an index is used.
+used for lookups. Every other query scans its table. `EXPLAIN` names the primary key or index each table is searched through, or says that it is scanned.
 
 | Lookup | Tests |
 |--------|-------|
@@ -110,7 +110,8 @@ The engine reads the DDL of the emulated dialect, and the schema it writes to a 
 
 | Feature | How it is enforced | Tests |
 |---------|--------------------|-------|
-| `ALTER TABLE` with `ADD [COLUMN]`, `DROP [COLUMN]`, `RENAME [COLUMN] … TO`, `RENAME TO`, `ALTER COLUMN … SET/DROP NOT NULL`, `SET/DROP DEFAULT`, `[SET DATA] TYPE`, `ADD [CONSTRAINT] FOREIGN KEY / UNIQUE / CHECK / PRIMARY KEY`, `DROP CONSTRAINT`. The rows are rebuilt, so new constraints are checked against existing data | A change that would break a constraint or a value fails the statement (`NotNullViolation`, `UniqueViolation`, `CheckViolation`, `ForeignKeyViolation`). A column used by a key, index, check or another table's foreign key cannot be dropped or renamed | `AddColumn_ExistingRowsTakeTheDefault`, `AddForeignKey_ExistingOrphans_AreRejected`, `AddCheck_ViolatingRows_AreRejected_AndDropRemovesIt`, `AlterColumn_TypeChange_ConvertsTheValues`, `RenameTable_UpdatesReferencingForeignKeys`, `DropColumn_UsedByIndex_IsRejected` |
+| `ALTER TABLE` with `ADD [COLUMN]`, `DROP [COLUMN]`, `RENAME [COLUMN] … TO`, `RENAME TO`, `ALTER COLUMN … SET/DROP NOT NULL`, `SET/DROP DEFAULT`, `[SET DATA] TYPE`, `ADD [CONSTRAINT] FOREIGN KEY / UNIQUE / CHECK / PRIMARY KEY`, `DROP CONSTRAINT`. The rows are rebuilt, so new constraints are checked against existing data | A change that would break a constraint or a value fails the statement (`NotNullViolation`, `UniqueViolation`, `CheckViolation`, `ForeignKeyViolation`). Renaming a column rewrites the checks, generated expressions and index filters that use it. Dropping a column drops what depends on it where the dialect does; SQLite and SQL Server refuse | `AddColumn_ExistingRowsTakeTheDefault`, `AddForeignKey_ExistingOrphans_AreRejected`, `AddCheck_ViolatingRows_AreRejected_AndDropRemovesIt`, `AlterColumn_TypeChange_ConvertsTheValues`, `RenameTable_UpdatesReferencingForeignKeys`, `DropColumn_DropsItsIndex_AsPostgreSqlDoes` |
+| Other `ALTER` statements: `ADD … USING INDEX`, `DROP UNIQUE`, `ALTER … SET/DROP EXPRESSION`, `TYPE … USING`, `INHERIT`, `READ ONLY`, `SWAP WITH`, `SWITCH TO`, and `ALTER` of views, materialized views, sequences, domains, types, functions, procedures, triggers, roles and users | See [ALTER support](../README.md#alter-support) | `AlterSupportTests` |
 | EF Core migrations: `Database.Migrate()`, `__EFMigrationsHistory`, `GetAppliedMigrations`, rollback with `IMigrator` | The generated SQL is run by the engine. Renames and ALTER COLUMN changes use the forms in `RelationalInMemoryMigrationsSqlGenerator` | `Migrate_AppliesEveryMigrationInOrder`, `Migrate_EnforcesTheMigratedSchema`, `Migrate_Down_RollsBackToAnEarlierMigration` |
 | `CREATE TABLE IF NOT EXISTS`, `CREATE INDEX IF NOT EXISTS`, `DROP INDEX [IF EXISTS]` | Skipped or dropped when present or missing | `CreateTable_IfNotExists_KeepsExistingTableAndRows`, `CreateIndex_IfNotExists_CanBeRepeated`, `DropIndex_RemovesIndexFromSchema_AndItsUniqueRule`, `DropIndex_IfExists_IsNoOp_WhenMissing` |
 | A single `INTEGER` primary key generates its value | Identity column of the emulated dialect (in `Sqlite` mode, `INTEGER PRIMARY KEY` is the rowid alias); the counter never reuses deleted ids | `IntegerPrimaryKey_GeneratesIds_WhenValueIsOmitted`, `IntegerPrimaryKey_DeclaredAsTableConstraint_GeneratesIds`, `EfStyleColumnConstraints_NamedPrimaryKey_WithAutoincrement_GeneratesIds` |
@@ -129,7 +130,7 @@ Definitions are checked when they are created. Errors use these codes:
 | Key, index or foreign key names a missing column; table or index missing | `NotFound` | `CreateTable_PrimaryKeyOnUnknownColumn_IsNotFound`, `CreateTable_UniqueConstraintOnUnknownColumn_IsNotFound`, `CreateTable_ForeignKeyFromUnknownColumn_IsNotFound`, `CreateTable_ForeignKeyToUnknownPrincipalColumn_IsNotFound`, `CreateIndex_OnMissingTable_IsNotFound`, `CreateIndex_OnMissingColumn_IsNotFound`, `DropTable_Missing_IsNotFound_AndIfExistsIsNoOp`, `DropIndex_Missing_IsNotFound` |
 | Foreign key column count differs from the principal's; principal has no primary key | `InvalidValue` | `CreateTable_ForeignKeyColumnCountMismatch_IsInvalidValue`, `CreateTable_ReferencesWithoutColumnList_ToTableWithoutKey_IsInvalidValue` |
 | Column `DEFAULT` clause | Stored with the column, applied when an INSERT omits it (an explicit NULL stays NULL); written to backups | `CreateTable_DefaultValue_IsAccepted_AndAppliedOnInsert`, `DefaultClause_IsAppliedWhenTheColumnIsOmitted_AndNotWhenNullIsGiven`, `EfDefault_SurvivesBackupAndRestore` |
-| Statements outside the subset: `CREATE VIRTUAL TABLE` other than FTS5, `ALTER` actions not listed in the README | `NotSupported` | `CreateView_AndTrigger_AreNotSupported`, `CreateTable_Virtual_IsNotSupported`, `AlterTable_UnknownAction_IsRejected` |
+| Statements outside the subset: `CREATE VIRTUAL TABLE` other than FTS5 and rtree, `ALTER` actions not listed in the README | `NotSupported` | `CreateView_AndTrigger_AreNotSupported`, `CreateTable_Virtual_IsNotSupported`, `AlterTable_UnknownAction_IsRejected` |
 
 Foreign keys and the NOT NULL and CHECK constraints are checked when the statement ends, as SQLite checks immediate
 constraints: a row may reference a row the same statement writes, and a `NO ACTION` key may be deleted together with its
@@ -138,6 +139,26 @@ dependents. `RESTRICT` and cascade or set-null actions are applied at the row th
 Integer columns reject a fractional value (`InvalidValue`) instead of rounding it, except in `Sqlite` mode, where a fractional value is stored as a REAL, as SQLite does. Backups read every table in one
 snapshot-isolation transaction.
 | A failed statement leaves nothing behind, and a transaction's DDL rolls back | Definitions are validated before the table is added | `CreateTable_DuplicateName_IsRejected_AndLeavesTheExistingTable`, `Schema_Failures_RollBackWithTheTransaction` |
+
+## Schema objects
+
+Tested by `SchemaObjectTests`.
+
+| Feature | Behaviour |
+|---------|-----------|
+| PostgreSQL `INHERITS`, `ONLY` | Reading, updating, deleting and truncating a parent includes its children; `INSERT` stays in the table named; added and altered columns reach the children |
+| PostgreSQL `PARTITION BY RANGE` or `LIST`, `PARTITION OF`, `ATTACH` and `DETACH PARTITION` | Rows are routed to partitions (also nested and `DEFAULT`), bounds are checked for overlap and on every write, and an `UPDATE` of the parent moves rows. A unique key must include the partition key. `HASH` is refused |
+| SQL Server `AS NODE`, `AS EDGE`, `MATCH` | `$node_id`, `$edge_id`, `$from_id`, `$to_id` columns; `MATCH` patterns of any fixed length |
+| PostgreSQL composite types | `CREATE TYPE .. AS (..)`, `ROW(..)`, `(value).field`; values are stored in PostgreSQL's record text form |
+| PostgreSQL `ALTER TYPE` | Enum `ADD VALUE`, `RENAME VALUE`; `RENAME TO`; composite `ADD`, `DROP` and `RENAME ATTRIBUTE` |
+| SQL Server table types and table variables | `CREATE TYPE .. AS TABLE`, `DECLARE @t`, table-valued procedure parameters, within one batch or procedure |
+| `ALTER VIEW` (rename, or redefine in SQL Server and MySQL), `CREATE OR ALTER` | A view that other objects name cannot be renamed |
+| Synonyms (SQL Server, Oracle, Db2) | For tables, views, procedures and functions; DDL through a synonym is refused |
+| `CREATE EXTENSION` | Known extensions only; unknown ones are refused |
+| `CREATE RULE .. DO INSTEAD NOTHING`, `CREATE AGGREGATE` | One-argument aggregates over SQL functions, with `FINALFUNC` and `INITCOND` |
+| SQL Server indexes | `CLUSTERED`, `NONCLUSTERED`, `COLUMNSTORE`, `WITH` options, `ALTER INDEX .. REBUILD`, `REORGANIZE`, `DISABLE` (a disabled unique index is not enforced; a rebuild checks it again) |
+| SQLite `rtree`, `rtree_i32` | Id generation, min/max check and SQLite's 32-bit rounding, compared with SQLite |
+| Catalog views | `sys.objects`, `indexes`, `index_columns`, `views`, `procedures`, `triggers`, `synonyms`, `types`, `foreign_keys`, `schemas`, `sequences`; `information_schema.table_constraints`, `key_column_usage`, `routines`; `pg_views`, `pg_indexes`, `pg_extension`, `pg_publication`. `OBJECT_ID` returns the matching id |
 
 ## Operators
 
@@ -227,6 +248,28 @@ expression is an array operator; EF Core mapping of array and JSON properties; c
 | Window frames `ROWS BETWEEN ... AND ...` and `RANGE BETWEEN n PRECEDING ...` | Any bounds. A `RANGE` frame with an offset needs exactly one `ORDER BY` term (`SyntaxError` otherwise) | `SlidingFrame_ReadsNeighbours`, `Unsupported_Syntax_IsRejectedWithAnError` |
 | A window function in WHERE | `NotSupported` | `Unsupported_Syntax_IsRejectedWithAnError`, `Window_WithAnUnknownFunction_IsNotSupported` |
 
+## Dialect query syntax
+
+Each row is available only in the dialects it names. The tests are in `QuerySyntaxTests`.
+
+| Feature | Behaviour | Tests |
+|---------|-----------|-------|
+| `GROUPS` window frames | Offsets count groups of peers, with `EXCLUDE`. Not in SQL Server or the MySQL family. Needs `ORDER BY` except in SQLite | `GroupsFrames_CountPeerGroups` |
+| Array slices `a[1:2]`, `a[:2]`, `a[2:]` (PostgreSQL, DuckDB) | Bounds are clipped to the array; a NULL bound gives NULL. One dimension only | `ArraySlices` |
+| `json_to_record[set](..) AS x(a int, ..)`, `json_populate_record[set](NULL::table, ..)`, `json_each[_text]`, `json_object_keys` and their `jsonb_` forms (PostgreSQL, CockroachDB) | In `FROM` and joins only, not in the select list | `JsonRecordFunctions` |
+| `FOR XML RAW`, `AUTO`, `PATH` (SQL Server) | `ELEMENTS [XSINIL]`, `ROOT`, `TYPE`, column paths, `@` attributes, `text()`. `AUTO` over a join needs qualified columns. Values are written as stored | `ForXml_RawPathAndAuto` |
+| `OPTION (...)` (SQL Server) | `MAXRECURSION n` fails a recursion deeper than `n`; other hints change nothing. There is no default limit of 100. A `UNION` expression that reads itself is recursive without the `RECURSIVE` keyword (also Oracle) | `OptionHints_AndMaxRecursion` |
+| `GROUP BY ... WITH ROLLUP` (MySQL family, SQL Server; `WITH CUBE` SQL Server) | In the MySQL family each subtotal follows its rows | `MySqlWithRollup_ListsSubtotalsAfterTheirRows` |
+| `@v := expr`, `SET @a = 1, @b = 2` (MySQL family) | Variables last as long as the connection. A bound parameter of the same name wins; reading a variable that was never set is an error, not NULL | `MySqlUserVariables` |
+| `STRAIGHT_JOIN`, `SQL_CALC_FOUND_ROWS`, `FOUND_ROWS()` (MySQL family) | `STRAIGHT_JOIN` is an inner join; the other select modifiers are accepted | `MySqlStraightJoin_AndFoundRows` |
+| `JSON_TABLE` with `$[*]`, `FOR ORDINALITY`, `EXISTS PATH`, `DEFAULT`/`NULL`/`ERROR ON EMPTY`/`ERROR`, `NESTED PATH` | Paths support members, indexes and wildcards, not `**` or filters | `JsonTable_WildcardsOrdinalityAndNestedPaths` |
+| `(+)` outer joins (Oracle) | Become left joins. The marked column must be qualified; `OR`, two marked tables in one predicate, cycles and ANSI joins are refused | `OracleOuterJoinOperator` |
+| `MATCH_RECOGNIZE` (Oracle, Snowflake) | `PARTITION BY`, `ORDER BY`, `MEASURES`, `ONE ROW`/`ALL ROWS PER MATCH`, `AFTER MATCH SKIP`, patterns with sequences, `\|`, groups and greedy or reluctant quantifiers, `PREV`, `NEXT`, `FIRST`, `LAST`, `CLASSIFIER`, `MATCH_NUMBER`, aggregates, `RUNNING`/`FINAL`. No `SUBSET`, `PERMUTE`, anchors or exclusions | `OracleMatchRecognize` |
+| `MODEL` (Oracle), a subset | `PARTITION BY`, `DIMENSION BY`, `MEASURES`, rules in written order with `UPSERT`/`UPDATE`, values, `FOR .. IN`, `ANY` and conditions, `CV()`, aggregates over ranges, `IGNORE NAV`, `RETURN UPDATED ROWS`. No `AUTOMATIC ORDER`, `ITERATE`, `REFERENCE`, `UPSERT ALL` or rule `ORDER BY` | `OracleModel` |
+| `AS OF TIMESTAMP` (Oracle) | Reads system-versioned tables. Other tables keep no history, so it is `NotSupported`, as are `AS OF SCN` and `VERSIONS BETWEEN` | `OracleFlashback_NeedsHistory` |
+| `json_each`, `json_tree` (SQLite) | The same columns as SQLite. `id` and `parent` number the rows of the walk; SQLite's ids are byte offsets and differ | `SqliteJsonEachAndTree_MatchSqlite` |
+| `INDEXED BY`, `NOT INDEXED` (SQLite) | The named index must exist; the plan is not changed | `SqliteIndexedBy` |
+
 ## Inserts and upserts
 
 | Feature | How it is enforced | Tests |
@@ -237,6 +280,8 @@ expression is an array operator; EF Core mapping of array and JSON properties; c
 | `ON DUPLICATE KEY UPDATE col = expr` (MySQL) | Any unique key counts as the conflict; `VALUES(col)` is the proposed value of the column | `OnDuplicateKeyUpdate_UpdatesTheExistingRow_AndInsertsTheRest`, `OnDuplicateKeyUpdate_CanMatchAnyUniqueKey` |
 | `ON CONFLICT [(target)] DO NOTHING` | A row that conflicts is skipped and the stored row is kept. Without a target, any unique key counts | `OnConflictDoNothing_KeepsTheExistingRow`, `OnConflictWithoutTarget_MatchesAnyUniqueKey`, `OnConflictDoNothing_ForAConflictOnAnotherKey_StillFails` |
 | `ON CONFLICT (target) DO UPDATE SET col = expr [WHERE expr]` | The stored row's columns are unqualified or qualified by the table name; `excluded.col` is the proposed row. The row is checked like any update, and RETURNING returns the updated row | `OnConflictDoUpdate_SetsColumnsFromTheProposedRow`, `OnConflictDoUpdate_CanAddToTheStoredValue`, `OnConflictDoUpdate_WhereFalse_LeavesTheRowAlone`, `OnConflictDoUpdate_ReturningTheUpdatedRow`, `OnConflictDoUpdate_ChecksTheTableConstraints`, `OnConflict_MatchesSqlite_ForTheUpdatedValues` |
+| `ON CONFLICT ON CONSTRAINT name` (PostgreSQL, CockroachDB) | A unique constraint or index by name, or the primary key as `table_pkey` or `PK_table` | `OnConflict_OnConstraint_NamesTheTarget` |
+| MySQL `INSERT INTO t SET col = value, ...` | As an insert of one row, with `ON DUPLICATE KEY UPDATE`; also `REPLACE` and `IGNORE` | `MySql_InsertSet` |
 | `ON CONFLICT (target)` where the target is not a primary key or unique index | `InvalidValue` | `OnConflictTarget_ThatIsNoUniqueKey_IsAnError` |
 | A conflict on a key other than the target | Not covered by the target, so it fails as a unique violation | `OnConflictDoNothing_ForAConflictOnAnotherKey_StillFails` |
 
@@ -251,6 +296,30 @@ expression is an array operator; EF Core mapping of array and JSON properties; c
 | `IIF(condition, a, b)` | `a` when the condition is true, otherwise `b` | `Iif_ChoosesByTheCondition` |
 | `INSTR(x, y)` | The one-based position of `y` in `x`, or 0 | `Instr_ReturnsTheOneBasedPositionOrZero` |
 
+### Functions of particular dialects
+
+Each name is known only in the dialects listed; elsewhere it is an unknown function. CockroachDB follows PostgreSQL;
+MariaDB, TiDB and Doris follow MySQL; Azure Synapse follows SQL Server. Tests: `BuiltinFunctionTests`.
+
+| Dialect | Functions |
+|---------|-----------|
+| Several | `SIN`, `COS`, `TAN`, their inverses, `LOG` (each dialect's base and argument order), `LOG10`, `DEGREES`, `RADIANS`, `TRUNC`, `OCTET_LENGTH`, `SOUNDEX`, `WIDTH_BUCKET` |
+| PostgreSQL | `initcap`, `translate`, `btrim`, `ascii`, `chr`, `starts_with`, `sha256`/`384`/`512`, `to_hex`, `quote_ident`, `quote_literal`, `quote_nullable`, `div`, `gcd`, `lcm`, `factorial`, `cbrt`, `random`, `num_nulls`, `num_nonnulls`, `make_date`, `make_time`, `make_timestamp`, `make_interval`, `to_timestamp(epoch)`, `date_bin`, `clock_timestamp`, `timezone`, the `array_*` functions, `string_to_array`, `to_json`, `to_jsonb`, `row_to_json`, `row`, the `json_`/`jsonb_` inspection, edit and path functions, `regexp_matches`, `regexp_split_to_array`, `version`, `current_database`, `current_schema`, `current_setting('search_path')`, `pg_typeof`, `setval`, `point`, the `regr_*` aggregates |
+| SQL Server | `DATENAME`, `DATETRUNC`, `DATE_BUCKET`, `PARSE`, `TRY_PARSE`, the `...FROMPARTS` functions, `SYSDATETIMEOFFSET`, `SWITCHOFFSET`, `TODATETIMEOFFSET`, `ISDATE`, `ISNUMERIC`, `QUOTENAME`, `REPLICATE`, `STR`, `DIFFERENCE`, `UNICODE`, `NCHAR`, `TRANSLATE`, `STRING_ESCAPE`, `JSON_PATH_EXISTS`, `NEWSEQUENTIALID`, `HASHBYTES`, `CHECKSUM`, `BINARY_CHECKSUM`, `COMPRESS`, `DECOMPRESS`, `RAND`, `SQUARE`, `ATN2`, `STDEV`, `STDEVP`, `VAR`, `VARP`, `APPROX_COUNT_DISTINCT`, `@@TRANCOUNT`, `@@VERSION`, `@@SPID`, `@@ERROR`, `DB_NAME`, `SCHEMA_NAME`, `SUSER_SNAME`, `HOST_NAME`, `APP_NAME`, `SERVERPROPERTY`, `IDENT_CURRENT`, `geometry::STGeomFromText` |
+| MySQL | `IF`, `ELT`, `FIELD`, `FIND_IN_SET`, `SUBSTRING_INDEX`, `DATE_FORMAT`, `STR_TO_DATE`, `UNIX_TIMESTAMP`, `FROM_UNIXTIME`, the week and calendar functions, `INET_ATON`, `INET_NTOA`, `SHA1`, `SHA2`, `CRC32`, `CONV`, `BIN`, `OCT`, `HEX`, `UNHEX`, `RAND`, `TRUNCATE`, `BIT_COUNT`, `DATABASE`, `CONNECTION_ID`, `SLEEP`, `GET_LOCK` and the other named-lock functions, `ROW_COUNT` |
+| Oracle | `MONTHS_BETWEEN`, `NEXT_DAY`, `LAST_DAY`, `TRUNC` of dates and numbers, `NUMTODSINTERVAL`, `NUMTOYMINTERVAL`, `RAWTOHEX`, `HEXTORAW`, `ORA_HASH`, `SYS_GUID`, `BITAND`, `REMAINDER`, `NANVL`, `LNNVL`, `WM_CONCAT`, `SYS_CONTEXT('USERENV', …)`, `USER` |
+| SQLite | `json_group_array`, `json_group_object`, `timediff`, `octet_length`, `soundex`, `sqlite_version` |
+
+Where the answer differs from the real database:
+
+- `CHECKSUM`, `BINARY_CHECKSUM`, `ORA_HASH` and a seeded `RAND` are stable here but give other values.
+- `HASHBYTES` and `COMPRESS` read a string as UTF-8, as for `varchar`; SQL Server reads `nvarchar` as UTF-16.
+- `make_interval`, `NUMTODSINTERVAL` and `NUMTOYMINTERVAL` only add to or subtract from a date; there is no interval value.
+- `row_to_json` takes `row(…)` or a table alias, and `pg_typeof` takes a constant or a cast.
+- `jsonb_path_*` reads member, index and `*` steps; filters are refused. `regexp_matches` and `jsonb_path_query` with
+  several results must be read with `FROM`.
+- Range constructors such as `int4range` are not provided.
+
 ## Updates, deletes and MERGE
 
 | Feature | How it is enforced | Tests |
@@ -258,9 +327,52 @@ expression is an array operator; EF Core mapping of array and JSON properties; c
 | `UPDATE t SET ... FROM u [JOIN ...] WHERE ...` | Each target row is updated by the first combination of the FROM tables that satisfies WHERE, and at most once. The SET expressions may read both sides; RETURNING reads the target, under its alias if it has one | `UpdateFrom_SetsEachRowFromTheMatchingSourceRow`, `UpdateFrom_CanUseBothSidesInTheSetExpression`, `UpdateFrom_WithAliases_AndReturning`, `UpdateFrom_WithJoin_UsesTheJoinedTables` |
 | `DELETE FROM t USING u [JOIN ...] WHERE ...` | A target row is deleted when some combination of the USING tables satisfies WHERE with it. RETURNING gives the deleted rows | `DeleteUsing_RemovesTheRowsThatMatchTheUsingTable`, `DeleteUsing_KeepsARowThatMatchesNothing`, `DeleteUsing_ReturningGivesTheDeletedRows` |
 | `MERGE INTO t USING s ON ...` with `WHEN [NOT] MATCHED [AND cond] THEN UPDATE SET ... \| DELETE \| INSERT [(cols)] VALUES (...)` | Each source row is matched against the target rows. A matched target row takes the first MATCHED clause that applies; an unmatched source row takes the first NOT MATCHED clause that applies. A target row matched by two source rows is `InvalidValue`, and the statement is atomic, so nothing is written | `Merge_UpdatesDeletesAndInserts`, `Merge_WithOnlyNotMatched_InsertsTheMissingRows`, `Merge_MatchingOneTargetRowTwice_IsAnError` |
+| MySQL `UPDATE t JOIN u ON ... SET ...` and `UPDATE t, u SET ... WHERE ...` | Assignments may write several tables. Each target row is changed once, by the first joined row that reaches it, and every new value is computed before any row is written. No `ORDER BY`, `LIMIT` or `RETURNING` | `MySql_UpdatesJoinedTables` |
+| MySQL `DELETE t[, u] FROM ... [WHERE ...]` and `DELETE FROM t[, u] USING ...` | The named tables (by alias when they have one) lose the rows that take part in a joined row passing WHERE | `MySql_DeletesFromJoinedTables` |
+| SQL Server `UPDATE x SET ... FROM t AS x JOIN u ...`, `DELETE x FROM t AS x JOIN u ...` | A target named in FROM is that table, not a second copy of it | `SqlServer_NamesTheWrittenTableInFrom` |
+| `UPDATE t SET (a, b) = (1, 2)`, `= ROW(...)` or `= (SELECT ...)` | Not in the SQL Server and MySQL families; Oracle takes the subquery form only. A subquery with no row sets NULL, with several rows is an error | `Set_AssignsARowOfColumns` |
 | `WITH ... INSERT`, `UPDATE`, `DELETE` | The common table expressions are bound before the write and can be read by it; they are not visible to later statements | `WithBeforeInsert_CanReadTheCommonTable`, `WithBeforeUpdate_CanReadTheCommonTable`, `WithBeforeDelete_CanReadTheCommonTable`, `WithRecursiveBeforeInsert_GeneratesTheRows`, `WithBeforeWrite_DoesNotLeakTheCommonTableToLaterStatements` |
 
 `WHEN NOT MATCHED BY SOURCE` and SQL Server's `OUTPUT` clause (with `$action`) are also supported.
+
+## Commands with several statements
+
+One command may hold several statements, separated by semicolons; T-SQL may leave them out before a statement keyword.
+Tests are in `BatchStatementTests`.
+
+| Behaviour | Detail |
+|-----------|--------|
+| Results | `DbDataReader.NextResult` moves through the result sets; `RecordsAffected` and `ExecuteNonQuery` total the rows changed; `ExecuteScalar` reads the first result set |
+| Variables | `DECLARE` and `SET @x` are shared by the statements of the command. An output parameter takes the value of its variable |
+| Errors | The command is parsed first, so a syntax error runs nothing. A failing statement stops the command. PostgreSQL, CockroachDB and Redshift run it as one implicit transaction; the others keep the earlier statements |
+| Statement features | The command is one statement to the recorder, fault injection, the statement and row limits, duration and latency. It counts as a write, for the read-only and full-disk simulations, if any statement writes |
+| Dialects | Oracle, Db2, Derby, Firebird and the other dialects not listed in the README refuse a second statement |
+
+## Date and format functions
+
+| Feature | Dialects | Tests |
+|---------|----------|-------|
+| `format('%s %I %L %%', ...)` | PostgreSQL, CockroachDB | `BatchAreaFixTests` |
+| `DATEDIFF(end, start)`, `DATE_ADD`, `DATE_SUB`, `ADDDATE`, `SUBDATE` with `INTERVAL` | MySQL family, Databricks | `BatchAreaFixTests` |
+| `TIMESTAMPDIFF`, `TIMESTAMPADD` | MySQL family, Databricks, Snowflake | `BatchAreaFixTests` |
+| `ALTER INDEX ... RENAME` of an expression index | where `ALTER INDEX` is accepted | `BatchAreaFixTests` |
+
+## Cursors, prepared statements and commands
+
+| Feature | Behaviour |
+|---------|-----------|
+| Cursors | T-SQL `DECLARE`, `OPEN`, `FETCH`, `CLOSE`, `DEALLOCATE` and `@@FETCH_STATUS`; PostgreSQL's top-level `DECLARE`, `FETCH` in every direction, `MOVE`, `CLOSE`, `WITH HOLD`; PL/SQL and PL/pgSQL cursor parameters, `FOR` loops over a cursor, `OPEN ... FOR`, `%FOUND`, `%NOTFOUND`, `%ISOPEN`, `%ROWCOUNT`. A cursor reads the rows as they were when it opened, so `KEYSET`, `DYNAMIC` and `WHERE CURRENT OF` are refused |
+| Prepared statements | `PREPARE`, `EXECUTE`, `DEALLOCATE` in PostgreSQL and MySQL, kept by the connection |
+| `LISTEN`, `NOTIFY`, `UNLISTEN`, `pg_notify` | PostgreSQL. Sent when the transaction commits, to the `Notification` event of `RelationalInMemoryConnection`, on the committing thread |
+| `PRINT`, `WAITFOR` | SQL Server. `PRINT` raises the connection's `InfoMessage` event; `WAITFOR` really waits, up to the command timeout |
+| Exception conditions | The common PL/pgSQL condition names, `SQLSTATE '...'`, the PL/SQL predefined exceptions and declared exceptions |
+| Packages | Specification and body declarations of record, collection and `REF CURSOR` types, cursors, variables and exceptions; an initialisation block that sets variables; unqualified calls between members |
+| Records, objects and arrays | `RECORD` types, `record` and `%ROWTYPE` variables, Oracle object types for variables, associative arrays with string keys |
+| `SHOW` | PostgreSQL settings; MySQL `SHOW COLUMNS`, `SHOW CREATE TABLE`, `SHOW TABLES` |
+| MySQL | `DESCRIBE table`, `RENAME TABLE`, `HANDLER` reads in table order |
+| `FLASHBACK TABLE ... TO BEFORE DROP`, `PURGE` | Oracle. A dropped table is kept without its foreign keys |
+| `DBCC` | The consistency checks and cache clearing do nothing; `CHECKIDENT ... RESEED` sets the identity counter |
+| Refused | `ATTACH`, `DETACH`, `BACKUP`, `RESTORE`, `KILL`, `COPY` to `STDOUT` or from `STDIN` (ADO.NET has no surface for the stream), other `DBCC` commands, two-phase commit |
 
 ## Features covered by their own test files
 
@@ -268,6 +380,7 @@ expression is an array operator; EF Core mapping of array and JSON properties; c
 |---------|-------|
 | Referential actions on delete and update, deferrable keys, sequence bounds, SQL functions, updatable and materialized views, `CREATE TABLE AS`, enums and domains, integer ranges, `CHAR` padding | `SchemaFeatureTests` |
 | `OUTPUT`, procedure variables, control flow and `OUTPUT` parameters, statement, `INSTEAD OF` and row-changing triggers | `ProceduralFeatureTests` |
+| Row value comparisons, multi-table writes, row assignments, view check options, `INSTEAD OF` triggers on tables | `DmlSyntaxTests` |
 | pgvector operators, intervals, keyword function forms, writable CTEs, MySQL, SQL Server, Oracle and Db2 syntax, `QUALIFY` | `DialectSyntaxTests` |
 | Named windows, table functions, system views, exact decimal ordering | `QueryClauseTests` |
 | PL/pgSQL, PL/SQL and MySQL blocks, loops, cursors, handlers and trigger functions | `ProceduralLanguageTests` |
@@ -276,8 +389,12 @@ expression is an array operator; EF Core mapping of array and JSON properties; c
 | Triggers that skip rows, set-returning functions, `age()`, append-only and FTS5 tables | `RowsAndTableKindTests` |
 | Package variables, collection methods, English stemming and quantified graph paths | `PackageAndPathTests` |
 | Property graphs, `COPY`, XML schema collections, temporal keys and `NOT ENFORCED` constraints | `SpecialisedFeatureTests` |
+| Cursors, prepared statements, `LISTEN`/`NOTIFY`, `PRINT`, `WAITFOR`, exception conditions, package types and cursors, and utility commands | `ProceduralCommandTests` |
 | `CREATE TABLE … LIKE`, further `ALTER TABLE` forms, `ALTER SCHEMA`, `ALTER POLICY` and security policies | `SchemaChangeAndSecurityPolicyTests` |
 | Roles, `GRANT` and `REVOKE`, row level security, `LOAD DATA` and `BULK INSERT` | `SecurityAndBulkLoadTests` |
+| Column, schema, routine and sequence privileges, SQL Server `DENY`, object owners and `FORCE ROW LEVEL SECURITY` | `LimitsTests` |
+| `NOCHECK`, `DISABLE`/`ENABLE CONSTRAINT` and `TRIGGER`, `NOT VALID`, `VALIDATE CONSTRAINT`, MySQL `foreign_key_checks`, deferrable primary and unique keys, named defaults | `LimitsTests` |
+| `EXPLAIN` access paths; `simple`, `german` and `swedish` text search; `SKIP LOCKED` without another writer | `LimitsTests`, `Tier1ClauseTests` |
 
 ## Backup and restore
 

@@ -45,6 +45,13 @@ internal static class RelationalInMemoryBackup
             throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotSupported, "Backup does not yet include packages with variables.");
         }
 
+        if (session.HasUnscriptableObjects())
+        {
+            throw new RelationalInMemoryException(
+                RelationalInMemoryErrorCode.NotSupported,
+                "Backup does not yet include partitioned, inherited or graph tables, or disabled indexes.");
+        }
+
         if (session.HasSystemVersionedTables())
         {
             throw new RelationalInMemoryException(
@@ -77,6 +84,11 @@ internal static class RelationalInMemoryBackup
             writer.WriteStartElement("Object");
             writer.WriteAttributeString("type", schemaObject.Type);
             writer.WriteAttributeString("name", schemaObject.Name);
+            if (schemaObject.AfterRows)
+            {
+                writer.WriteAttributeString("afterRows", "true");
+            }
+
             writer.WriteString(schemaObject.Sql);
             writer.WriteEndElement();
         }
@@ -165,6 +177,7 @@ internal static class RelationalInMemoryBackup
         using var transaction = beginTransaction();
         var tx = transaction.GetDbTransaction();
         var cleared = false;
+        var afterRows = new List<string>();
 
         if (!reader.IsEmptyElement)
         {
@@ -178,13 +191,13 @@ internal static class RelationalInMemoryBackup
                 switch (reader.LocalName)
                 {
                     case "Schema":
-                        CreateSchema(reader, session, connection, tx);
+                        CreateSchema(reader, session, connection, tx, afterRows);
                         break;
 
                     case "Table":
                         if (!cleared)
                         {
-                            ClearAllTables(session, connection, tx);
+                            ClearAllTables(session, connection, tx, afterRows);
                             cleared = true;
                         }
 
@@ -201,7 +214,13 @@ internal static class RelationalInMemoryBackup
 
         if (!cleared)
         {
-            ClearAllTables(session, connection, tx);
+            ClearAllTables(session, connection, tx, afterRows);
+        }
+
+        // Objects that would stop the rows from being written, such as a read-only table.
+        foreach (var sql in afterRows)
+        {
+            ExecuteNonQuery(connection, tx, sql);
         }
 
         var violations = Query(connection, tx, "PRAGMA foreign_key_check");
@@ -215,7 +234,7 @@ internal static class RelationalInMemoryBackup
         transaction.Commit();
     }
 
-    private static void CreateSchema(XmlReader reader, InMemorySession session, DbConnection connection, DbTransaction tx)
+    private static void CreateSchema(XmlReader reader, InMemorySession session, DbConnection connection, DbTransaction tx, List<string> afterRows)
     {
         if (reader.IsEmptyElement)
         {
@@ -237,8 +256,18 @@ internal static class RelationalInMemoryBackup
 
             var type = reader.GetAttribute("type") ?? throw new InvalidDataException("A schema object has no type.");
             var name = reader.GetAttribute("name") ?? throw new InvalidDataException("A schema object has no name.");
+            var deferred = reader.GetAttribute("afterRows") == "true";
             var sql = reader.ReadElementContentAsString();
-            if (!existing.Any(o => o.Type == type && string.Equals(o.Name, name, StringComparison.OrdinalIgnoreCase)))
+            if (existing.Any(o => o.Type == type && string.Equals(o.Name, name, StringComparison.OrdinalIgnoreCase)))
+            {
+                continue;
+            }
+
+            if (deferred)
+            {
+                afterRows.Add(sql);
+            }
+            else
             {
                 ExecuteNonQuery(connection, tx, sql);
             }
@@ -443,8 +472,18 @@ internal static class RelationalInMemoryBackup
         return true;
     }
 
-    private static void ClearAllTables(InMemorySession session, DbConnection connection, DbTransaction tx)
+    private static void ClearAllTables(InMemorySession session, DbConnection connection, DbTransaction tx, List<string> afterRows)
     {
+        // A read-only table of this database is opened for the restore, and closed again after the rows.
+        foreach (var locked in session.SchemaObjects().Where(o => o.AfterRows))
+        {
+            ExecuteNonQuery(connection, tx, $"ALTER TABLE {Quote(connection, locked.Table!)} READ WRITE");
+            if (!afterRows.Contains(locked.Sql))
+            {
+                afterRows.Add(locked.Sql);
+            }
+        }
+
         foreach (var table in session.SchemaObjects().Where(o => o.Type == "table"))
         {
             ExecuteNonQuery(connection, tx, $"DELETE FROM {Quote(connection, table.Name)}");

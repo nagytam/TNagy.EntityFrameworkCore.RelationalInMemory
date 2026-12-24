@@ -75,6 +75,9 @@ public class RelationalInMemoryException : DbException
         Code = code;
     }
 
+    /// <summary>The procedural exception condition, such as division_by_zero, where the code alone does not tell it.</summary>
+    internal string? Condition { get; set; }
+
     /// <summary>The engine's error category.</summary>
     public RelationalInMemoryErrorCode Code { get; }
 

@@ -59,13 +59,29 @@ internal sealed partial class Parser
         {
             if (IsWord("NOT") && (IsWord("DEFERRABLE", 1) || IsWord("VALID", 1)))
             {
+                _notValid |= IsWord("VALID", 1);
                 _index += 2;
             }
             else if (IsWord("INITIALLY"))
             {
+                _initiallyDeferred = IsWord("DEFERRED", 1);
+                _deferrable |= _initiallyDeferred;
                 _index += 2;
             }
-            else if (!AcceptWord("DEFERRABLE"))
+            else if (AcceptWord("DEFERRABLE"))
+            {
+                _deferrable = true;
+            }
+            else if (AcceptWord("DISABLE"))
+            {
+                _disabled = true;
+            }
+            else if (IsWord("ENABLE") && IsWord("NOVALIDATE", 1))
+            {
+                _notValid = true;
+                _index += 2;
+            }
+            else
             {
                 return;
             }
@@ -85,14 +101,13 @@ internal sealed partial class Parser
             else if (IsWord("TABLESPACE") || IsWord("TEXTIMAGE_ON") || (IsWord("ON") && !IsWord("COMMIT", 1) && Peek(1).Kind != TokenKind.End))
             {
                 _index += 2;
-            }
-            else if (IsWord("PARTITION") && IsWord("BY", 1))
-            {
-                if (_compatibility == RelationalInMemoryCompatibility.PostgreSql)
+                if (SqlServerSyntax && IsSymbol("("))
                 {
-                    throw NotSupported("PostgreSQL partitioned tables are not supported.");
+                    SkipParentheses();
                 }
-
+            }
+            else if (IsWord("PARTITION") && IsWord("BY", 1) && !PostgresSyntax)
+            {
                 // The inline partitions of other databases only say where rows are stored.
                 while (Peek().Kind != TokenKind.End && !IsSymbol(";"))
                 {
@@ -118,7 +133,8 @@ internal sealed partial class Parser
     /// <summary>True, and past the comma, when a list goes on with another item rather than another action.</summary>
     private bool AcceptListItem()
     {
-        if (!IsSymbol(",") || (Peek(1).Kind == TokenKind.Word && AlterVerbs.Contains(Peek(1).Text)))
+        if (!IsSymbol(",") || (Peek(1).Kind == TokenKind.Word && AlterVerbs.Contains(Peek(1).Text))
+            || IsWord("INHERIT", 1) || (IsWord("NO", 1) && IsWord("INHERIT", 2)))
         {
             return false;
         }
@@ -130,23 +146,23 @@ internal sealed partial class Parser
     /// <summary>The ALTER TABLE actions beyond the standard ADD, DROP, RENAME and ALTER. False when none starts here.</summary>
     private bool FurtherAlterAction(string table, List<AlterAction> actions)
     {
-        // SQL Server: WITH CHECK | NOCHECK ADD. The existing rows are checked either way.
+        if (ConstraintStateActions(actions))
+        {
+            return true;
+        }
+
+        // SQL Server: WITH CHECK | NOCHECK ADD. NOCHECK leaves the existing rows unchecked.
         if (IsWord("WITH") && (IsWord("CHECK", 1) || IsWord("NOCHECK", 1)))
         {
+            _noCheck = IsWord("NOCHECK", 1);
             _index += 2;
-            return IsWord("ADD") || IsWord("CHECK") ? false : throw Error("Expected ADD or CHECK CONSTRAINT");
+            return IsWord("ADD") ? false : throw Error("Expected ADD or CHECK CONSTRAINT");
         }
 
-        if (IsWord("NOCHECK"))
+        if (IsWord("OWNER") && IsWord("TO", 1))
         {
-            throw NotSupported("Constraints cannot be disabled.");
-        }
-
-        if ((IsWord("CHECK") || IsWord("VALIDATE")) && IsWord("CONSTRAINT", 1))
-        {
-            // Every constraint is always enforced.
             _index += 2;
-            _index++;
+            actions.Add(new OwnerAction(RoleName()));
             return true;
         }
 

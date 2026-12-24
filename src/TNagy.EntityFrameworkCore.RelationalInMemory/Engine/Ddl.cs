@@ -32,6 +32,11 @@ internal static class Ddl
 
             if (DefaultText(column) is { } defaultText)
             {
+                if (column.DefaultName is { } defaultName)
+                {
+                    part.Append(" CONSTRAINT ").Append(Quote(compatibility, defaultName));
+                }
+
                 part.Append(" DEFAULT ").Append(defaultText);
             }
 
@@ -61,7 +66,12 @@ internal static class Ddl
 
         if (def.PrimaryKey is { Length: > 0 } primaryKey && inlinePrimaryKey is null)
         {
-            parts.Add($"PRIMARY KEY ({Columns(compatibility, primaryKey)})");
+            parts.Add($"PRIMARY KEY ({Columns(compatibility, primaryKey)}){TimingText(def.PrimaryKeyTiming)}");
+        }
+
+        foreach (var index in def.Indexes.Where(i => i.Unique && i.Timing != KeyTiming.Immediate))
+        {
+            parts.Add($"CONSTRAINT {Quote(compatibility, index.Name)} UNIQUE ({Columns(compatibility, index.Columns)}){TimingText(index.Timing)}");
         }
 
         foreach (var fk in def.ForeignKeys)
@@ -69,16 +79,26 @@ internal static class Ddl
             var action = ActionText(compatibility, fk.OnDelete) + UpdateText(compatibility, fk.OnUpdate) + (fk.Deferred ? " DEFERRABLE INITIALLY DEFERRED" : string.Empty);
             var constraint = fk.Name is null ? string.Empty : $"CONSTRAINT {Quote(compatibility, fk.Name)} ";
             parts.Add(
-                $"{constraint}FOREIGN KEY ({Columns(compatibility, fk.Columns)}) REFERENCES {Quote(compatibility, fk.PrincipalTable)} ({Columns(compatibility, fk.PrincipalColumns)}){action}");
+                $"{constraint}FOREIGN KEY ({Columns(compatibility, fk.Columns)}) REFERENCES {Quote(compatibility, fk.PrincipalTable)} ({Columns(compatibility, fk.PrincipalColumns)}){action}"
+                + StateText(fk.Disabled, fk.NotValidated || fk.ChildUnchecked || fk.ParentUnchecked));
         }
 
         foreach (var check in def.Checks)
         {
-            parts.Add($"CONSTRAINT {Quote(compatibility, check.Name)} CHECK ({check.Sql})");
+            parts.Add($"CONSTRAINT {Quote(compatibility, check.Name)} CHECK ({check.Sql}){StateText(check.Disabled, check.NotValidated)}");
         }
 
         return $"CREATE TABLE {Quote(compatibility, def.Name)} ({string.Join(", ", parts)})";
     }
+
+    private static string TimingText(KeyTiming timing) => timing switch
+    {
+        KeyTiming.DeferrableImmediate => " DEFERRABLE",
+        KeyTiming.DeferrableDeferred => " DEFERRABLE INITIALLY DEFERRED",
+        _ => string.Empty,
+    };
+
+    private static string StateText(bool disabled, bool notValidated) => disabled ? " DISABLE" : notValidated ? " NOT VALID" : string.Empty;
 
     public static string CreateIndex(string table, IndexDef index, RelationalInMemoryCompatibility compatibility)
     {
@@ -125,7 +145,7 @@ internal static class Ddl
     };
 
     /// <summary>The storage kind of an affinity, used when a column was declared without a type.</summary>
-    private static StoreKind StoreKindOf(ColumnAffinity affinity) => affinity switch
+    internal static StoreKind StoreKindOf(ColumnAffinity affinity) => affinity switch
     {
         ColumnAffinity.Integer => StoreKind.Int64,
         ColumnAffinity.Real => StoreKind.Double,

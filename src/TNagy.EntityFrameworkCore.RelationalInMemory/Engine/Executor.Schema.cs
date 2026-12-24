@@ -12,7 +12,8 @@ internal sealed partial class Executor
 
     bool ISubqueryRunner.TryCallFunction(string name, object?[] args, out object? result)
     {
-        if (TrySessionFunction(name, args, out result))
+        if (TrySessionFunction(name, args, out result) || TrySchemaObjectFunction(name, args, out result)
+            || TryQuerySyntaxFunction(name, args, out result) || TryServerFunction(name, args, out result))
         {
             return true;
         }
@@ -29,12 +30,25 @@ internal sealed partial class Executor
             case "COLLECTION_NEW":
                 result = args;
                 return true;
+            case "COLLECTION_MAP":
+                result = System.Collections.Immutable.ImmutableSortedDictionary.Create<string, object?>(StringComparer.Ordinal);
+                return true;
+            case "COLLECTION_NEXT" or "COLLECTION_PRIOR" or "COLLECTION_DELETE":
+                result = Collection(name.ToUpperInvariant(), args);
+                return true;
+            case "CURSOR_ATTR":
+                result = CursorAttribute((string)args[0]!, (string)args[1]!);
+                return true;
+            case "PG_NOTIFY" when args.Length == 2 && DialectScope.Current == RelationalInMemoryCompatibility.PostgreSql:
+                Signalled(new Signal("NOTIFY", Convert.ToString(args[0])!, Convert.ToString(args[1]) ?? ""));
+                result = null;
+                return true;
             case "COLLECTION_AT" or "COLLECTION_COUNT" or "COLLECTION_FIRST" or "COLLECTION_LAST" or "COLLECTION_SET" or "COLLECTION_EXTEND"
                 or "COLLECTION_TRIM" or "COLLECTION_EXISTS":
                 result = Collection(name.ToUpperInvariant(), args);
                 return true;
             case "@@FETCH_STATUS":
-                result = _parameters.TryGetValue("@@fetch_status", out var status) ? status : -1L;
+                result = ConnectionState?.FetchStatus ?? -1L;
                 return true;
             case "@@ROWCOUNT":
                 result = ConnectionState?.Changes ?? 0L;
@@ -45,9 +59,7 @@ internal sealed partial class Executor
             case "OBJECT_ID" when args.Length > 0 && args[0] is string target:
                 var plain = target.Replace("[", string.Empty, StringComparison.Ordinal).Replace("]", string.Empty, StringComparison.Ordinal);
                 plain = plain.StartsWith("dbo.", StringComparison.OrdinalIgnoreCase) ? plain[4..] : plain;
-                result = _catalog.Contains(plain) || _catalog.FindObject("view:" + plain) is not null || _catalog.FindObject("procedure:" + plain) is not null
-                    ? 1L
-                    : null;
+                result = ObjectId(plain);
                 return true;
         }
 
@@ -55,6 +67,9 @@ internal sealed partial class Executor
         {
             return false;
         }
+
+        EnsurePackageOf(function.Name);
+        DemandExecute(function.Name);
 
         if (function.Defaults is { } defaults && args.Length < function.Parameters.Count && defaults.Skip(args.Length).All(d => d is not null))
         {
@@ -116,7 +131,24 @@ internal sealed partial class Executor
     /// <summary>A PL/SQL collection is an array of values, numbered from 1.</summary>
     private static object? Collection(string name, object?[] args)
     {
+        if (args[0] is System.Collections.Immutable.ImmutableSortedDictionary<string, object?> map)
+        {
+            return Map(name, map, args);
+        }
+
         var items = args[0] as object?[] ?? [];
+        if (name is "COLLECTION_NEXT" or "COLLECTION_PRIOR")
+        {
+            var next = Convert.ToInt64(args[1], System.Globalization.CultureInfo.InvariantCulture) + (name == "COLLECTION_NEXT" ? 1 : -1);
+            next = name == "COLLECTION_NEXT" ? Math.Max(next, 1) : Math.Min(next, items.Length);
+            return next >= 1 && next <= items.Length ? next : null;
+        }
+
+        if (name == "COLLECTION_DELETE")
+        {
+            throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotSupported, "Deleting single collection elements is not supported.");
+        }
+
         if (name == "COLLECTION_COUNT")
         {
             return (long)items.Length;
@@ -147,7 +179,7 @@ internal sealed partial class Executor
             var at = Convert.ToInt64(args[1], System.Globalization.CultureInfo.InvariantCulture);
             if (at < 1 || at > items.Length)
             {
-                throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotFound, $"Collection has no element {at}.");
+                throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotFound, $"Collection has no element {at}.") { Condition = "subscript_beyond_count" };
             }
 
             var copy = items.ToArray();
@@ -163,7 +195,7 @@ internal sealed partial class Executor
         var index = Convert.ToInt64(args[1], System.Globalization.CultureInfo.InvariantCulture);
         return index >= 1 && index <= items.Length
             ? items[index - 1]
-            : throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotFound, $"Collection has no element {index}.");
+            : throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotFound, $"Collection has no element {index}.") { Condition = "subscript_beyond_count" };
     }
 
     /// <summary>The rows of a set-returning function.</summary>
@@ -247,6 +279,7 @@ internal sealed partial class Executor
             "TYPE" or "DOMAIN" => "type:",
             _ => "materialized:",
         } + s.Name;
+        RefuseSynonymDrop(key, s.Name);
         if (_catalog.FindObject(key) is null)
         {
             return s.IfExists
@@ -255,6 +288,11 @@ internal sealed partial class Executor
         }
 
         _catalog.SetObject(key, null);
+        if (s.Kind == "FUNCTION")
+        {
+            ForgetSecurity("routine::" + s.Name);
+        }
+
         if (s.Kind == "MATERIALIZED")
         {
             DropTable(new DropTableStmt(s.Name, IfExists: true));
@@ -398,9 +436,10 @@ internal sealed partial class Executor
 
     private Statement ThroughView(InsertStmt s, ViewDef view)
     {
-        var (_, table, columns) = UpdatableView(view);
+        var (query, table, columns) = UpdatableView(view);
         var targets = s.Columns.Count == 0 ? columns.Select(c => c.Base).ToList() : s.Columns.Select(c => BaseColumn(columns, view, c)).ToList();
-        return s with { Table = table, Columns = targets, Returning = Returned(s.Returning, view, columns) };
+        var (checks, cascade) = ViewChecksThrough(s.ViewChecks, s.CascadeChecks, view, query, columns);
+        return s with { Table = table, Columns = targets, Returning = Returned(s.Returning, view, columns), ViewChecks = checks, CascadeChecks = cascade };
     }
 
     private static Expr? Restrict(Expr? own, Expr? condition, ViewDef view, List<(string View, string Base)> columns)
@@ -417,7 +456,17 @@ internal sealed partial class Executor
         var (query, table, columns) = UpdatableView(view);
         var sets = s.Sets.Select(set => (BaseColumn(columns, view, set.Column), Expressions.Rewrite(set.Value, c =>
             c.Table is null || c.Table.Equals(view.Name, StringComparison.OrdinalIgnoreCase) ? new ColumnRef(null, BaseColumn(columns, view, c.Column)) : c))).ToList();
-        return s with { Table = table, Alias = null, Sets = sets, Where = Restrict(s.Where, query.Where, view, columns), Returning = Returned(s.Returning, view, columns) };
+        var (checks, cascade) = ViewChecksThrough(s.ViewChecks, s.CascadeChecks, view, query, columns);
+        return s with
+        {
+            Table = table,
+            Alias = null,
+            Sets = sets,
+            Where = Restrict(s.Where, query.Where, view, columns),
+            Returning = Returned(s.Returning, view, columns),
+            ViewChecks = checks,
+            CascadeChecks = cascade,
+        };
     }
 
     private Statement ThroughView(DeleteStmt s, ViewDef view)
@@ -476,6 +525,10 @@ internal sealed partial class Executor
         ForgetSecurity(table);
         _catalog.SetObject("appendonly:" + table, null);
         _catalog.SetObject("fts:" + table, null);
+        foreach (var owned in Defined<ScriptedDef>(string.Empty).Where(d => d.Table?.Equals(table, StringComparison.OrdinalIgnoreCase) == true))
+        {
+            _catalog.SetObject(owned.Key, null);
+        }
     }
 
     // Expression indexes and temporary markers are kept by name, which these changes would leave behind.
@@ -483,7 +536,12 @@ internal sealed partial class Executor
     {
         var renames = s.Actions.Any(a => a is RenameTableAction or RenameColumnAction);
         var indexed = _catalog.Objects.OfType<ExclusionDef>().Any(x => x.Table.Equals(s.Table, StringComparison.OrdinalIgnoreCase));
-        if ((renames && (indexed || _catalog.FindObject("fts:" + s.Table) is not null || _catalog.FindObject("appendonly:" + s.Table) is not null || HasRowSecurity(s.Table))) || (s.Actions.Any(a => a is RenameTableAction) && _catalog.FindObject("temporary:" + s.Table) is not null))
+        if (s.Actions.Any(a => a is RenameTableAction) && HasRowSecurity(s.Table) && NamedByAPolicy(s.Table))
+        {
+            throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotSupported, $"Table {s.Table} cannot be renamed: a policy names it.");
+        }
+
+        if ((renames && (indexed || _catalog.FindObject("fts:" + s.Table) is not null || _catalog.FindObject("appendonly:" + s.Table) is not null || (s.Actions.Any(a => a is RenameColumnAction) && HasRowSecurity(s.Table)))) || (s.Actions.Any(a => a is RenameTableAction) && _catalog.FindObject("temporary:" + s.Table) is not null))
         {
             throw new RelationalInMemoryException(
                 RelationalInMemoryErrorCode.NotSupported,
@@ -495,7 +553,13 @@ internal sealed partial class Executor
 
     private QueryResult DefinePackage(PackageVariablesStmt s)
     {
-        _catalog.SetObject("package:" + s.Package, s.Variables.Count == 0 ? null : new PackageDef(s.Package, s.Variables, _catalog.NextOrdinal()));
+        _catalog.SetObject("package:" + s.Package, new PackageDef(s.Package, s.Variables, _catalog.NextOrdinal())
+        {
+            Symbols = s.Symbols,
+            Members = s.Members,
+            Init = s.Init,
+            NeedsContext = s.NeedsContext,
+        });
         return QueryResult.Empty();
     }
 
@@ -503,6 +567,7 @@ internal sealed partial class Executor
     private (Dictionary<string, object?> Values, string Key, Expr? Default) PackageSlot(string name)
     {
         var dot = name.LastIndexOf('.');
+        EnsureInitialised(name[..dot]);
         var package = _catalog.FindObject("package:" + name[..dot]) as PackageDef
             ?? throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotFound, $"No package variable {name}.");
         var variable = package.Variables.First(v => v.Name.Equals(name[(dot + 1)..], StringComparison.OrdinalIgnoreCase));

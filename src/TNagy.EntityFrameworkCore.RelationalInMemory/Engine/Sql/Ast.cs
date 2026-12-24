@@ -51,6 +51,9 @@ internal sealed record WindowFrame(bool Rows, WindowFrameBound Start, WindowFram
 {
     /// <summary>EXCLUDE CURRENT ROW, GROUP or TIES; null excludes nothing.</summary>
     public string? Exclude { get; init; }
+
+    /// <summary>A GROUPS frame: offsets count groups of rows with equal ORDER BY keys.</summary>
+    public bool Groups { get; init; }
 }
 
 /// <summary>
@@ -88,8 +91,9 @@ internal sealed record SubscriptExpr(Expr Operand, Expr Index) : Expr;
 /// <summary>An array constructor, <c>ARRAY[1, 2]</c>.</summary>
 internal sealed record ArrayExpr(IReadOnlyList<Expr> Items) : Expr;
 
-/// <summary>A parenthesised row, <c>(a, b)</c>. A row is only an operand of OVERLAPS.</summary>
-internal sealed record RowExpr(IReadOnlyList<Expr> Items) : Expr;
+/// <summary>A parenthesised row, <c>(a, b)</c>. A row is an operand of a comparison, IN or OVERLAPS.</summary>
+// Explicit is true when the row is written ROW(..).
+internal sealed record RowExpr(IReadOnlyList<Expr> Items, bool Explicit = false) : Expr;
 
 internal abstract record Statement;
 
@@ -133,8 +137,24 @@ internal sealed record FromSource(
     PivotSpec? Pivot = null,
     UnpivotSpec? Unpivot = null)
 {
+    /// <summary>FROM ONLY table: the rows of child tables are left out.</summary>
+    public bool Only { get; init; }
+
     /// <summary>A table function's WITH ORDINALITY column.</summary>
     public bool Ordinality { get; init; }
+
+    /// <summary>The column definition list of json_to_record and json_to_recordset.</summary>
+    public IReadOnlyList<(string Name, string Type)>? ColumnDefinitions { get; init; }
+
+    /// <summary>True for Oracle's AS OF, so that a table without history is refused.</summary>
+    public bool Flashback { get; init; }
+
+    /// <summary>SQLite's INDEXED BY, which fails when the index does not exist.</summary>
+    public string? IndexedBy { get; init; }
+
+    public MatchRecognizeSpec? MatchRecognize { get; init; }
+
+    public ModelSpec? Model { get; init; }
 }
 
 /// <summary>TABLESAMPLE or SAMPLE: the percentage of rows (or the number, when <see cref="Rows"/>) to keep, with an optional seed.</summary>
@@ -166,7 +186,22 @@ internal sealed record TemporalSpec(string Kind, Expr? From, Expr? To);
 internal sealed record JsonTableSpec(Expr Document, Expr Path, IReadOnlyList<JsonTableColumn> Columns, bool OpenJson = false);
 
 /// <summary>One column of JSON_TABLE. The path defaults to the column's name, read as a member of each element.</summary>
-internal sealed record JsonTableColumn(string Name, string Type, string? Path);
+internal sealed record JsonTableColumn(string Name, string Type, string? Path)
+{
+    public bool Ordinality { get; init; }
+
+    public bool Exists { get; init; }
+
+    public JsonOnClause? OnEmpty { get; init; }
+
+    public JsonOnClause? OnError { get; init; }
+
+    /// <summary>The columns of NESTED PATH, whose path is <see cref="Path"/>.</summary>
+    public IReadOnlyList<JsonTableColumn>? Nested { get; init; }
+}
+
+/// <summary>NULL, ERROR or DEFAULT value ON EMPTY or ON ERROR.</summary>
+internal sealed record JsonOnClause(string Kind, Expr? Value);
 
 /// <summary>
 /// A join. <see cref="Kind"/> is INNER, LEFT, RIGHT, FULL or CROSS. <see cref="Using"/> holds the columns of a USING
@@ -201,6 +236,12 @@ internal sealed record SelectStmt(
     bool TopPercent = false) : QueryStmt
 {
     public Hierarchy? Hierarchy { get; init; }
+
+    /// <summary>MySQL's SQL_CALC_FOUND_ROWS: FOUND_ROWS() then counts the rows without the LIMIT.</summary>
+    public bool CalcFoundRows { get; init; }
+
+    /// <summary>MySQL's WITH ROLLUP lists each subtotal after its rows.</summary>
+    public bool RollupOrder { get; init; }
 }
 
 /// <summary>SELECT ... FOR JSON PATH | AUTO [, ROOT(name)] [, INCLUDE_NULL_VALUES] [, WITHOUT_ARRAY_WRAPPER].</summary>
@@ -235,7 +276,11 @@ internal sealed record UpsertClause(
     IReadOnlyList<string>? Target,
     bool DoNothing,
     IReadOnlyList<(string Column, Expr Value)> Sets,
-    Expr? Where);
+    Expr? Where)
+{
+    /// <summary>PostgreSQL's ON CONFLICT ON CONSTRAINT name, which names the target instead of its columns.</summary>
+    public string? Constraint { get; init; }
+}
 
 /// <summary>
 /// INSERT INTO table (columns) VALUES (...), (...) or a query, with ON CONFLICT or OR IGNORE, and RETURNING.
@@ -249,7 +294,14 @@ internal sealed record InsertStmt(
     QueryStmt? Query = null,
     UpsertClause? Upsert = null,
     bool IgnoreConflicts = false,
-    bool ReplaceConflicts = false) : Statement;
+    bool ReplaceConflicts = false) : Statement
+{
+    /// <summary>The WHERE clauses of the views written through WITH CHECK OPTION, over the columns of <see cref="Table"/>.</summary>
+    public IReadOnlyList<Expr>? ViewChecks { get; init; }
+
+    /// <summary>True when a view above has CASCADED CHECK OPTION, so every view below is checked too.</summary>
+    public bool CascadeChecks { get; init; }
+}
 
 /// <summary>UPDATE table SET column = value, ... [WHERE ...] [RETURNING ...].</summary>
 internal sealed record UpdateStmt(
@@ -261,12 +313,34 @@ internal sealed record UpdateStmt(
     FromItems? From = null) : Statement
 {
     public RowLimit? RowLimit { get; init; }
+
+    /// <summary>MySQL's UPDATE t1, t2 or UPDATE t1 JOIN t2: <see cref="From"/> holds every table, the written ones too.</summary>
+    public bool Joined { get; init; }
+
+    /// <summary>The table or alias written before each SET column, or null. One per item of <see cref="Sets"/> when set.</summary>
+    public IReadOnlyList<string?>? SetQualifiers { get; init; }
+
+    /// <inheritdoc cref="InsertStmt.ViewChecks"/>
+    public IReadOnlyList<Expr>? ViewChecks { get; init; }
+
+    /// <inheritdoc cref="InsertStmt.CascadeChecks"/>
+    public bool CascadeChecks { get; init; }
+
+    public string? IndexedBy { get; init; }
 }
 
 /// <summary>DELETE FROM table [USING ...] [WHERE ...] [RETURNING ...].</summary>
 internal sealed record DeleteStmt(string Table, string? Alias, Expr? Where, IReadOnlyList<SelectItem>? Returning, FromItems? Using = null) : Statement
 {
     public RowLimit? RowLimit { get; init; }
+
+    /// <summary>
+    /// The tables a multi-table DELETE removes rows from, named by table or alias, when <see cref="Using"/> holds every
+    /// table. Null for an ordinary DELETE.
+    /// </summary>
+    public IReadOnlyList<string>? Targets { get; init; }
+
+    public string? IndexedBy { get; init; }
 }
 
 /// <summary>The tables after FROM (UPDATE ... FROM, or DELETE ... USING): the first table and the joins that follow it.</summary>
@@ -305,7 +379,11 @@ internal sealed record LikeClause(string Source, int Position, bool Defaults, bo
 internal sealed record CreateIndexStmt(IndexDef Definition, string Table, bool IfNotExists) : Statement;
 
 /// <summary>DROP TABLE [IF EXISTS] name.</summary>
-internal sealed record DropTableStmt(string Table, bool IfExists) : Statement;
+internal sealed record DropTableStmt(string Table, bool IfExists) : Statement
+{
+    /// <summary>Oracle's PURGE: the table does not go to the recycle bin.</summary>
+    public bool Purge { get; init; }
+}
 
 /// <summary>DROP INDEX [IF EXISTS] name.</summary>
 internal sealed record SummarizeStmt(string Table) : QueryStmt;
@@ -337,7 +415,10 @@ internal abstract record AlterAction;
 internal sealed record AddColumnAction(ColumnDef Column, bool IfNotExists) : AlterAction;
 
 /// <summary>DROP [COLUMN] [IF EXISTS] column.</summary>
-internal sealed record DropColumnAction(string Column, bool IfExists) : AlterAction;
+internal sealed record DropColumnAction(string Column, bool IfExists) : AlterAction
+{
+    public bool Cascade { get; init; }
+}
 
 /// <summary>RENAME [COLUMN] from TO to.</summary>
 internal sealed record RenameColumnAction(string From, string To) : AlterAction;
@@ -353,6 +434,9 @@ internal sealed record SetNotNullAction(string Column, bool NotNull) : AlterActi
 {
     /// <summary>MySQL's MODIFY leaves a primary key column NOT NULL whatever it says.</summary>
     public bool KeepPrimaryKey { get; init; }
+
+    /// <summary>True when ALTER DOMAIN asks for the change.</summary>
+    public bool FromDomain { get; init; }
 }
 
 internal sealed record ColumnIdentityAction(string Column, bool Identity) : AlterAction;
@@ -390,13 +474,21 @@ internal sealed record DropSecurityPolicyStmt(string Name, bool IfExists) : Stat
 internal sealed record SessionContextStmt(Expr Key, Expr Value, Expr? ReadOnly) : Statement;
 
 /// <summary>ALTER COLUMN column SET DEFAULT expr, or DROP DEFAULT when <see cref="Default"/> is null.</summary>
-internal sealed record SetDefaultAction(string Column, Expr? Default, string? DefaultSql) : AlterAction;
+internal sealed record SetDefaultAction(string Column, Expr? Default, string? DefaultSql) : AlterAction
+{
+    /// <summary>SQL Server's name for the default constraint.</summary>
+    public string? ConstraintName { get; init; }
+}
 
 /// <summary>
 /// ALTER COLUMN column [SET DATA] TYPE type. Existing values are converted to the new type. The SQL Server form also sets
 /// <see cref="NotNull"/>; it is null when the statement leaves nullability alone.
 /// </summary>
-internal sealed record SetTypeAction(string Column, string TypeText, bool? NotNull) : AlterAction;
+internal sealed record SetTypeAction(string Column, string TypeText, bool? NotNull) : AlterAction
+{
+    /// <summary>The USING expression that converts each row.</summary>
+    public Expr? Using { get; init; }
+}
 
 /// <summary>ADD [CONSTRAINT name] FOREIGN KEY ... REFERENCES ...</summary>
 internal sealed record AddForeignKeyAction(ForeignKeyDef Key) : AlterAction;
@@ -414,7 +506,10 @@ internal sealed record DropIndexAction(string Name, bool IfExists) : AlterAction
 internal sealed record AddCheckAction(CheckDef Check) : AlterAction;
 
 /// <summary>ADD PRIMARY KEY (columns). A table has at most one.</summary>
-internal sealed record AddPrimaryKeyAction(string[] Columns) : AlterAction;
+internal sealed record AddPrimaryKeyAction(string[] Columns) : AlterAction
+{
+    public KeyTiming Timing { get; init; }
+}
 
 /// <summary>DROP CONSTRAINT [IF EXISTS] name: a foreign key, unique constraint or check constraint.</summary>
 internal sealed record DropConstraintAction(string Name, bool IfExists) : AlterAction;
@@ -426,7 +521,10 @@ internal sealed record DropPrimaryKeyAction : AlterAction;
 internal sealed record CreateSequenceStmt(string Name, long Start, long Increment, bool IfNotExists, long? Minimum = null, long? Maximum = null, bool Cycle = false) : Statement;
 
 /// <summary>ALTER SEQUENCE name RESTART [WITH n] [INCREMENT BY n].</summary>
-internal sealed record AlterSequenceStmt(string Name, long? Restart, long? Increment) : Statement;
+internal sealed record AlterSequenceStmt(string Name, long? Restart, long? Increment) : Statement
+{
+    public SequenceOptions Options { get; init; } = new();
+}
 
 internal sealed record DropSequenceStmt(string Name, bool IfExists) : Statement;
 
@@ -434,7 +532,11 @@ internal sealed record DropSequenceStmt(string Name, bool IfExists) : Statement;
 internal sealed record TruncateStmt(string Table, bool RestartIdentity, bool Cascade = false) : Statement;
 
 /// <summary>CREATE [OR REPLACE] VIEW name [(columns)] AS query.</summary>
-internal sealed record CreateViewStmt(string Name, string[]? Columns, QueryStmt Query, string Sql, bool OrReplace) : Statement;
+internal sealed record CreateViewStmt(string Name, string[]? Columns, QueryStmt Query, string Sql, bool OrReplace) : Statement
+{
+    /// <summary>"LOCAL" or "CASCADED" for WITH CHECK OPTION; null without it.</summary>
+    public string? CheckOption { get; init; }
+}
 
 internal sealed record DropViewStmt(string Name, bool IfExists) : Statement;
 
@@ -542,7 +644,16 @@ internal sealed record CreateFtsStmt(CreateTableStmt Table, FtsDef Definition) :
 internal sealed record AppendOnlyStmt(string Table, string Sql) : Statement;
 
 /// <summary>The variables of a package body, and an assignment to one of them.</summary>
-internal sealed record PackageVariablesStmt(string Package, IReadOnlyList<(string Name, Expr? Default)> Variables) : Statement;
+internal sealed record PackageVariablesStmt(string Package, IReadOnlyList<(string Name, Expr? Default)> Variables) : Statement
+{
+    public PackageSymbols? Symbols { get; init; }
+
+    public IReadOnlyList<string> Members { get; init; } = [];
+
+    public IReadOnlyList<Statement> Init { get; init; } = [];
+
+    public bool NeedsContext { get; init; }
+}
 
 internal sealed record PackageSetStmt(string Name, Expr Value) : Statement;
 
@@ -563,7 +674,16 @@ internal sealed record DropRoleStmt(IReadOnlyList<string> Names, bool IfExists) 
 
 internal sealed record MembershipStmt(IReadOnlyList<string> Roles, IReadOnlyList<string> Members, bool Grant) : Statement;
 
-internal sealed record PermissionStmt(IReadOnlyList<string> Privileges, IReadOnlyList<string> Objects, IReadOnlyList<string> Grantees, bool Grant) : Statement;
+internal sealed record PermissionStmt(IReadOnlyList<string> Privileges, IReadOnlyList<string> Objects, IReadOnlyList<string> Grantees, bool Grant) : Statement
+{
+    /// <summary>SQL Server's DENY.</summary>
+    public bool Deny { get; init; }
+
+    public PermissionKind Kind { get; init; }
+
+    /// <summary>The column list of each privilege, null where it has none; null when no privilege has one.</summary>
+    public IReadOnlyList<string[]?>? Columns { get; init; }
+}
 
 internal sealed record CreatePolicyStmt(PolicyDef Definition) : Statement;
 
@@ -578,14 +698,45 @@ internal sealed record SetSettingStmt(string Name, Expr Value, bool Local) : Sta
 
 internal sealed record LabelStmt(string Label, Statement Loop) : Statement;
 
-internal sealed record DeclareCursorStmt(string Name, QueryStmt Query) : Statement;
+internal sealed record DeclareCursorStmt(string Name, QueryStmt? Query) : Statement
+{
+    public IReadOnlyList<string> Parameters { get; init; } = [];
+
+    /// <summary>SCROLL or NO SCROLL; null is the dialect's default.</summary>
+    public bool? Scroll { get; init; }
+
+    /// <summary>WITH HOLD: the cursor outlives its transaction.</summary>
+    public bool Hold { get; init; }
+
+    /// <summary>PostgreSQL's top-level DECLARE, which also opens the cursor.</summary>
+    public bool Open { get; init; }
+}
 
 /// <summary>OPEN, CLOSE or DEALLOCATE of a cursor.</summary>
-internal sealed record CursorStmt(string Kind, string Name) : Statement;
+internal sealed record CursorStmt(string Kind, string Name) : Statement
+{
+    public IReadOnlyList<Expr> Args { get; init; } = [];
+
+    /// <summary>OPEN name FOR query.</summary>
+    public QueryStmt? Query { get; init; }
+}
 
 internal sealed record FetchStmt(string Cursor, IReadOnlyList<string> Into) : Statement
 {
     public bool Bulk { get; init; }
+
+    public string Direction { get; init; } = "NEXT";
+
+    /// <summary>The position of ABSOLUTE and RELATIVE, or the rows of FORWARD and BACKWARD; null is one.</summary>
+    public Expr? Count { get; init; }
+
+    public bool All { get; init; }
+
+    /// <summary>MOVE: positions the cursor and returns nothing.</summary>
+    public bool Move { get; init; }
+
+    /// <summary>PL/SQL's BULK COLLECT ... LIMIT.</summary>
+    public Expr? Limit { get; init; }
 }
 
 /// <summary>MySQL's DECLARE CONTINUE HANDLER FOR NOT FOUND statement.</summary>
@@ -596,10 +747,17 @@ internal sealed record SelectIntoStmt(IReadOnlyList<string> Names, QueryStmt Que
 {
     /// <summary>BULK COLLECT INTO: each variable receives a collection of all the values of its column.</summary>
     public bool Bulk { get; init; }
+
+    /// <summary>PL/pgSQL's INTO STRICT: the query must return exactly one row.</summary>
+    public bool Strict { get; init; }
 }
 
 /// <summary>THROW, RAISERROR or SIGNAL: the statement fails with the message.</summary>
-internal sealed record RaiseStmt(Expr? Message) : Statement;
+internal sealed record RaiseStmt(Expr? Message) : Statement
+{
+    /// <summary>The exception condition raised, such as division_by_zero or a declared exception.</summary>
+    public string? Condition { get; init; }
+}
 
 /// <summary>CREATE [OR REPLACE] TRIGGER, with the parsed definition.</summary>
 internal sealed record CreateTriggerStmt(TriggerDef Definition, bool OrReplace) : Statement;

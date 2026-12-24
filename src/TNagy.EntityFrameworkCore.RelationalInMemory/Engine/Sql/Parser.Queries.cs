@@ -97,9 +97,15 @@ internal sealed partial class Parser
         }
 
         WindowFrame? frame = null;
-        if (IsWord("ROWS") || IsWord("RANGE"))
+        if (IsWord("ROWS") || IsWord("RANGE") || IsWord("GROUPS"))
         {
-            var rows = Advance().Text.Equals("ROWS", StringComparison.OrdinalIgnoreCase);
+            var unit = Advance().Text.ToUpperInvariant();
+            var rows = unit == "ROWS";
+            var groups = unit == "GROUPS";
+            if (groups && (IsSqlServerDialect || IsMySqlDialect))
+            {
+                throw NotSupported("GROUPS window frames are not available in this dialect.");
+            }
             if (AcceptWord("BETWEEN"))
             {
                 var start = FrameBound(start: true);
@@ -125,6 +131,8 @@ internal sealed partial class Parser
 
                 frame = kind == "NO" ? frame : frame! with { Exclude = kind };
             }
+
+            frame = frame! with { Groups = groups };
         }
 
         return new WindowSpec(reference, partition, order, frame);
@@ -198,14 +206,14 @@ internal sealed partial class Parser
     private static readonly HashSet<string> TableFunctionNames = new(StringComparer.OrdinalIgnoreCase)
     {
         "GENERATE_SERIES", "STRING_SPLIT", "UNNEST", "REGEXP_SPLIT_TO_TABLE", "JSON_ARRAY_ELEMENTS", "JSONB_ARRAY_ELEMENTS",
-        "JSON_ARRAY_ELEMENTS_TEXT", "JSONB_ARRAY_ELEMENTS_TEXT",
+        "JSON_ARRAY_ELEMENTS_TEXT", "JSONB_ARRAY_ELEMENTS_TEXT", "REGEXP_MATCHES", "JSONB_PATH_QUERY",
     };
 
     private FromSource? TableFunction(bool lateral)
     {
         var user = Peek().Kind is TokenKind.Word or TokenKind.QuotedIdentifier && IsSymbol("(", 1)
             && _find?.Invoke("function:" + Peek().Text) is FunctionDef { Columns: not null };
-        if (!user && (Peek().Kind != TokenKind.Word || !TableFunctionNames.Contains(Peek().Text) || !IsSymbol("(", 1)))
+        if (!user && (Peek().Kind != TokenKind.Word || !(TableFunctionNames.Contains(Peek().Text) || IsDialectTableFunction(Peek().Text)) || !IsSymbol("(", 1)))
         {
             return null;
         }
@@ -222,7 +230,19 @@ internal sealed partial class Parser
 
         var alias = name.ToLowerInvariant();
         var hasAs = AcceptWord("AS");
-        if (hasAs || Peek().Kind == TokenKind.QuotedIdentifier || Peek().Kind == TokenKind.Word && !ClauseWords.Contains(Peek().Text))
+        // json_to_record(...) AS x(a int, b text), or AS (a int, b text).
+        var record = name.EndsWith("_TO_RECORD", StringComparison.Ordinal) || name.EndsWith("_TO_RECORDSET", StringComparison.Ordinal);
+        if (record)
+        {
+            if (!IsSymbol("("))
+            {
+                alias = Identifier();
+            }
+
+            return new FromSource(null, null, alias, lateral, Function: new Call(name, args, false, false)) { ColumnDefinitions = ColumnDefinitions() };
+        }
+
+        if (hasAs || Peek().Kind == TokenKind.QuotedIdentifier || Peek().Kind == TokenKind.Word && !ClauseWords.Contains(Peek().Text) && !StartsNextBatchStatement())
         {
             alias = Identifier();
         }
@@ -236,9 +256,11 @@ internal sealed partial class Parser
     private bool StartsSourceClause() =>
         IsWord("WINDOW") && IsWord("AS", 2)
         || IsWord("TABLESAMPLE")
+        || IsDialectClause()
         || (IsWord("SAMPLE") && IsSymbol("(", 1))
         || ((IsWord("PIVOT") || IsWord("UNPIVOT")) && (IsSymbol("(", 1) || IsWord("INCLUDE", 1)))
         || (IsWord("WITH") && IsSymbol("(", 1))
+        || (IsWord("WITH") && (IsWord("CHECK", 1) || IsWord("CASCADED", 1) || IsWord("LOCAL", 1)))
         || (IsWord("START") && IsWord("WITH", 1))
         || ((IsWord("USE") || IsWord("FORCE") || IsWord("IGNORE")) && (IsWord("INDEX", 1) || IsWord("KEY", 1)));
 
@@ -376,7 +398,7 @@ internal sealed partial class Parser
 
             ExpectSymbol(")");
             var alias = source.Alias;
-            if (AcceptWord("AS") || Peek().Kind == TokenKind.QuotedIdentifier || Peek().Kind == TokenKind.Word && !ClauseWords.Contains(Peek().Text))
+            if (AcceptWord("AS") || Peek().Kind == TokenKind.QuotedIdentifier || Peek().Kind == TokenKind.Word && !ClauseWords.Contains(Peek().Text) && !StartsNextBatchStatement())
             {
                 alias = Identifier();
             }
@@ -525,7 +547,8 @@ internal sealed partial class Parser
         {
             if (AcceptWord(word))
             {
-                while (Peek().Kind != TokenKind.End && !IsSymbol(";"))
+                // T-SQL needs no semicolon after SET NOCOUNT ON, so the next statement ends it.
+                while (Peek().Kind != TokenKind.End && !IsSymbol(";") && !(word == "SET" && !IsWord("SET", -1) && StartsNextBatchStatement()))
                 {
                     _index++;
                 }

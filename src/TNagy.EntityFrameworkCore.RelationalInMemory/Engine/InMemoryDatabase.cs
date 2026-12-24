@@ -21,6 +21,9 @@ internal sealed class InMemoryDatabase
 
     public string Name { get; }
 
+    /// <summary>MySQL's named locks (GET_LOCK): the session that holds each, and how many times it took it.</summary>
+    public Dictionary<string, (SqliteConnectionState Owner, int Count)> NamedLocks { get; } = new(StringComparer.OrdinalIgnoreCase);
+
     /// <summary>The latest committed state. Replaced, never changed, on each commit.</summary>
     public volatile Catalog Committed;
 
@@ -32,6 +35,43 @@ internal sealed class InMemoryDatabase
     private readonly object _registry = new();
     private readonly List<InMemorySession.Transaction> _openTransactions = [];
     private long _lastTransactionId;
+
+    private readonly List<InMemorySession> _listeners = [];
+
+    /// <summary>Adds a session that has run LISTEN, once.</summary>
+    public void AddListener(InMemorySession session)
+    {
+        lock (_listeners)
+        {
+            if (!_listeners.Contains(session))
+            {
+                _listeners.Add(session);
+            }
+        }
+    }
+
+    public void RemoveListener(InMemorySession session)
+    {
+        lock (_listeners)
+        {
+            _listeners.Remove(session);
+        }
+    }
+
+    /// <summary>Sends a notification to every session that listens to the channel, on the caller's thread.</summary>
+    public void Notify(string channel, string payload, int sender)
+    {
+        InMemorySession[] listeners;
+        lock (_listeners)
+        {
+            listeners = [.. _listeners];
+        }
+
+        foreach (var listener in listeners)
+        {
+            listener.Deliver(channel, payload, sender);
+        }
+    }
 
     /// <summary>Returns the next transaction number of this database. Numbers are not reused.</summary>
     public long NextTransactionId() => Interlocked.Increment(ref _lastTransactionId);

@@ -35,6 +35,11 @@ internal sealed partial class Executor
 
     private List<ScopeColumn> TableFunctionColumns(FromSource source)
     {
+        if (JsonFunctionColumns(source) is { } jsonColumns)
+        {
+            return jsonColumns;
+        }
+
         if (_catalog.FindObject("function:" + source.Function!.Name) is FunctionDef { Columns: { } declared })
         {
             return declared.Select((c, i) => new ScopeColumn(source.Alias, source.ColumnAliases is { } renamed && i < renamed.Count ? renamed[i] : c)).ToList();
@@ -44,6 +49,8 @@ internal sealed partial class Executor
         {
             "STRING_SPLIT" => "value",
             "GENERATE_SERIES" => source.Alias.Equals("generate_series", StringComparison.OrdinalIgnoreCase) ? "generate_series" : source.Alias,
+            "REGEXP_MATCHES" => source.Alias.Equals("regexp_matches", StringComparison.OrdinalIgnoreCase) ? "regexp_matches" : source.Alias,
+            "JSONB_PATH_QUERY" => source.Alias.Equals("jsonb_path_query", StringComparison.OrdinalIgnoreCase) ? "jsonb_path_query" : source.Alias,
             "UNNEST" => source.Alias.Equals("unnest", StringComparison.OrdinalIgnoreCase) ? "unnest" : source.Alias,
             var other when other.StartsWith("JSON", StringComparison.Ordinal) => "value",
             _ => source.Alias,
@@ -73,7 +80,13 @@ internal sealed partial class Executor
         var rows = new List<object?[]>();
         if (_catalog.FindObject("function:" + call.Name) is FunctionDef { Columns: not null } function)
         {
+            DemandExecute(function.Name);
             return (scope, RunTableFunction(function, args));
+        }
+
+        if (JsonFunctionRows(source, args) is { } jsonRows)
+        {
+            return (scope, jsonRows);
         }
 
         if (args.Length == 0 || args.Any(a => a is null))
@@ -137,6 +150,15 @@ internal sealed partial class Executor
                 rows.AddRange(System.Text.RegularExpressions.Regex
                     .Split(Convert.ToString(args[0], CultureInfo.InvariantCulture)!, Convert.ToString(args.ElementAtOrDefault(1), CultureInfo.InvariantCulture) ?? @"\s+", System.Text.RegularExpressions.RegexOptions.None, TimeSpan.FromSeconds(2))
                     .Select(part => new object?[] { part }));
+                break;
+
+            case "REGEXP_MATCHES":
+                rows.AddRange(BuiltinFunctions.RegexpMatches(args).Select(v => new object?[] { v }));
+                break;
+
+            case "JSONB_PATH_QUERY":
+                rows.AddRange(BuiltinFunctions.JsonPathAll(args[0], Convert.ToString(args[1], CultureInfo.InvariantCulture)!)
+                    .Select(n => new object?[] { n?.ToJsonString() ?? "null" }));
                 break;
 
             case "UNNEST":
@@ -329,10 +351,14 @@ internal sealed partial class Executor
         return new QueryResult(["JSON_F52E2B61-18A1-11d1-B105-00805F49916B"], result.Rows.Count == 0 ? [] : [[json]], 0);
     }
 
-    /// <summary>One row per table the statement reads: SEARCH with the index when an equality lookup applies, else SCAN.</summary>
+    /// <summary>
+    /// How the engine reads each table of the statement: SEARCH through the index or primary key when an equality lookup
+    /// applies, else SCAN. Joins are nested loops. There are no costs or row estimates, because the engine has none.
+    /// </summary>
     private QueryResult Explain(ExplainStmt statement)
     {
         var steps = new List<object?[]>();
+        var depth = 0;
         void Add(string detail) => steps.Add([(long)(steps.Count + 2), 0L, 0L, detail]);
         void Read(FromSource source, Expr? where)
         {
@@ -342,11 +368,42 @@ internal sealed partial class Executor
             }
             else if (source.Table is { } name && _catalog.Find(name) is { } table)
             {
-                Add(where is not null && IndexedRowIds(table, where, source.Alias) is not null ? $"SEARCH {name} USING INDEX" : $"SCAN {name}");
+                // A role that may not read every column is never given an index lookup.
+                var masked = ReadScope(table.Def, RowEvaluator.ScopeOf(table.Def, source.Alias)).Columns.Any(c => c.Denied);
+                Add(!masked && IndexLookup(table, where, source.Alias) is { } lookup
+                    ? $"SEARCH {name} USING {(lookup.Name == TableData.PrimaryKeyMap ? "PRIMARY KEY" : "INDEX " + lookup.Name)}"
+                        + $" ({string.Join(" AND ", lookup.Columns.Select(c => c + "=?"))})"
+                    : $"SCAN {name}");
+            }
+            else if (source.Table is { } view && _catalog.FindObject("view:" + view) is ViewDef definition && depth < MaxViewDepth)
+            {
+                depth++;
+                Walk(definition.Query);
+                depth--;
             }
             else
             {
                 Add($"SCAN {source.Alias}");
+            }
+        }
+
+        void Joins(IReadOnlyList<JoinClause> joins)
+        {
+            foreach (var join in joins)
+            {
+                Add($"NESTED LOOP {join.Kind} JOIN");
+                Read(join.Source, null);
+            }
+        }
+
+        // The target of an UPDATE or DELETE: an index narrows it only without FROM or USING.
+        void Change(string name, string? alias, Expr? where, FromItems? others)
+        {
+            Read(new FromSource(name, null, alias ?? name), others is null ? where : null);
+            if (others is not null)
+            {
+                Read(others.First, null);
+                Joins(others.Joins);
             }
         }
 
@@ -360,11 +417,7 @@ internal sealed partial class Executor
                         Read(select.From, select.Joins.Count == 0 ? select.Where : null);
                     }
 
-                    foreach (var join in select.Joins)
-                    {
-                        Read(join.Source, null);
-                    }
-
+                    Joins(select.Joins);
                     if (select.GroupBy.Count > 0)
                     {
                         Add("USE TEMP B-TREE FOR GROUP BY");
@@ -398,10 +451,10 @@ internal sealed partial class Executor
 
                     break;
                 case UpdateStmt update:
-                    Add($"SCAN {update.Table}");
+                    Change(update.Table, update.Alias, update.Where, update.From);
                     break;
                 case DeleteStmt delete:
-                    Add($"SCAN {delete.Table}");
+                    Change(delete.Table, delete.Alias, delete.Where, delete.Using);
                     break;
             }
         }
@@ -430,11 +483,16 @@ internal sealed partial class Executor
             "information_schema.views" => (["table_catalog", "table_schema", "table_name", "view_definition"],
                 views.Select(v => new object?[] { "main", "public", v.Name, v.Sql })),
             "pg_catalog.pg_tables" or "pg_tables" => (["schemaname", "tablename"], tables.Select(t => new object?[] { "public", t.Name })),
-            "sys.tables" => (["name", "object_id"], tables.Select((t, i) => new object?[] { t.Name, (long)(i + 1) })),
-            "sys.columns" => (["name", "object_id", "column_id"],
-                tables.SelectMany((t, i) => t.Columns.Select((c, j) => new object?[] { c.Name, (long)(i + 1), (long)(j + 1) }))),
+            "sys.tables" => (["name", "object_id", "type", "is_node", "is_edge"], tables.Select((t, i) => new object?[]
+            {
+                t.Name, (long)(i + 1), "U",
+                _catalog.FindObject("graphtable:" + t.Name) is GraphTableDef { Edge: false } ? 1L : 0L,
+                _catalog.FindObject("graphtable:" + t.Name) is GraphTableDef { Edge: true } ? 1L : 0L,
+            })),
+            "sys.columns" => (["name", "object_id", "column_id", "is_nullable", "is_identity"],
+                tables.SelectMany((t, i) => t.Columns.Select((c, j) => new object?[] { c.Name, (long)(i + 1), (long)(j + 1), c.NotNull ? 0L : 1L, c.Autoincrement ? 1L : 0L }))),
             "user_tables" => (["table_name"], tables.Select(t => new object?[] { t.Name })),
-            _ => null,
+            var other => ObjectView(other, tables, views),
         };
         if (view is not { } found)
         {

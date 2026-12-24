@@ -12,7 +12,7 @@ namespace TNagy.EntityFrameworkCore.RelationalInMemory.Engine.Sql;
 /// dialects share (such as <c>CEILING</c>) takes its common meaning; where two dialects differ, the dialect
 /// decides (for example, <c>GREATEST</c> ignores NULL in PostgreSQL and returns NULL in the others).
 /// </summary>
-internal static class ScalarFunctions
+internal static partial class ScalarFunctions
 {
     private const string TimestampFormat = "yyyy-MM-dd HH:mm:ss.fffffff";
     private const string DateFormat = "yyyy-MM-dd";
@@ -275,6 +275,20 @@ internal static class ScalarFunctions
                 return true;
 
             case "DATEADD":
+                Arity(name, args, 3, 3);
+                result = DateAdd(args);
+                return true;
+
+            case "DATEDIFF" when args.Length == 2 && HasMySqlDateFunctions(dialect):
+                result = DaysBetween(args[1], args[0]);
+                return true;
+
+            case "TIMESTAMPDIFF" when HasMySqlDateFunctions(dialect) || dialect == RelationalInMemoryCompatibility.Snowflake:
+                Arity(name, args, 3, 3);
+                result = TimestampDiff(args);
+                return true;
+
+            case "TIMESTAMPADD" when HasMySqlDateFunctions(dialect) || dialect == RelationalInMemoryCompatibility.Snowflake:
                 Arity(name, args, 3, 3);
                 result = DateAdd(args);
                 return true;
@@ -667,7 +681,9 @@ internal static class ScalarFunctions
                 return null;
             }
 
-            throw Invalid("division by zero");
+            var error = Invalid("division by zero");
+            error.Condition = "division_by_zero";
+            throw error;
         }
 
         return x is long lx && y is long ly ? (object)(lx % ly) : D(x) % D(y);
@@ -775,7 +791,7 @@ internal static class ScalarFunctions
     }
 
     /// <summary>The canonical name of a date part. SQL Server, PostgreSQL and MySQL abbreviations are all accepted.</summary>
-    private static string DatePart(object value)
+    internal static string DatePart(object value)
     {
         var name = S(value).Trim().ToLowerInvariant();
         return name switch
@@ -864,7 +880,7 @@ internal static class ScalarFunctions
 
     private static DateTime SundayOf(DateTime value) => value.Date.AddDays(-(int)value.DayOfWeek);
 
-    private static object DatePartOf(string part, DateTime value) => part switch
+    internal static object DatePartOf(string part, DateTime value) => part switch
     {
         "year" => (long)value.Year,
         "quarter" => (long)((value.Month - 1) / 3 + 1),

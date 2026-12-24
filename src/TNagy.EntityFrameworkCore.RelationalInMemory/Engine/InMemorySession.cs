@@ -6,7 +6,7 @@ namespace TNagy.EntityFrameworkCore.RelationalInMemory.Engine;
 /// <summary>
 /// One connection's view of a database: its transaction, savepoints and settings.
 /// </summary>
-internal sealed class InMemorySession : IDisposable
+internal sealed partial class InMemorySession : IDisposable
 {
     private readonly InMemoryDatabase _database;
     private readonly RelationalInMemoryCompatibility _compatibility;
@@ -19,30 +19,48 @@ internal sealed class InMemorySession : IDisposable
         ForeignKeys = foreignKeys;
         _compatibility = compatibility;
         _clock = clock;
+        _sqliteState.Database = database;
+        _sqliteState.InTransaction = () => InTransaction;
     }
 
     public bool ForeignKeys { get; set; }
 
     public bool InTransaction => _transaction is not null;
 
-    /// <summary>Parses and runs one statement with the given parameters (names without a prefix).</summary>
+    /// <summary>Parses and runs the statements of one command with the given parameters (names without a prefix).</summary>
     public QueryResult Execute(string sql, IReadOnlyDictionary<string, object?> parameters)
     {
         using var dialect = DialectScope.Enter(_compatibility, _clock);
+        _sqliteState.HasOpenTransaction = InTransaction;
+        _sqliteState.Isolation = _transaction?.Isolation ?? IsolationLevel.Unspecified;
+        QueryResult result;
         try
         {
-            return ExecuteStatement(sql, parameters);
+            result = ExecuteCommand(sql, parameters);
         }
         catch (RelationalInMemoryException exception)
         {
-            throw exception.InDialect(_compatibility);
+            _sqliteState.Signals.Clear();
+            var error = exception.InDialect(_compatibility);
+            _sqliteState.LastError = error.ErrorCode;
+            throw error;
         }
+        finally
+        {
+            SendMessages();
+        }
+
+        SendSignals();
+        return result;
     }
 
-    private QueryResult ExecuteStatement(string sql, IReadOnlyDictionary<string, object?> parameters)
+    private QueryResult ExecuteStatement(Statement statement, IReadOnlyDictionary<string, object?> parameters)
     {
-        var statement = Parser.ParseStatement(sql, _compatibility, name => ReadCatalog().FindObject("type:" + name) as UserTypeDef,
-            find: key => ReadCatalog().FindObject(key));
+        if (statement is ExecutePreparedStmt execute)
+        {
+            (statement, parameters) = Unprepare(execute, parameters);
+        }
+
         switch (statement)
         {
             case TransactionStmt transaction:
@@ -65,6 +83,16 @@ internal sealed class InMemorySession : IDisposable
 
                 return QueryResult.Empty();
 
+            // MySQL's foreign_key_checks is the session's foreign key switch.
+            case SetForeignKeyChecksStmt checks:
+                if (!IsSuperuser)
+                {
+                    throw new RelationalInMemoryException(RelationalInMemoryErrorCode.PermissionDenied, "Only the superuser may change foreign_key_checks.");
+                }
+
+                ForeignKeys = checks.Enabled && Dialect.EnforcesForeignKeys(_compatibility);
+                return QueryResult.Empty();
+
             case NoOpStmt:
                 return QueryResult.Empty();
 
@@ -79,8 +107,16 @@ internal sealed class InMemorySession : IDisposable
                 LockRows(locking);
                 return new Executor(WithTemps(ReadCatalog()), parameters, ForeignKeys) { ConnectionState = _sqliteState }.Run(statement);
 
+            // A variable lives only in the command, so setting one writes nothing and takes no lock.
+            case DeclareStmt or SetVariableStmt or AssignSelectStmt:
+                var assigned = new Executor(WithTemps(ReadCatalog()), parameters, ForeignKeys) { ConnectionState = _sqliteState }.Run(statement);
+                return new QueryResult(assigned.Columns, assigned.Rows, assigned.RowsAffected) { Outputs = new Dictionary<string, object?>(parameters, StringComparer.OrdinalIgnoreCase) };
+
             case QueryStmt or PragmaStmt:
                 return new Executor(WithTemps(ReadCatalog()), parameters, ForeignKeys) { ConnectionState = _sqliteState }.Run(statement);
+
+            case ICommandStmt or DeclareCursorStmt or CursorStmt or FetchStmt:
+                return new Executor(WithTemps(ReadCatalog()), parameters, ForeignKeys) { ConnectionState = _sqliteState, SessionCursors = true }.Run(statement);
 
             default:
                 return Write(statement, parameters);
@@ -108,21 +144,26 @@ internal sealed class InMemorySession : IDisposable
     /// FOR UPDATE and FOR SHARE. The engine has one writer lock per database rather than row locks, so a locking read takes that
     /// lock for the rest of its transaction, which blocks other writers as a row lock would for the rows it reads. Outside a
     /// transaction the lock would be released at once, so the read takes none. NOWAIT fails at once when another writer holds the
-    /// lock; SKIP LOCKED is not emulated.
+    /// lock. SKIP LOCKED is exact when no other writer holds the lock, since no row is locked then. While one does, the engine
+    /// does not know which rows it locked, so SKIP LOCKED is refused rather than answered wrongly.
     /// </summary>
     private void LockRows(string locking)
     {
+        var skipLocked = locking.EndsWith("SKIP LOCKED", StringComparison.Ordinal);
+        var lockedElsewhere = _transaction is not { HoldsLock: true } && _database.WriterLock.CurrentCount == 0;
+        if (skipLocked && lockedElsewhere)
+        {
+            throw new RelationalInMemoryException(
+                RelationalInMemoryErrorCode.NotSupported,
+                "SKIP LOCKED is not emulated while another writer holds the database lock: there are no row locks to skip.");
+        }
+
         if (_transaction is not { } transaction)
         {
             return;
         }
 
-        if (locking.EndsWith("SKIP LOCKED", StringComparison.Ordinal))
-        {
-            throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotSupported, "SKIP LOCKED is not emulated.");
-        }
-
-        if (locking.EndsWith("NOWAIT", StringComparison.Ordinal) && !transaction.HoldsLock && _database.WriterLock.CurrentCount == 0)
+        if (locking.EndsWith("NOWAIT", StringComparison.Ordinal) && lockedElsewhere)
         {
             throw new RelationalInMemoryException(
                 RelationalInMemoryErrorCode.LockTimeout,
@@ -216,27 +257,39 @@ internal sealed class InMemorySession : IDisposable
     public void Commit()
     {
         var transaction = RequireTransaction();
+        List<Signal> signals = [];
         try
         {
             if (transaction.Working is not null)
             {
+                var checker = new Executor(transaction.Working, new Dictionary<string, object?>(), true);
                 if (ForeignKeys)
                 {
-                    new Executor(transaction.Working, new Dictionary<string, object?>(), true).CheckDeferredForeignKeys();
+                    checker.CheckDeferredForeignKeys();
                 }
+
+                checker.CheckDeferredKeys();
 
                 _database.Publish(transaction.Base, transaction.Working);
                 EndTempsAtCommit();
             }
+
+            KeepCursors();
+            signals.AddRange(_pendingSignals);
         }
         catch (RelationalInMemoryException exception)
         {
+            transaction.Working?.Undo(0);
             throw exception.InDialect(_compatibility);
         }
         finally
         {
+            // A commit that fails sends none of them.
+            _pendingSignals.Clear();
             EndTransaction(transaction);
         }
+
+        Apply(signals);
     }
 
     public void Rollback()
@@ -244,6 +297,8 @@ internal sealed class InMemorySession : IDisposable
         if (_transaction is { } transaction)
         {
             _temps = _tempsAtBegin;
+            _pendingSignals.Clear();
+            transaction.Working?.Undo(0);
             EndTransaction(transaction);
         }
     }
@@ -260,6 +315,7 @@ internal sealed class InMemorySession : IDisposable
         var transaction = RequireTransaction();
         EnsureWriter(transaction);
         transaction.Savepoints.Add((name, transaction.Working!));
+        SaveSignals(transaction.Savepoints.Count);
         _tempSavepoints.RemoveRange(transaction.Savepoints.Count - 1, _tempSavepoints.Count - (transaction.Savepoints.Count - 1));
         _tempSavepoints.Add(_temps);
     }
@@ -268,7 +324,9 @@ internal sealed class InMemorySession : IDisposable
     {
         var transaction = RequireTransaction();
         var index = FindSavepoint(transaction, name);
+        transaction.Working!.Undo(transaction.Savepoints[index].State.UndoCount);
         transaction.Working = transaction.Savepoints[index].State;
+        RestoreSignals(index);
         _temps = _tempSavepoints[index];
         transaction.Savepoints.RemoveRange(index + 1, transaction.Savepoints.Count - index - 1);
         _database.ActiveWorking = transaction.Working;
@@ -288,7 +346,9 @@ internal sealed class InMemorySession : IDisposable
     public void Dispose()
     {
         Rollback();
+        _sqliteState.ReleaseNamedLocks();
         _temps = [];
+        _database.RemoveListener(this);
     }
 
     /// <summary>Whether a table exists. Reflects this session's transaction, if any.</summary>
@@ -309,7 +369,8 @@ internal sealed class InMemorySession : IDisposable
 
         foreach (var table in tables)
         {
-            foreach (var index in table.Def.Indexes)
+            // A deferrable unique constraint is part of CREATE TABLE.
+            foreach (var index in table.Def.Indexes.Where(i => i.Timing == KeyTiming.Immediate))
             {
                 objects.Add(new SchemaObject("index", index.Name, Ddl.CreateIndex(table.Def.Name, index, compatibility), table.Def.Name));
             }
@@ -328,6 +389,11 @@ internal sealed class InMemorySession : IDisposable
                     break;
                 case TriggerDef trigger:
                     objects.Add(new SchemaObject("trigger", trigger.Name, trigger.Sql));
+                    if (trigger.Disabled)
+                    {
+                        objects.Add(new SchemaObject("index", "disabled " + trigger.Name, $"ALTER TABLE {trigger.Table} DISABLE TRIGGER {trigger.Name}", trigger.Table) { Replay = true });
+                    }
+
                     break;
                 case FunctionDef function:
                     objects.Add(new SchemaObject("function", function.Name, function.Sql));
@@ -337,6 +403,9 @@ internal sealed class InMemorySession : IDisposable
                     break;
                 case MaterializedViewDef materialized:
                     objects.Add(new SchemaObject("materialized view", materialized.Name, materialized.Sql));
+                    break;
+                case ReadOnlyTableDef readOnly:
+                    objects.Add(new SchemaObject("index", "readonly_" + readOnly.Name, readOnly.Sql, readOnly.Name) { AfterRows = true });
                     break;
                 case AppendOnlyDef appendOnly:
                     objects.Add(new SchemaObject("index", "appendonly_" + appendOnly.Table, appendOnly.Sql, appendOnly.Table));
@@ -350,16 +419,30 @@ internal sealed class InMemorySession : IDisposable
                 case PropertyGraphDef graph:
                     objects.Add(new SchemaObject("property graph", graph.Name, graph.Sql));
                     break;
+                case ObjectTypeDef type:
+                    objects.Add(new SchemaObject("type", type.Name, type.Sql));
+                    break;
                 case RoleDef role:
                     objects.Add(new SchemaObject("type", "role " + role.Name,
                         $"CREATE ROLE \"{role.Name}\"{(role.Superuser ? " SUPERUSER" : "")}{(role.BypassRls ? " BYPASSRLS" : "")}") { Security = true });
                     break;
                 case PermissionDef grant:
-                    objects.Add(new SchemaObject("index", $"grant {grant.Object} {grant.Grantee}",
-                        $"GRANT {string.Join(", ", grant.Privileges)} ON {(grant.Object == PermissionDef.AllTables ? "*.*" : grant.Object)} TO \"{grant.Grantee}\"") { Security = true });
+                    objects.AddRange(GrantObjects(grant, compatibility));
+                    break;
+                case OwnerDef owner when !owner.Object.StartsWith("sequence::", StringComparison.Ordinal):
+                    objects.Add(new SchemaObject("index", "owner " + owner.Object, OwnerSql(catalog, owner)) { Security = true });
                     break;
                 case RowSecurityDef security:
-                    objects.Add(new SchemaObject("index", "rls " + security.Table, $"ALTER TABLE {security.Table} ENABLE ROW LEVEL SECURITY", security.Table) { Security = true });
+                    if (security.Enabled)
+                    {
+                        objects.Add(new SchemaObject("index", "rls " + security.Table, $"ALTER TABLE {security.Table} ENABLE ROW LEVEL SECURITY", security.Table) { Security = true });
+                    }
+
+                    if (security.Force)
+                    {
+                        objects.Add(new SchemaObject("index", "force rls " + security.Table, $"ALTER TABLE {security.Table} FORCE ROW LEVEL SECURITY", security.Table) { Security = true });
+                    }
+
                     break;
                 case SecurityPolicyDef security:
                     objects.Add(new SchemaObject("index", "securitypolicy " + security.Name, security.Sql) { Security = true });
@@ -369,6 +452,9 @@ internal sealed class InMemorySession : IDisposable
                     break;
                 case UserTypeDef type:
                     objects.Add(new SchemaObject("type", type.Name, type.Sql));
+                    break;
+                case ScriptedDef scripted when scripted.Sql.Length > 0:
+                    objects.Add(new SchemaObject("type", scripted.Key, scripted.Sql));
                     break;
             }
         }
@@ -383,6 +469,57 @@ internal sealed class InMemorySession : IDisposable
         }
 
         return objects;
+    }
+
+    /// <summary>The statements that make one grantee's privileges on one object. Sequences are not saved, so nor are their grants.</summary>
+    private static IEnumerable<SchemaObject> GrantObjects(PermissionDef grant, RelationalInMemoryCompatibility compatibility)
+    {
+        if (grant.Object.StartsWith("sequence::", StringComparison.Ordinal))
+        {
+            yield break;
+        }
+
+        var target = grant.Object == PermissionDef.AllTables ? "*.*"
+            : grant.Object == "routine::*" ? "ALL FUNCTIONS IN SCHEMA public"
+            : grant.Object.StartsWith("routine::", StringComparison.Ordinal) ? "FUNCTION " + grant.Object["routine::".Length..]
+            : grant.Object == "schema::" ? "SCHEMA public"
+            : grant.Object.StartsWith("schema::", StringComparison.Ordinal) ? "SCHEMA " + grant.Object["schema::".Length..]
+            : grant.Object;
+
+        string Written(string privilege) => privilege.IndexOf('(') is var open and > 0
+            ? $"{privilege[..open]} ({Dialect.Quote(compatibility, privilege[(open + 1)..^1])})"
+            : privilege;
+
+        var kinds = grant.Privileges
+            .GroupBy(p => p.StartsWith("DENY ", StringComparison.Ordinal) ? "DENY" : p.StartsWith("NOPUBLIC ", StringComparison.Ordinal) ? "REVOKE" : "GRANT");
+        foreach (var kind in kinds)
+        {
+            var privileges = string.Join(", ", kind.Select(p => Written(kind.Key == "GRANT" ? p : p[(p.IndexOf(' ') + 1)..])));
+            var suffix = kind.Key == "GRANT" ? "" : " " + kind.Key.ToLowerInvariant();
+            yield return new SchemaObject("index", $"grant {grant.Object} {grant.Grantee}{suffix}",
+                $"{kind.Key} {privileges} ON {target} {(kind.Key == "REVOKE" ? "FROM" : "TO")} \"{grant.Grantee}\"") { Security = true };
+        }
+    }
+
+    private static string OwnerSql(Catalog catalog, OwnerDef owner)
+    {
+        var name = owner.Object;
+        var kind = "TABLE";
+        if (name.StartsWith("schema::", StringComparison.Ordinal))
+        {
+            (kind, name) = ("SCHEMA", name.Length == "schema::".Length ? "public" : name["schema::".Length..]);
+        }
+        else if (name.StartsWith("routine::", StringComparison.Ordinal))
+        {
+            name = name["routine::".Length..];
+            kind = catalog.FindObject("procedure:" + name) is null ? "FUNCTION" : "PROCEDURE";
+        }
+        else if (catalog.FindObject("view:" + name) is not null)
+        {
+            kind = "VIEW";
+        }
+
+        return $"ALTER {kind} {name} OWNER TO \"{owner.Owner}\"";
     }
 
     /// <summary>The AUTOINCREMENT counters of the tables that have one. Reflects this session's transaction, if any.</summary>
@@ -414,7 +551,10 @@ internal sealed class InMemorySession : IDisposable
     internal bool IsSuperuser => _sqliteState.Role is not { } name || ReadCatalog().FindObject("role:" + name) is RoleDef { Superuser: true };
 
     /// <summary>True when a package declares variables, which a backup does not save.</summary>
-    internal bool HasPackageVariables() => ReadCatalog().Objects.OfType<PackageDef>().Any();
+    internal bool HasPackageVariables() => ReadCatalog().Objects.Any(o => o is PackageDef { Variables.Count: > 0 } or PackageDef { NeedsContext: true } or PackageSpecDef);
+
+    /// <summary>True when the database has objects that no CREATE statement in a backup would bring back.</summary>
+    internal bool HasUnscriptableObjects() => ReadCatalog().Objects.OfType<ScriptedDef>().Any(d => d.Sql.Length == 0 && d is not IndexKindDef);
 
     /// <summary>True when the database has a system-versioned table, whose history a backup does not yet save.</summary>
     internal bool HasSystemVersionedTables() => ReadCatalog().Tables.Any(t => t.Def.Versioning is not null);
@@ -451,7 +591,7 @@ internal sealed class InMemorySession : IDisposable
     }
 
     /// <summary>One table or index of the schema, with the DDL that creates it.</summary>
-    internal sealed record SchemaObject(string Type, string Name, string Sql, string? Table = null, bool Security = false);
+    internal sealed record SchemaObject(string Type, string Name, string Sql, string? Table = null, bool Security = false, bool Replay = false, bool AfterRows = false);
 
     private QueryResult RunTransactionStatement(TransactionStmt statement)
     {
@@ -492,7 +632,15 @@ internal sealed class InMemorySession : IDisposable
         {
             EnsureWriter(transaction);
             var working = WithTemps(transaction.Working!.Clone());
-            var result = new Executor(working, parameters, ForeignKeys) { ConnectionState = _sqliteState, DeferForeignKeys = true }.Run(statement);
+            var executor = new Executor(working, parameters, ForeignKeys)
+            {
+                ConnectionState = _sqliteState,
+                KeepTableVariables = _keepTableVariables,
+                DeferForeignKeys = !transaction.ImmediateForeignKeys,
+                SessionCursors = Dialect.IsSqlServerFamily(_compatibility),
+            };
+            var result = executor.Run(statement);
+            _returned = executor.RanReturn;
             RecordChanges(statement, result);
             KeepTemps(working, transaction.Working!);
             transaction.Working = working;
@@ -506,7 +654,14 @@ internal sealed class InMemorySession : IDisposable
         {
             var baseCatalog = _database.Committed;
             var working = WithTemps(baseCatalog.Clone());
-            var result = new Executor(working, parameters, ForeignKeys) { ConnectionState = _sqliteState }.Run(statement);
+            var executor = new Executor(working, parameters, ForeignKeys)
+            {
+                ConnectionState = _sqliteState,
+                KeepTableVariables = _keepTableVariables,
+                SessionCursors = Dialect.IsSqlServerFamily(_compatibility),
+            };
+            var result = executor.Run(statement);
+            _returned = executor.RanReturn;
             RecordChanges(statement, result);
             KeepTemps(working, baseCatalog);
             // Outside a transaction every statement commits by itself.
@@ -580,6 +735,8 @@ internal sealed class InMemorySession : IDisposable
     private void EndTransaction(Transaction transaction)
     {
         _sqliteState.EndTransaction();
+        EndCursors();
+        _signalSavepoints.Clear();
         if (transaction.HoldsLock)
         {
             _database.ActiveWorking = null;
@@ -667,6 +824,9 @@ internal sealed class InMemorySession : IDisposable
         }
 
         public long Id { get; }
+
+        /// <summary>True for the transaction around a PostgreSQL batch, whose statements check foreign keys as they run.</summary>
+        public bool ImmediateForeignKeys { get; set; }
 
         public DateTimeOffset StartedAt { get; }
 

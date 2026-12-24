@@ -10,6 +10,9 @@ internal sealed partial class Executor
     /// <summary>BREAK, CONTINUE or RETURN, until the loop or procedure it leaves has seen it.</summary>
     private string? _flow;
 
+    /// <summary>True when the statement ran RETURN, which ends a batch.</summary>
+    public bool RanReturn => _flow == "RETURN";
+
     /// <summary>The row a BEFORE trigger may change with SET NEW.column.</summary>
     private (TableDef Def, object?[] Row)? _triggerRow;
 
@@ -113,6 +116,7 @@ internal sealed partial class Executor
     private QueryResult Try(TryStmt s)
     {
         var before = _catalog.Snapshot();
+        var signals = ConnectionState?.Signals.Count ?? 0;
         try
         {
             return RunBlock(s.Try);
@@ -121,29 +125,29 @@ internal sealed partial class Executor
         {
             var handler = s.Handlers is null
                 ? s.Catch
-                : s.Handlers.FirstOrDefault(h => h.Conditions.Any(c => Matches(c, exception.Code))).Body;
+                : s.Handlers.FirstOrDefault(h => h.Conditions.Any(c => Matches(c, exception))).Body;
             if (handler is null)
             {
                 throw;
             }
 
             _catalog.Restore(before);
+            // The failed block's NOTIFY and LISTEN go with its writes.
+            ConnectionState?.Signals.RemoveRange(signals, ConnectionState.Signals.Count - signals);
             Assign("error_message", exception.Message);
             Assign("sqlerrm", exception.Message);
-            return RunBlock(handler);
+            var outer = _handling;
+            _handling = exception;
+            try
+            {
+                return RunBlock(handler);
+            }
+            finally
+            {
+                _handling = outer;
+            }
         }
     }
-
-    private static bool Matches(string condition, RelationalInMemoryErrorCode code) => condition.ToUpperInvariant() switch
-    {
-        "OTHERS" or "SQLEXCEPTION" => true,
-        "UNIQUE_VIOLATION" or "DUP_VAL_ON_INDEX" => code is RelationalInMemoryErrorCode.UniqueViolation or RelationalInMemoryErrorCode.PrimaryKeyViolation,
-        "FOREIGN_KEY_VIOLATION" => code == RelationalInMemoryErrorCode.ForeignKeyViolation,
-        "CHECK_VIOLATION" => code == RelationalInMemoryErrorCode.CheckViolation,
-        "NOT_NULL_VIOLATION" => code == RelationalInMemoryErrorCode.NotNullViolation,
-        "NO_DATA_FOUND" => code == RelationalInMemoryErrorCode.NotFound,
-        _ => throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotSupported, $"Exception condition {condition} is not supported."),
-    };
 
     private List<long> Limited(TableData table, List<long> rowIds, RowLimit? limit, string? alias)
     {
@@ -152,7 +156,7 @@ internal sealed partial class Executor
             return rowIds;
         }
 
-        var scope = RowEvaluator.RowIdScope(table.Def, alias);
+        var scope = ReadScope(table.Def, RowEvaluator.RowIdScope(table.Def, alias));
         var keyed = rowIds.Select(id =>
         {
             var context = new EvalContext(scope, RowEvaluator.WithRowId(table.Def, table.Rows[id], id), _parameters, this);
@@ -262,19 +266,15 @@ internal sealed partial class Executor
         return QueryResult.Empty();
     }
 
-    private QueryResult Raise(RaiseStmt s) => throw new RelationalInMemoryException(
-        RelationalInMemoryErrorCode.InvalidValue,
-        s.Message is null ? "The statement raised an error." : Convert.ToString(Value(s.Message), System.Globalization.CultureInfo.InvariantCulture)!);
-
     // ---- statement-level and INSTEAD OF triggers ----
 
     private IEnumerable<TriggerDef> TriggersOn(string table) =>
         _catalog.Objects.OfType<TriggerDef>().Where(t => t.Table.Equals(table, StringComparison.OrdinalIgnoreCase));
 
     private bool InsteadOf(string table, string @event) =>
-        _catalog.FindObject("view:" + table) is ViewDef && TriggersOn(table).Any(t => t.Instead && t.Events.Contains(@event));
+        _catalog.FindObject("view:" + table) is ViewDef && TriggersOn(table).Any(t => !t.Disabled && t.Instead && t.Events.Contains(@event));
 
-    private bool NeedsCapture(string table) => _capture is null && TriggersOn(table).Any(t => t.PerStatement && !t.Instead);
+    private bool NeedsCapture(string table) => _capture is null && TriggersOn(table).Any(t => !t.Disabled && t.PerStatement && !t.Instead);
 
     private QueryResult WithStatementTriggers(string name, string[] events, Func<QueryResult> write)
     {
@@ -290,7 +290,7 @@ internal sealed partial class Executor
         }
 
         var def = _catalog.Get(name).Def;
-        foreach (var trigger in TriggersOn(name).Where(t => t.PerStatement && !t.Instead).ToList())
+        foreach (var trigger in TriggersOn(name).Where(t => !t.Disabled && t.PerStatement && !t.Instead).ToList())
         {
             var fired = trigger.Events.Where(e => events.Contains(e) || capture.Changes.Any(c => c.Event == e)).ToList();
             if (fired.Count == 0)
@@ -327,6 +327,7 @@ internal sealed partial class Executor
                 NestingDepth = NestingDepth + 1,
                 ConnectionState = ConnectionState,
                 _readsTransitionTables = true,
+                _suppressedInstead = _suppressedInstead,
             };
             foreach (var body in trigger.Body)
             {
@@ -370,7 +371,7 @@ internal sealed partial class Executor
 
     private void FireInstead(TableDef view, string @event, List<(object?[]? Old, object?[]? New)> changes)
     {
-        foreach (var trigger in TriggersOn(view.Name).Where(t => t.Instead && t.Events.Contains(@event)).ToList())
+        foreach (var trigger in TriggersOn(view.Name).Where(t => !t.Disabled && t.Instead && t.Events.Contains(@event)).ToList())
         {
             if (trigger.PerStatement)
             {

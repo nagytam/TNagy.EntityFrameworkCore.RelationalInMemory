@@ -8,7 +8,7 @@ using TNagy.EntityFrameworkCore.RelationalInMemory.Engine;
 namespace TNagy.EntityFrameworkCore.RelationalInMemory.Data;
 
 /// <summary>A command that runs SQL on a RelationalInMemory connection.</summary>
-public sealed class RelationalInMemoryCommand : DbCommand
+public sealed partial class RelationalInMemoryCommand : DbCommand
 {
     private readonly RelationalInMemoryParameterCollection _parameters = new();
     private RelationalInMemoryConnection? _connection;
@@ -165,7 +165,7 @@ public sealed class RelationalInMemoryCommand : DbCommand
     {
         if (start is { } timestamp && _connection?.StatementCheck is { } check)
         {
-            check.Complete(CommandText, Math.Max((long)result.Rows.Count, result.RowsAffected), timestamp);
+            check.Complete(CommandText, Math.Max(result.TotalRows, result.RowsAffected), timestamp);
         }
 
         return result;
@@ -210,7 +210,7 @@ public sealed class RelationalInMemoryCommand : DbCommand
         if (_connection?.Meter is { } meter)
         {
             var sent = Encoding.UTF8.GetByteCount(CommandText) + _parameters.Cast<DbParameter>().Sum(p => TransferMeter.SizeOf(p.Value));
-            var received = result is null ? 0 : TransferMeter.SizeOfRows(result.Rows);
+            var received = result is null ? 0 : TransferMeter.SizeOfRows(result.Rows) + (result.Following?.Sum(r => TransferMeter.SizeOfRows(r.Rows)) ?? 0);
             meter.Add(sent, received);
         }
 
@@ -220,7 +220,7 @@ public sealed class RelationalInMemoryCommand : DbCommand
         }
 
         var parameters = _parameters.Cast<DbParameter>().Select(p => new RecordedParameter(p.ParameterName, p.Value)).ToArray();
-        var rows = result is null ? 0 : Math.Max((long)result.Rows.Count, result.RowsAffected);
+        var rows = result is null ? 0 : Math.Max(result.TotalRows, result.RowsAffected);
         recorder.Add(new RecordedStatement(CommandText, parameters, _connection.Clock.GetUtcNow(), rows, error, duration));
     }
 
@@ -236,7 +236,7 @@ public sealed class RelationalInMemoryCommand : DbCommand
             return;
         }
 
-        var delay = simulation.DelayFor(CommandText);
+        var delay = simulation.DelayFor(ClassificationText());
         if (CommandTimeout > 0 && delay > TimeSpan.FromSeconds(CommandTimeout))
         {
             BusyDatabaseSimulation.Pause(TimeSpan.FromSeconds(CommandTimeout));
@@ -254,7 +254,7 @@ public sealed class RelationalInMemoryCommand : DbCommand
             return Task.CompletedTask;
         }
 
-        var delay = simulation.DelayFor(CommandText);
+        var delay = simulation.DelayFor(ClassificationText());
         if (CommandTimeout > 0 && delay > TimeSpan.FromSeconds(CommandTimeout))
         {
             return TimeOutAsync(TimeSpan.FromSeconds(CommandTimeout), cancellationToken);
@@ -290,18 +290,18 @@ public sealed class RelationalInMemoryCommand : DbCommand
 
         // A write outside a transaction commits by itself. A commit that fails leaves the statement without effect, so the
         // commit fault is raised before the statement runs.
-        if (!connection.Session.InTransaction && !BusyDatabaseSimulation.IsReadStatement(CommandText)
+        if (!connection.Session.InTransaction && !BusyDatabaseSimulation.IsReadStatement(ClassificationText())
             && connection.Fault(null) is { } commitFault)
         {
             throw commitFault;
         }
 
-        if (connection.ReadOnly?.CheckWrite(CommandText, connection.Compatibility) is { } readOnlyError)
+        if (connection.ReadOnly?.CheckWrite(ClassificationText(), connection.Compatibility) is { } readOnlyError)
         {
             throw readOnlyError;
         }
 
-        if (connection.DiskFull?.CheckWrite(CommandText, connection.Compatibility) is { } diskError)
+        if (connection.DiskFull?.CheckWrite(ClassificationText(), connection.Compatibility) is { } diskError)
         {
             throw diskError;
         }
@@ -312,6 +312,7 @@ public sealed class RelationalInMemoryCommand : DbCommand
             parameters[ParameterKey(parameter.ParameterName)] = ToEngineValue(parameter.Value);
         }
 
+        connection.Session.CommandTimeout = CommandTimeout;
         var result = connection.Session.Execute(CommandText, parameters);
         if (result.Outputs is { } outputs)
         {

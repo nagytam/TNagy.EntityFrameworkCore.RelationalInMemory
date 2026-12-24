@@ -58,6 +58,12 @@ internal sealed record ColumnDef(
     string StoreType = "",
     int? MaxLength = null)
 {
+    /// <summary>The domain the column was declared with, which ALTER DOMAIN changes it through.</summary>
+    internal string? Domain { get; init; }
+
+    /// <summary>True when the column itself says NOT NULL, not only its domain.</summary>
+    internal bool DeclaredNotNull { get; init; }
+
     /// <summary>
     /// The value an INSERT gives the column when it does not list it: a database default, applied when the statement
     /// omits the column (for example when the value is the CLR default and EF leaves it out). Null when there is none.
@@ -90,13 +96,26 @@ internal sealed record ColumnDef(
     /// ROW END. Null for every other column. The engine sets these values on each write.
     /// </summary>
     internal string? RowPeriod { get; init; }
+
+    /// <summary>The name of the default constraint (SQL Server's CONSTRAINT name DEFAULT), or null.</summary>
+    internal string? DefaultName { get; init; }
 }
 
 /// <summary>
 /// A user-defined type: an enum (its labels) or a domain (a base type with a default, NOT NULL and a check on VALUE). A
 /// column of the type takes the base type and these rules when its table is created.
 /// </summary>
-internal sealed record UserTypeDef(string Name, string BaseType, bool NotNull, string? CheckSql, string? DefaultSql, string Sql, long Ordinal = 0);
+internal sealed record UserTypeDef(string Name, string BaseType, bool NotNull, string? CheckSql, string? DefaultSql, string Sql, long Ordinal = 0)
+{
+    /// <summary>The attributes of a composite type; null for an enum or a domain.</summary>
+    public IReadOnlyList<(string Name, string Type)>? Attributes { get; init; }
+
+    /// <summary>True for a domain; false for an enum or a composite type.</summary>
+    public bool IsDomain { get; init; }
+
+    /// <summary>The named checks of a domain; <see cref="CheckSql"/> joins them.</summary>
+    public IReadOnlyList<(string Name, string Sql)>? Constraints { get; init; }
+}
 
 /// <summary>A role or user; there is no difference between them.</summary>
 internal sealed record RoleDef(string Name, bool Superuser, bool BypassRls, IReadOnlyList<string> MemberOf, long Ordinal = 0);
@@ -135,10 +154,38 @@ internal sealed record SecurityPolicyDef(string Name, IReadOnlyList<SecurityPred
 }
 
 /// <summary>Marks a table with row level security enabled.</summary>
-internal sealed record RowSecurityDef(string Table, long Ordinal = 0);
+internal sealed record RowSecurityDef(string Table, long Ordinal = 0)
+{
+    /// <summary>FORCE ROW LEVEL SECURITY: the policies apply to the table's owner too.</summary>
+    public bool Force { get; init; }
+
+    /// <summary>False when only FORCE was given: row level security itself is off.</summary>
+    public bool Enabled { get; init; } = true;
+}
+
+/// <summary>The role that owns a table, view, routine, sequence or schema. Without one the superuser owns it.</summary>
+internal sealed record OwnerDef(string Object, string Owner, long Ordinal = 0);
 
 /// <summary>A package's variables. Their values belong to a connection, as they belong to a session in Oracle.</summary>
-internal sealed record PackageDef(string Name, IReadOnlyList<(string Name, Sql.Expr? Default)> Variables, long Ordinal = 0);
+internal sealed record PackageDef(string Name, IReadOnlyList<(string Name, Sql.Expr? Default)> Variables, long Ordinal = 0)
+{
+    public Sql.PackageSymbols? Symbols { get; init; }
+
+    /// <summary>The names of its procedures and functions, which call each other without the package name.</summary>
+    public IReadOnlyList<string> Members { get; init; } = [];
+
+    /// <summary>The initialisation block, which runs when a connection first uses the package.</summary>
+    public IReadOnlyList<Sql.Statement> Init { get; init; } = [];
+
+    /// <summary>True when the members' SQL text means something only with the package, so a backup cannot keep it.</summary>
+    public bool NeedsContext { get; init; }
+}
+
+/// <summary>What a package specification declares for its body.</summary>
+internal sealed record PackageSpecDef(string Name, Sql.PackageSymbols Symbols);
+
+/// <summary>An Oracle object type. It types PL/SQL variables; columns of it are not supported.</summary>
+internal sealed record ObjectTypeDef(string Name, IReadOnlyList<Sql.PlField> Fields, string Sql);
 
 /// <summary>The columns of an FTS5 virtual table, which is stored as an ordinary table.</summary>
 internal sealed record FtsDef(string Table, IReadOnlyList<string> Columns, string Sql, long Ordinal = 0);
@@ -182,7 +229,11 @@ internal sealed record ExclusionDef(
 internal sealed record TempDef(string Name, string OnCommit, long Ordinal = 0);
 
 /// <summary>A view: a named query. <see cref="Sql"/> is the CREATE statement as written, kept for the DDL of a backup.</summary>
-internal sealed record ViewDef(string Name, string[]? Columns, QueryStmt Query, string Sql, long Ordinal);
+internal sealed record ViewDef(string Name, string[]? Columns, QueryStmt Query, string Sql, long Ordinal)
+{
+    /// <summary>"LOCAL" or "CASCADED" for WITH CHECK OPTION; null without it.</summary>
+    public string? CheckOption { get; init; }
+}
 
 /// <summary>A stored procedure parameter. <see cref="Default"/> is used when a call leaves the parameter out.</summary>
 internal sealed record ProcedureParam(string Name, string Type, Expr? Default, bool Output = false);
@@ -207,6 +258,9 @@ internal sealed record TriggerDef(
 {
     /// <summary>An INSTEAD OF trigger, which replaces the write.</summary>
     public bool Instead { get; init; }
+
+    /// <summary>DISABLE TRIGGER: the trigger does not fire.</summary>
+    public bool Disabled { get; init; }
 
     /// <summary>Fires once per statement, reading the changed rows from the inserted and deleted tables.</summary>
     public bool PerStatement { get; init; }
@@ -234,6 +288,18 @@ internal sealed record ForeignKeyDef(
     /// <summary>DEFERRABLE INITIALLY DEFERRED: inside a transaction, the key is checked at commit.</summary>
     internal bool Deferred { get; init; }
 
+    /// <summary>NOCHECK CONSTRAINT or DISABLE CONSTRAINT: the key is neither checked nor acted on.</summary>
+    internal bool Disabled { get; init; }
+
+    /// <summary>NOT VALID or WITH NOCHECK: the existing rows were never checked. New writes are.</summary>
+    internal bool NotValidated { get; init; }
+
+    /// <summary>DISABLE TRIGGER ALL on the referencing table: its writes are not checked.</summary>
+    internal bool ChildUnchecked { get; init; }
+
+    /// <summary>DISABLE TRIGGER ALL on the referenced table: changes there are not checked or cascaded.</summary>
+    internal bool ParentUnchecked { get; init; }
+
     /// <summary>The position in the table of the i-th referencing column.</summary>
     internal int ColumnPosition(TableDef table, int i) => table.ColumnIndex(Columns[i]);
 }
@@ -243,6 +309,13 @@ internal sealed record CheckDef(string Name, string Sql)
 {
     /// <summary>The parsed expression. Set by the parser.</summary>
     internal Expr? Expression { get; init; }
+
+    internal bool Disabled { get; init; }
+
+    internal bool NotValidated { get; init; }
+
+    /// <summary>The column this check came to with its domain; null for any other check.</summary>
+    internal string? DomainColumn { get; init; }
 }
 
 /// <summary>
@@ -254,6 +327,9 @@ internal sealed record IndexDef(string Name, string[] Columns, bool Unique, stri
     /// <summary>The parsed filter. Set by the parser when <see cref="FilterSql"/> is not null.</summary>
     internal Expr? Filter { get; init; }
 
+    /// <summary>When a unique constraint is checked; see <see cref="KeyTiming"/>.</summary>
+    internal KeyTiming Timing { get; init; }
+
     /// <summary>Non-key columns from an INCLUDE clause. They are stored and checked for existence, but do not order or constrain the index.</summary>
     internal string[]? IncludeColumns { get; init; }
 
@@ -262,6 +338,14 @@ internal sealed record IndexDef(string Name, string[] Columns, bool Unique, stri
 
     /// <summary>Every column the index refers to: its key columns, then its INCLUDE columns.</summary>
     internal IEnumerable<string> ReferencedColumns => IncludeColumns is null ? Columns : Columns.Concat(IncludeColumns);
+}
+
+/// <summary>When a primary or unique key is checked: per row, at the end of the statement, or at commit.</summary>
+internal enum KeyTiming
+{
+    Immediate,
+    DeferrableImmediate,
+    DeferrableDeferred,
 }
 
 /// <summary>The definition of a table.</summary>
@@ -299,6 +383,9 @@ internal sealed class TableDef
 
     /// <summary>The system-versioning settings, or null for an ordinary table.</summary>
     public SystemVersioning? Versioning { get; init; }
+
+    /// <summary>When the primary key is checked; see <see cref="KeyTiming"/>.</summary>
+    public KeyTiming PrimaryKeyTiming { get; init; }
 
     public int ColumnIndex(string name)
     {

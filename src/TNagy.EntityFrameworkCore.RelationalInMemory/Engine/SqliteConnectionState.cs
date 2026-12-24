@@ -4,13 +4,19 @@ namespace TNagy.EntityFrameworkCore.RelationalInMemory.Engine;
 /// What SQLite keeps per connection for its change functions: the rows the last write changed, the rows changed since the
 /// connection opened, and the rowid of the last insert.
 /// </summary>
-internal sealed class SqliteConnectionState
+internal sealed partial class SqliteConnectionState
 {
     public long Changes { get; set; }
 
     public long TotalChanges { get; set; }
 
     public long LastInsertRowId { get; set; }
+
+    /// <summary>What MySQL's FOUND_ROWS() returns.</summary>
+    public long FoundRows { get; set; }
+
+    /// <summary>MySQL's user variables, which last as long as the connection.</summary>
+    public Dictionary<string, object?> UserVariables { get; } = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>The role statements run as; null is the superuser.</summary>
     public string? Role { get; set; }

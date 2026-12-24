@@ -27,6 +27,9 @@ internal sealed class TableData
     private ImmutableDictionary<string, ImmutableDictionary<object?[], long>> _keys;
     private ImmutableDictionary<string, ImmutableDictionary<object?[], ImmutableSortedSet<long>>> _lookups;
 
+    // The counters of the identity columns after the first, which has Sequence. PostgreSQL gives each its own.
+    private ImmutableDictionary<string, long> _sequences = ImmutableDictionary.Create<string, long>(StringComparer.OrdinalIgnoreCase);
+
     public TableData(TableDef def)
     {
         Def = def;
@@ -66,7 +69,7 @@ internal sealed class TableData
     /// A copy of this table that can be changed without affecting this one. Constant time: the copy shares the
     /// immutable versions of the rows and maps, and its own writes create new versions.
     /// </summary>
-    public TableData Clone() => new(Def, _rows, NextRowId, Sequence, _keys, _lookups);
+    public TableData Clone() => new(Def, _rows, NextRowId, Sequence, _keys, _lookups) { _sequences = _sequences };
 
     /// <summary>Adds a row. The values must already be coerced to the column types.</summary>
     /// <returns>The row id.</returns>
@@ -102,6 +105,7 @@ internal sealed class TableData
 
         if (restartIdentity)
         {
+            _sequences = _sequences.Clear();
             ReplaceSequence(0);
         }
     }
@@ -137,12 +141,14 @@ internal sealed class TableData
 
         copy.NextRowId = NextRowId;
         copy.Sequence = Sequence;
+        copy._sequences = _sequences;
         return copy;
     }
 
     /// <summary>Gives every NULL AUTOINCREMENT value the next id, and advances the counter past explicit ids.</summary>
     public void AssignSequence(object?[] row)
     {
+        var first = true;
         for (var i = 0; i < Def.Columns.Count; i++)
         {
             if (!Def.Columns[i].Autoincrement)
@@ -150,6 +156,13 @@ internal sealed class TableData
                 continue;
             }
 
+            if (!first)
+            {
+                AssignFurtherSequence(row, i);
+                continue;
+            }
+
+            first = false;
             if (row[i] is null)
             {
                 row[i] = ++Sequence;
@@ -159,6 +172,19 @@ internal sealed class TableData
                 Sequence = explicitId;
             }
         }
+    }
+
+    private void AssignFurtherSequence(object?[] row, int column)
+    {
+        var name = Def.Columns[column].Name;
+        if (!_sequences.TryGetValue(name, out var last))
+        {
+            // After a restore or a change of columns the counter continues from the rows.
+            last = _rows.Values.Select(r => r[column] as long? ?? 0).DefaultIfEmpty(0).Max();
+        }
+
+        row[column] ??= last + 1;
+        _sequences = _sequences.SetItem(name, row[column] is long value && value > last ? value : last);
     }
 
     /// <summary>Stores a row under an id, with its unique and lookup entries. Nothing is stored when an entry conflicts.</summary>
@@ -335,14 +361,15 @@ internal sealed class TableData
             yield break;
         }
 
-        if (Def.PrimaryKey is not null)
+        // A deferrable key is not enforced row by row: the executor checks it when the statement or transaction ends.
+        if (Def.PrimaryKey is not null && Def.PrimaryKeyTiming == KeyTiming.Immediate)
         {
             yield return (PrimaryKeyMap, Def.PrimaryKey, false);
         }
 
         foreach (var index in Def.Indexes)
         {
-            if (!index.Unique)
+            if (!index.Unique || index.Timing != KeyTiming.Immediate)
             {
                 continue;
             }
@@ -381,8 +408,17 @@ internal sealed class TableData
 
     /// <summary>True when the primary key or a unique index covers exactly these columns.</summary>
     internal bool HasUniqueKeyOn(IReadOnlyList<string> target) =>
-        (Def.PrimaryKey is not null && SameColumns(Def.PrimaryKey, target))
-        || Def.Indexes.Any(index => index.Unique && SameColumns(index.Columns, target));
+        (Def.PrimaryKey is not null && Def.PrimaryKeyTiming == KeyTiming.Immediate && SameColumns(Def.PrimaryKey, target))
+        || Def.Indexes.Any(index => index.Unique && index.Timing == KeyTiming.Immediate && SameColumns(index.Columns, target));
+
+    /// <summary>Fails when more than one row holds the unique key of <paramref name="row"/>. For the keys checked after the writes.</summary>
+    internal void CheckDuplicate(string lookup, string[] columns, object?[] row)
+    {
+        if (KeyOf(columns, row) is { } key && RowIdsWhere(lookup, key).Count > 1)
+        {
+            throw Violation(lookup, key);
+        }
+    }
 
     private static bool SameColumns(IReadOnlyCollection<string> columns, IReadOnlyCollection<string> other) =>
         columns.Count == other.Count

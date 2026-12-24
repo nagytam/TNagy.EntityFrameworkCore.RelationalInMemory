@@ -13,11 +13,14 @@ internal sealed class SequenceStore
 
         public long Increment { get; set; } = increment;
 
-        public long? Minimum { get; } = minimum;
+        public long? Minimum { get; set; } = minimum;
 
-        public long? Maximum { get; } = maximum;
+        public long? Maximum { get; set; } = maximum;
 
-        public bool Cycle { get; } = cycle;
+        public bool Cycle { get; set; } = cycle;
+
+        /// <summary>Where RESTART without a value begins.</summary>
+        public long Start { get; set; } = next;
 
         /// <summary>True when the last value was at a bound and the sequence does not cycle.</summary>
         public bool Exhausted { get; set; }
@@ -28,6 +31,17 @@ internal sealed class SequenceStore
 
     private readonly Dictionary<string, State> _sequences = new(StringComparer.OrdinalIgnoreCase);
     private readonly object _gate = new();
+
+    public IReadOnlyList<string> Names
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _sequences.Keys.Order(StringComparer.OrdinalIgnoreCase).ToList();
+            }
+        }
+    }
 
     public bool Contains(string name)
     {
@@ -111,6 +125,69 @@ internal sealed class SequenceStore
         }
     }
 
+    public void Rename(string name, string to)
+    {
+        lock (_gate)
+        {
+            var state = Find(name);
+            if (!_sequences.TryAdd(to, state))
+            {
+                throw new RelationalInMemoryException(RelationalInMemoryErrorCode.InvalidValue, $"Sequence {to} already exists.");
+            }
+
+            _sequences.Remove(name);
+        }
+    }
+
+    /// <summary>ALTER SEQUENCE: the bounds, the cycling and where a restart begins.</summary>
+    public void Configure(string name, Sql.SequenceOptions options, long? increment)
+    {
+        lock (_gate)
+        {
+            var state = Find(name);
+            var minimum = options.NoMinimum ? null : options.Minimum ?? state.Minimum;
+            var maximum = options.NoMaximum ? null : options.Maximum ?? state.Maximum;
+            var start = options.Start ?? state.Start;
+            if (minimum > maximum || (options.Start is not null && (start < minimum || start > maximum)))
+            {
+                throw new RelationalInMemoryException(RelationalInMemoryErrorCode.InvalidValue, $"MINVALUE, MAXVALUE and START of sequence {name} do not agree.");
+            }
+
+            if (increment == 0)
+            {
+                throw new RelationalInMemoryException(RelationalInMemoryErrorCode.InvalidValue, "INCREMENT BY must not be zero.");
+            }
+
+            state.Increment = increment ?? state.Increment;
+            state.Minimum = minimum;
+            state.Maximum = maximum;
+            state.Start = start;
+            state.Cycle = options.Cycle ?? state.Cycle;
+            if (options.RestartAtStart)
+            {
+                state.Next = start;
+                state.Exhausted = false;
+            }
+            else if (state.Exhausted)
+            {
+                // Next still holds the value handed out last: move past it if the new settings allow.
+                var value = state.Next;
+                var high = state.Maximum ?? long.MaxValue;
+                var low = state.Minimum ?? long.MinValue;
+                if (state.Increment > 0 ? value <= high - state.Increment : value >= low - state.Increment)
+                {
+                    state.Next = value + state.Increment;
+                    state.Exhausted = false;
+                }
+                else if (state.Cycle)
+                {
+                    state.Next = state.Increment > 0 ? state.Minimum ?? 1 : state.Maximum ?? -1;
+                    state.Exhausted = false;
+                }
+            }
+        }
+    }
+
     /// <summary>ALTER SEQUENCE: restarts or changes the step.</summary>
     public void Alter(string name, long? restart, long? increment)
     {
@@ -127,6 +204,26 @@ internal sealed class SequenceStore
             {
                 state.Next = value;
                 state.Exhausted = false;
+            }
+        }
+    }
+
+    /// <summary>SETVAL: with isCalled, NEXTVAL gives the value after this one; without it, this one.</summary>
+    public void SetValue(string name, long value, bool isCalled)
+    {
+        lock (_gate)
+        {
+            var state = Find(name);
+            if (value < (state.Minimum ?? long.MinValue) || value > (state.Maximum ?? long.MaxValue))
+            {
+                throw new RelationalInMemoryException(RelationalInMemoryErrorCode.InvalidValue, $"setval: value {value} is out of bounds for sequence {name}.");
+            }
+
+            state.Exhausted = false;
+            state.Next = value;
+            if (isCalled)
+            {
+                NextValue(name);
             }
         }
     }

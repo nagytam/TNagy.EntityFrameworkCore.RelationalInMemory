@@ -9,15 +9,18 @@ namespace TNagy.EntityFrameworkCore.RelationalInMemory.Engine;
 /// constraint. Changes that only alter the definition keep the rows as they are.
 /// </summary>
 /// <remarks>
-/// Not supported: a column that is part of a key, index or check constraint cannot be renamed or dropped while it is in use;
-/// renaming a table that a view mentions; identity columns added later, and dropping a primary key that a foreign key refers to.
+/// Not supported: dropping a column that something uses, where the dialect does not drop that with it; renaming a table that a
+/// view mentions, and dropping a primary key that a foreign key refers to.
 /// </remarks>
-internal sealed class AlterTableRunner
+internal sealed partial class AlterTableRunner
 {
     private static readonly IReadOnlyDictionary<string, object?> NoParameters = new Dictionary<string, object?>();
 
     private readonly Catalog _catalog;
     private readonly bool _foreignKeys;
+
+    private static bool SeveralIdentities =>
+        DialectScope.Current is RelationalInMemoryCompatibility.PostgreSql or RelationalInMemoryCompatibility.CockroachDb;
 
     public AlterTableRunner(Catalog catalog, bool foreignKeys)
     {
@@ -48,13 +51,22 @@ internal sealed class AlterTableRunner
                 case DropIndexAction drop: DropIndex(table, drop); break;
                 case RenameIndexAction rename: RenameIndex(table, rename); break;
                 case AddCheckAction check: AddCheck(table, check.Check); break;
-                case AddPrimaryKeyAction primaryKey: AddPrimaryKey(table, primaryKey.Columns); break;
+                case AddPrimaryKeyAction primaryKey: AddPrimaryKey(table, primaryKey.Columns, primaryKey.Timing); break;
                 case DropConstraintAction drop: DropConstraint(table, drop); break;
                 case DropPrimaryKeyAction: DropPrimaryKey(table); break;
                 case ColumnIdentityAction identity: SetColumnIdentity(table, identity); break;
                 case RestartIdentityAction restart: _catalog.GetForWrite(table).ReplaceSequence(restart.Next - 1); break;
                 case RenameConstraintAction rename: RenameConstraint(table, rename); break;
                 case NoChangeAction: break;
+                case ReadOnlyAction: break; // The executor records it.
+                case DropUniqueAction drop: DropUnique(table, drop); break;
+                case UsingIndexAction used: UseIndex(table, used); break;
+                case SetExpressionAction expression: SetExpression(table, expression); break;
+                case SwapAction swap: Swap(table, swap); break;
+                case SwitchAction switched: Switch(table, switched); break;
+                case OwnerAction: break; // The executor records the owner.
+                case ConstraintStateAction state: SetConstraintState(table, state); break;
+                case TriggerStateAction state: SetTriggerState(table, state); break;
                 default:
                     throw NotSupported("This ALTER TABLE action is not supported.");
             }
@@ -80,7 +92,7 @@ internal sealed class AlterTableRunner
 
         if (column.Autoincrement)
         {
-            if (def.Columns.Any(c => c.Autoincrement))
+            if (def.Columns.Any(c => c.Autoincrement) && !SeveralIdentities)
             {
                 throw NotSupported($"Table {table} already has an identity column.");
             }
@@ -88,7 +100,10 @@ internal sealed class AlterTableRunner
             // The existing rows are numbered in the order they were inserted.
             long next = 0;
             Install(Rebuild(current, Define(def, columns: def.Columns.Append(column with { NotNull = true }).ToList()), row => [.. row, ++next]));
-            _catalog.GetForWrite(table).SetSequence(next);
+            if (def.Columns.All(c => !c.Autoincrement))
+            {
+                _catalog.GetForWrite(table).SetSequence(next);
+            }
             return;
         }
 
@@ -137,6 +152,13 @@ internal sealed class AlterTableRunner
         }
 
         var name = def.Columns[index].Name;
+        if (action.Cascade || DropsDependents)
+        {
+            DropDependents(table, name, action.Cascade);
+            current = _catalog.Get(table);
+            def = current.Def;
+        }
+
         EnsureUnused(table, name);
         var columns = def.Columns.Where((_, i) => i != index).ToList();
         Install(Rebuild(current, Define(def, columns: columns), row => row.Where((_, i) => i != index).ToArray()));
@@ -158,15 +180,10 @@ internal sealed class AlterTableRunner
         }
 
         var from = def.Columns[index].Name;
-        if (def.Checks.Any(c => Mentions(c.Sql, from)) || def.Indexes.Any(i => i.FilterSql is not null && Mentions(i.FilterSql, from))
-            || def.Columns.Any(c => c.GeneratedSql is not null && Mentions(c.GeneratedSql, from)))
-        {
-            throw NotSupported($"Column {from} cannot be renamed: a check, filter or generated expression uses it.");
-        }
-
-        var columns = def.Columns.Select((c, i) => i == index ? c with { Name = action.To } : c).ToList();
+        var columns = def.Columns.Select((c, i) => RenameColumnIn(i == index ? c with { Name = action.To } : c, from, action.To)).ToList();
+        var checks = def.Checks.Select(c => RenameColumnIn(c, from, action.To)).ToList();
         var primaryKey = def.PrimaryKey is null ? null : Replace(def.PrimaryKey, from, action.To);
-        var indexes = def.Indexes.Select(i => i with
+        var indexes = def.Indexes.Select(i => RenameColumnIn(i, from, action.To) with
         {
             Columns = Replace(i.Columns, from, action.To),
             IncludeColumns = i.IncludeColumns is null ? null : Replace(i.IncludeColumns, from, action.To),
@@ -178,7 +195,7 @@ internal sealed class AlterTableRunner
                 ? Replace(fk.PrincipalColumns, from, action.To)
                 : fk.PrincipalColumns,
         }).ToList();
-        Install(current.WithDefinition(Define(def, columns: columns, primaryKey: primaryKey, foreignKeys: foreignKeys, indexes: indexes)));
+        Install(current.WithDefinition(Define(def, columns: columns, primaryKey: primaryKey, foreignKeys: foreignKeys, checks: checks, indexes: indexes)));
 
         // Foreign keys in other tables that refer to the renamed column.
         foreach (var other in OtherTablesReferencing(table))
@@ -199,7 +216,13 @@ internal sealed class AlterTableRunner
             throw NotNullViolation($"Column {action.Column} contains null values.");
         }
 
-        var columns = Replaced(current.Def, index, c => c with { NotNull = action.NotNull });
+        // A column that said NOT NULL itself keeps it when its domain stops requiring it.
+        if (action.FromDomain && !action.NotNull && current.Def.Columns[index].DeclaredNotNull)
+        {
+            return;
+        }
+
+        var columns = Replaced(current.Def, index, c => c with { NotNull = action.NotNull, DeclaredNotNull = action.FromDomain ? c.DeclaredNotNull : action.NotNull });
         Install(current.WithDefinition(Define(current.Def, columns: columns)));
     }
 
@@ -207,7 +230,7 @@ internal sealed class AlterTableRunner
     {
         var current = _catalog.Get(table);
         var index = ColumnIndexOrThrow(current.Def, action.Column);
-        var columns = Replaced(current.Def, index, c => c with { Default = action.Default, DefaultSql = action.DefaultSql });
+        var columns = Replaced(current.Def, index, c => c with { Default = action.Default, DefaultSql = action.DefaultSql, DefaultName = action.ConstraintName });
         Install(current.WithDefinition(Define(current.Def, columns: columns)));
     }
 
@@ -216,26 +239,42 @@ internal sealed class AlterTableRunner
         var current = _catalog.Get(table);
         var def = current.Def;
         var index = ColumnIndexOrThrow(def, action.Column);
+        if (def.Columns[index].Domain is not null)
+        {
+            // Another type leaves the domain, and its checks, behind.
+            RemoveDomainChecks(table, action.Column);
+            current = _catalog.Get(table);
+            def = current.Def;
+        }
+
         var affinity = StoreTypes.AffinityOf(action.TypeText);
         var maxLength = StoreTypes.MaxLengthOf(action.TypeText);
         var column = def.Columns[index] with
         {
             StoreType = action.TypeText,
+            Domain = null,
             Affinity = affinity,
             MaxLength = maxLength,
             NotNull = action.NotNull ?? def.Columns[index].NotNull,
         };
 
-        if (column.NotNull && current.Rows.Values.Any(r => r[index] is null))
+        if (column.NotNull && action.Using is null && current.Rows.Values.Any(r => r[index] is null))
         {
             throw NotNullViolation($"Column {action.Column} contains null values.");
         }
 
         var columns = Replaced(def, index, _ => column);
+        var scope = RowEvaluator.ScopeOf(def);
         Install(Rebuild(current, Define(def, columns: columns), row =>
         {
             var copy = (object?[])row.Clone();
-            copy[index] = SqlValue.Coerce(copy[index], affinity, column.Name, maxLength);
+            var value = action.Using is { } conversion ? Evaluator.Eval(conversion, new EvalContext(scope, row, NoParameters, runner: null)) : copy[index];
+            copy[index] = SqlValue.Coerce(value, affinity, column.Name, maxLength);
+            if (column.NotNull && copy[index] is null)
+            {
+                throw NotNullViolation($"Column {column.Name} contains null values.");
+            }
+
             return copy;
         }));
     }
@@ -258,7 +297,7 @@ internal sealed class AlterTableRunner
             return;
         }
 
-        if (action.Identity && def.Columns.Any(c => c.Autoincrement))
+        if (action.Identity && def.Columns.Any(c => c.Autoincrement) && !SeveralIdentities)
         {
             throw NotSupported($"Table {table} already has an identity column.");
         }
@@ -364,7 +403,7 @@ internal sealed class AlterTableRunner
         var childIndex = key.Columns.Select(def.ColumnIndex).ToArray();
         var parentIndex = principalColumns.Select(principal.Def.ColumnIndex).ToArray();
         var parentKeys = principal.Rows.Values.Select(r => parentIndex.Select(i => r[i]).ToArray()).ToList();
-        foreach (var row in current.Rows.Values)
+        foreach (var row in key.NotValidated || key.Disabled ? [] : current.Rows.Values)
         {
             var value = childIndex.Select(i => row[i]).ToArray();
             if (value.Any(v => v is null))
@@ -387,8 +426,18 @@ internal sealed class AlterTableRunner
     private void RenameIndex(string table, RenameIndexAction action)
     {
         var current = _catalog.Get(table);
-        var index = current.Def.Indexes.FirstOrDefault(i => Named(i.Name, action.From))
-            ?? throw NotFound($"No such index: {action.From}.");
+        var index = current.Def.Indexes.FirstOrDefault(i => Named(i.Name, action.From));
+        if (index is null && ExpressionIndexOf(table, action.From) is { } expression)
+        {
+            RenameExpressionIndex(expression, action.To);
+            return;
+        }
+
+        if (index is null)
+        {
+            throw NotFound($"No such index: {action.From}.");
+        }
+
         if (IndexNameTaken(action.To))
         {
             throw NotSupported($"Index {action.To} already exists.");
@@ -409,6 +458,7 @@ internal sealed class AlterTableRunner
         }
 
         Install(current.WithDefinition(Define(current.Def, indexes: current.Def.Indexes.Append(index).ToList())));
+        CheckUnique(_catalog.Get(table), index.Columns, index.Name, index.Timing);
     }
 
     /// <summary>Drops an index by name, unique or not. Unlike DROP CONSTRAINT, it does not need the index to be a constraint.</summary>
@@ -416,6 +466,12 @@ internal sealed class AlterTableRunner
     {
         var current = _catalog.Get(table);
         var index = current.Def.Indexes.FirstOrDefault(i => Named(i.Name, action.Name));
+        if (index is null && ExpressionIndexOf(table, action.Name) is { } expression)
+        {
+            _catalog.SetObject("exclusion:" + expression.Name, null);
+            return;
+        }
+
         if (index is null)
         {
             if (action.IfExists)
@@ -434,7 +490,9 @@ internal sealed class AlterTableRunner
         var current = _catalog.Get(table);
         var expression = check.Expression ?? throw NotSupported("The check constraint has no expression.");
         // Redshift and Snowflake declare a check constraint without enforcing it, so the existing rows are not tested.
-        IEnumerable<object?[]> rows = Dialect.EnforcesChecks(DialectScope.Current) ? current.Rows.Values : Array.Empty<object?[]>();
+        IEnumerable<object?[]> rows = Dialect.EnforcesChecks(DialectScope.Current) && !check.NotValidated && !check.Disabled
+            ? current.Rows.Values
+            : Array.Empty<object?[]>();
         foreach (var row in rows)
         {
             if (RowEvaluator.Predicate(expression, current.Def, row) == false)
@@ -448,7 +506,7 @@ internal sealed class AlterTableRunner
         Install(current.WithDefinition(Define(current.Def, checks: current.Def.Checks.Append(check).ToList())));
     }
 
-    private void AddPrimaryKey(string table, string[] columns)
+    private void AddPrimaryKey(string table, string[] columns, KeyTiming timing)
     {
         var current = _catalog.Get(table);
         var def = current.Def;
@@ -465,7 +523,9 @@ internal sealed class AlterTableRunner
         }
 
         var newColumns = def.Columns.Select((c, i) => positions.Contains(i) ? c with { NotNull = true } : c).ToList();
-        Install(current.WithDefinition(Define(def, columns: newColumns, primaryKey: columns)));
+        var keyed = Define(def, columns: newColumns, primaryKey: columns, primaryKeyTiming: timing);
+        Install(current.WithDefinition(keyed));
+        CheckUnique(_catalog.Get(table), columns, TableData.PrimaryKeyMap, timing);
     }
 
     private void DropConstraint(string table, DropConstraintAction action)
@@ -473,7 +533,13 @@ internal sealed class AlterTableRunner
         var current = _catalog.Get(table);
         var def = current.Def;
         TableDef? updated = null;
-        if (def.ForeignKeys.Any(fk => Named(fk.Name, action.Name)))
+        if (def.Columns.Any(c => Named(c.DefaultName, action.Name)))
+        {
+            updated = Define(def, columns: def.Columns.Select(c => Named(c.DefaultName, action.Name)
+                ? c with { Default = null, DefaultSql = null, DefaultName = null }
+                : c).ToList());
+        }
+        else if (def.ForeignKeys.Any(fk => Named(fk.Name, action.Name)))
         {
             updated = Define(def, foreignKeys: def.ForeignKeys.Where(fk => !Named(fk.Name, action.Name)).ToList());
         }
@@ -531,7 +597,8 @@ internal sealed class AlterTableRunner
     {
         var def = _catalog.Get(table).Def;
         var reason = (def.PrimaryKey?.Any(c => Same(c, column)) ?? false) ? "the primary key"
-            : def.ForeignKeys.Any(fk => fk.Columns.Any(c => Same(c, column))) ? "a foreign key"
+            : def.ForeignKeys.Any(fk => fk.Columns.Any(c => Same(c, column))
+                || (string.Equals(fk.PrincipalTable, table, StringComparison.OrdinalIgnoreCase) && fk.PrincipalColumns.Any(c => Same(c, column)))) ? "a foreign key"
             : def.Indexes.Any(i => i.ReferencedColumns.Any(c => Same(c, column)) || (i.FilterSql is not null && Mentions(i.FilterSql, column))) ? "an index"
             : def.Checks.Any(c => Mentions(c.Sql, column)) ? "a check constraint"
             : def.Columns.Any(c => c.GeneratedSql is not null && Mentions(c.GeneratedSql, column)) ? "a generated column"
@@ -580,7 +647,8 @@ internal sealed class AlterTableRunner
             .ToList();
 
     private bool IndexNameTaken(string name) =>
-        _catalog.Contains(name) || _catalog.Tables.Any(t => t.Def.Indexes.Any(i => Named(i.Name, name)));
+        _catalog.Contains(name) || _catalog.FindObject("exclusion:" + name) is not null
+        || _catalog.Tables.Any(t => t.Def.Indexes.Any(i => Named(i.Name, name)));
 
     /// <summary>A copy of the definition with the given parts replaced; the rest is kept.</summary>
     private static TableDef Define(
@@ -590,7 +658,8 @@ internal sealed class AlterTableRunner
         string[]? primaryKey = null,
         IReadOnlyList<ForeignKeyDef>? foreignKeys = null,
         IReadOnlyList<CheckDef>? checks = null,
-        IReadOnlyList<IndexDef>? indexes = null) =>
+        IReadOnlyList<IndexDef>? indexes = null,
+        KeyTiming? primaryKeyTiming = null) =>
         new TableDef(
             name ?? def.Name,
             columns ?? def.Columns,
@@ -600,6 +669,7 @@ internal sealed class AlterTableRunner
             indexes ?? def.Indexes)
         {
             Versioning = def.Versioning,
+            PrimaryKeyTiming = primaryKeyTiming ?? def.PrimaryKeyTiming,
         };
 
     private static List<ColumnDef> Replaced(TableDef def, int index, Func<ColumnDef, ColumnDef> change) =>

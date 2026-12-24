@@ -328,13 +328,15 @@ you deploy to. `PRAGMA foreign_keys` cannot change inside a transaction, as in S
 | Foreign keys | Single and composite keys, self-referencing keys, foreign keys to alternate keys, cascade, restrict, set-null and set-default actions on delete and update, deferrable keys checked at commit, `PRAGMA foreign_key_check` |
 | Indexes | Unique, non-unique, composite and filtered (partial) indexes. Unique and filtered unique indexes are enforced; all of them are stored and reported by `PRAGMA index_list` |
 | Other constraints | Unique alternate keys, check constraints, NOT NULL |
-| Schema changes | `ALTER TABLE` (add, drop and rename columns and tables; alter a column's type, nullability and default; add and drop foreign keys, unique and check constraints), and EF Core migrations through `Database.Migrate()` |
+| Schema changes | `ALTER TABLE` and `ALTER` of other objects (see [ALTER support](#alter-support)), and EF Core migrations through `Database.Migrate()` |
 | Transactions | Commit and rollback, atomic `SaveChanges`, savepoints, and the isolation levels `ReadUncommitted`, `ReadCommitted`, `Serializable` and `Snapshot` (see Limitations). `FOR UPDATE` and `FOR SHARE` (with `NOWAIT`) in a transaction take the writer lock |
-| Scalar functions | Math (`CEIL`, `FLOOR`, `POWER`, `SQRT`, `MOD`, `GREATEST`, `LEAST`, …), string (`CONCAT`, `CONCAT_WS`, `LPAD`, `RPAD`, `LEFT`, `RIGHT`, `CHARINDEX`, `SPLIT_PART`, …), date and time (`CURRENT_TIMESTAMP`, `DATEADD`, `DATEDIFF`, `DATEPART`, `EXTRACT`, `DATE_TRUNC`, `EOMONTH`, …), regular expressions (`REGEXP_LIKE`, `REGEXP_REPLACE`, `REGEXP_SUBSTR`, `REGEXP_INSTR`, `REGEXP_COUNT`) and SQL/JSON (`JSON_VALUE`, `JSON_QUERY`, `JSON_EXISTS`, `JSON_OBJECT`, `JSON_ARRAY`) |
+| Scalar functions | Math (`CEIL`, `FLOOR`, `POWER`, `SQRT`, `MOD`, `GREATEST`, `LEAST`, …), string (`CONCAT`, `CONCAT_WS`, `LPAD`, `RPAD`, `LEFT`, `RIGHT`, `CHARINDEX`, `SPLIT_PART`, …), date and time (`CURRENT_TIMESTAMP`, `DATEADD`, `DATEDIFF`, `DATEPART`, `EXTRACT`, `DATE_TRUNC`, `EOMONTH`, …), regular expressions (`REGEXP_LIKE`, `REGEXP_REPLACE`, `REGEXP_SUBSTR`, `REGEXP_INSTR`, `REGEXP_COUNT`) and SQL/JSON (`JSON_VALUE`, `JSON_QUERY`, `JSON_EXISTS`, `JSON_OBJECT`, `JSON_ARRAY`), plus many functions of particular dialects, such as `initcap`, `DATENAME`, `DATE_FORMAT` and `MONTHS_BETWEEN` |
 | Aggregates | `FILTER (WHERE …)`, ordered-set `WITHIN GROUP` (`PERCENTILE_CONT`, `PERCENTILE_DISC`, `MODE`), `STDDEV`, `VARIANCE` (sample and population), `BOOL_AND`, `BOOL_OR`, `LISTAGG`, `ARRAY_AGG`, `JSON_ARRAYAGG` |
 | Dialect syntax | `QUALIFY`, `* EXCLUDE`, `GROUP BY ALL`, `CONNECT BY` with `LEVEL`, `INSERT ALL`, `MINUS`, `PIVOT`/`UNPIVOT`, `TABLESAMPLE`, named windows, `FOR JSON`, `TOP … PERCENT`, `ROWNUM`, table functions (`GENERATE_SERIES`, `UNNEST`, `STRING_SPLIT`, …) `WITH ORDINALITY`, `INTERVAL` date arithmetic, writable CTEs, Db2 `FINAL`/`OLD TABLE`, `CREATE TABLE AS` and `SELECT INTO` |
+| Row values | `(a, b) = (1, 2)`, `<>`, `<`, `<=`, `>`, `>=`, `IS [NOT] DISTINCT FROM`, `ROW(...)`, `IN` a list of rows or a subquery, and comparison with a subquery, `ANY` or `ALL`, with three-valued logic. SQL Server refuses them and Oracle refuses the orderings |
 | Query clauses | `FETCH FIRST n ROWS WITH TIES`, `DISTINCT ON (…)`, `GROUP BY ROLLUP`, `CUBE` and `GROUPING SETS` with `GROUPING()`, `CROSS APPLY`, `OUTER APPLY`, `LATERAL` subqueries, `JSON_TABLE` |
-| Write statements | `MERGE` with `WHEN NOT MATCHED BY SOURCE` and `RETURNING`, `UPDATE … FROM`, `DELETE … USING`, `INSERT … ON CONFLICT` and `ON DUPLICATE KEY UPDATE`, `TRUNCATE TABLE` (with `RESTART IDENTITY`) |
+| Dialect query syntax | `GROUPS` frames, array slices, `json_to_record` and related, `FOR XML`, `OPTION`, `WITH ROLLUP`, `@v :=`, `STRAIGHT_JOIN`, `FOUND_ROWS()`, `(+)` joins, `MATCH_RECOGNIZE`, a subset of `MODEL`, `json_each`/`json_tree`, `INDEXED BY`; see the coverage document |
+| Write statements | `MERGE` with `WHEN NOT MATCHED BY SOURCE` and `RETURNING`, `UPDATE … FROM`, `DELETE … USING`, `INSERT … ON CONFLICT` and `ON DUPLICATE KEY UPDATE`, `TRUNCATE TABLE` (with `RESTART IDENTITY`). MySQL multi-table `UPDATE` and `DELETE` and `INSERT … SET`, SQL Server `UPDATE` and `DELETE` with the target named in `FROM`, `SET (a, b) = …`, PostgreSQL `ON CONFLICT ON CONSTRAINT` |
 | Sequences | `CREATE SEQUENCE` (`START WITH`, `INCREMENT BY`, `MINVALUE`, `MAXVALUE`, `CYCLE`, `CACHE`), `ALTER SEQUENCE`, `DROP SEQUENCE`, `NEXTVAL`, `CURRVAL` and `NEXT VALUE FOR`. A sequence can be a column default. Values are not returned after a rollback, as in PostgreSQL and SQL Server |
 | Generated columns | `GENERATED ALWAYS AS (expression) [STORED \| VIRTUAL]` and MySQL's `AS (expression)`. The value is computed on every write. Writing the column directly is an error |
 | Vectors | `VECTOR(n)` columns, stored as their canonical text and checked for dimension. `VECTOR_DISTANCE` (cosine, euclidean, dot), `VECTOR_NORM`, the MariaDB names `VEC_DISTANCE_COSINE` and `VEC_DISTANCE_EUCLIDEAN`, the pgvector operators `<->`, `<#>` and `<=>`, and the table function `VECTOR_SEARCH(TABLE = t, COLUMN = c, SIMILAR_TO = v, METRIC = 'cosine' \| 'euclidean' \| 'dot', TOP_N = k)`, which returns the nearest rows in order with a `distance` column. The search is exact: every row is scored. Vector index statements are accepted and do not make it approximate |
@@ -342,7 +344,7 @@ you deploy to. `PRAGMA foreign_keys` cannot change inside a transaction, as in S
 | Fuzzy matching | `EDIT_DISTANCE`, `EDIT_DISTANCE_SIMILARITY` (0 to 100) and `JARO_WINKLER_DISTANCE` (0 to 1), comparing ordinal, case-sensitive text |
 | System-versioned tables | `WITH (SYSTEM_VERSIONING = ON (HISTORY_TABLE = …))` with `GENERATED ALWAYS AS ROW START/END` and `PERIOD FOR SYSTEM_TIME`. Each replaced or deleted version moves to the history table. `FOR SYSTEM_TIME` supports `AS OF`, `FROM … TO`, `BETWEEN … AND`, `CONTAINED IN` and `ALL`. Times are UTC |
 | Functions and types | `CREATE FUNCTION` (a scalar function with one query, a `RETURN` expression or a PL/pgSQL, PL/SQL or MySQL block), `CREATE TYPE … AS ENUM`, `CREATE DOMAIN` |
-| Views | `CREATE [OR REPLACE] VIEW name [(columns)] AS query` and `DROP VIEW [IF EXISTS]`. A view is expanded in `FROM` and reflects the current data. A view over one table that selects its columns accepts `INSERT`, `UPDATE` and `DELETE`; others need an `INSTEAD OF` trigger. `CREATE MATERIALIZED VIEW` and `REFRESH` are supported. Its definition runs when it is created, so an error surfaces then |
+| Views | `CREATE [OR REPLACE] VIEW name [(columns)] AS query` and `DROP VIEW [IF EXISTS]`. A view is expanded in `FROM` and reflects the current data. A view over one table that selects its columns accepts `INSERT`, `UPDATE` and `DELETE`; others need an `INSTEAD OF` trigger. `WITH [CASCADED \| LOCAL] CHECK OPTION` is enforced on writes through the view (not in SQLite). SQL Server `INSTEAD OF` triggers also work on tables. `CREATE MATERIALIZED VIEW` and `REFRESH` are supported. Its definition runs when it is created, so an error surfaces then |
 | Stored procedures | `CREATE [OR REPLACE] PROCEDURE name (@p type [= default], …) AS BEGIN … END`, run by `EXEC name args` or `CALL name(args)`. Arguments are positional or named (`@p = value`). The result is the last statement that returns rows. Parameters are read as `@p` in the body, and `OUTPUT` parameters return values. A body can use `DECLARE`, `SET`, `SELECT @v = …`, `IF`, `WHILE`, `TRY`/`CATCH` and `THROW`. `DROP PROCEDURE [IF EXISTS]` |
 | Procedural languages | PL/pgSQL (`$$` bodies, `DO` blocks, trigger functions with `EXECUTE FUNCTION`), PL/SQL anonymous blocks and procedures, and MySQL compound statements: declarations, `:=`, `SELECT … INTO`, `IF`/`ELSIF`, `WHILE`, `FOR` over a range or a query, `LOOP`, `REPEAT`, labels, `EXIT`/`LEAVE`/`CONTINUE`/`ITERATE`, cursors, `NOT FOUND` handlers, `EXCEPTION WHEN`, `RAISE`, and dynamic SQL (`EXECUTE IMMEDIATE`, `EXECUTE '…'`, `EXEC (…)`, `sp_executesql`) |
 | Packages and collections | Oracle `CREATE PACKAGE [BODY]` procedures and functions, `TABLE OF` and `VARRAY` types in blocks, `BULK COLLECT` and `FORALL`, package variables, collection `COUNT`, `FIRST`, `LAST`, `EXISTS`, `EXTEND`, `TRIM` and `DELETE`, function parameter defaults, and `USING` with dynamic SQL |
@@ -879,38 +881,88 @@ operations that migrations generate are supported:
 - Data and SQL: `InsertData`, `UpdateData`, `DeleteData` and `Sql`.
 
 `ALTER TABLE` in SQL can also drop a primary key that no foreign key refers to, and add a generated column.
-Not supported: identity columns added after the table is created. Renaming
-or dropping a column is refused while a check, a filtered index or a foreign key of another table still uses it.
+See [ALTER support](#alter-support) for what renaming and dropping a column do.
+
+### ALTER support
+
+- **Columns.** `RENAME COLUMN` also rewrites the checks, generated expressions and index filters that use the column.
+  `DROP COLUMN` drops the indexes and single-column checks that use it in every dialect except SQLite and SQL Server,
+  which refuse; MySQL shrinks a multi-column index, PostgreSQL drops the primary key with its column, and `CASCADE` also
+  drops foreign keys and multi-column checks. `TYPE … USING`, `SET EXPRESSION` and `DROP EXPRESSION` work.
+- **Tables.** `ADD … USING INDEX`, `DROP UNIQUE (…)`, `INHERIT` and `NO INHERIT`, Oracle `READ ONLY` and `READ WRITE`,
+  Snowflake `SWAP WITH` and SQL Server `SWITCH TO`. Both refuse tables with foreign keys, row level security, read-only
+  or append-only marks, partitions or other objects kept by name. `SWAP` takes grants and owners along; `SWITCH` needs an
+  empty target whose constraints the rows satisfy.
+- **Other objects.** Sequences (bounds, restart, `CYCLE`, rename), views and their columns, materialized views,
+  domains (changes reach the columns declared with them), types, functions, procedures, triggers, aggregates, roles and
+  users (rename and members). SQL Server's `ALTER PROCEDURE`, `FUNCTION` and `TRIGGER` redefine an existing object.
+  A rename is refused while a view, routine, policy or other definition names the object.
+- **Accepted, with no effect.** Storage, maintenance and server settings, such as `ALTER TABLE … FORCE`, `SHRINK SPACE`,
+  `ADD PARTITION` of the dialects whose partitions are ignored, `ALTER SYSTEM`, `ALTER DATABASE` outside SQL Server,
+  `ALTER STATISTICS` and `COMPILE`.
+- **Refused.** Actions that would change rows or access if ignored (`DROP`, `TRUNCATE` and `EXCHANGE PARTITION`,
+  disabling a primary or unique key or a rule, `ALTER DEFAULT PRIVILEGES`), making an existing table system-versioned,
+  and `ALTER` of objects this database never creates (servers, foreign tables, subscriptions and the like).
+- A backup keeps the changed definitions, but not which domain a column was declared with, so `ALTER DOMAIN` after a
+  restore does not reach the restored columns.
 
 ## Limitations
 
 - The engine implements the SQL that EF Core generates for these dialects plus a common subset of SQL. It is not a
   complete SQL database. Statements outside that subset fail with a `NotSupported` or `SyntaxError` error code.
 - **Not emulated.**
-  - Constraints and tables: virtual tables other than FTS5, and updatable (history-keeping) ledger tables. `WITHOUT OVERLAPS` works over a `PERIOD FOR` pair of
+  - Constraints and tables: virtual tables other than FTS5 and rtree, and updatable (history-keeping) ledger tables. `WITHOUT OVERLAPS` works over a `PERIOD FOR` pair of
     columns, not over a range-typed column. System-versioned tables cannot be backed up (`BackupToXml` refuses them), and
     `TRUNCATE` and `SYSTEM_VERSIONING = OFF` are refused on them.
-  - Tables: `INHERITS`, PostgreSQL partitioned tables, graph `AS NODE` and `AS EDGE`, disabling a constraint, and more
-    than one identity column. The partitions of other databases are accepted and ignored. `NOT VALID` and `WITH NOCHECK`
-    check the existing rows anyway, a deferrable primary or unique key is checked at once, and a default added as a named
-    constraint cannot be dropped by that name. `CREATE SCHEMA` records nothing.
-  - Security: privileges on columns, `DENY`, schema, routine and
-    sequence privileges (their grants are accepted and not checked), object ownership and passwords. A role other than a
-    superuser cannot change the schema, grants or policies, read or write files, back up, or write through a view. A table
-    with row level security or a security policy cannot be renamed.
-  - Procedural code: package types, cursors and initialisation blocks, access to a package variable from outside its
-    package or through `INTO`, unqualified calls between members of one package (write `package.member`), record and object
-    types, associative arrays with string keys, and exception conditions other than the constraint violations,
-    `NO_DATA_FOUND` and `OTHERS`. A `BEFORE` trigger cannot skip a row of a table that other rows reference by foreign key.
-    A database whose packages declare variables cannot be backed up.
-  - Queries: in `GRAPH_TABLE`, unbounded quantifiers and several paths in one `MATCH`, and a view over it.
-  - Search and specialised data: languages other than English in full-text search; spheres, reference systems and shapes
+  - Tables: only foreign keys, check constraints and triggers can be disabled, not primary or unique keys.
+    `SET CONSTRAINTS` is refused. Only PostgreSQL and CockroachDB allow more than one identity column. The partitions of
+    MySQL, Oracle and others are accepted and ignored. `CREATE SCHEMA` records nothing.
+  - Schema objects: hash partitions; foreign keys that reference a partitioned table; `MERGE`, triggers and row level
+    security on partitioned or inherited tables; graph `SHORTEST_PATH` and edge constraints; `CREATE RULE` other than
+    `DO INSTEAD NOTHING`; window use of user aggregates; foreign data wrappers, servers and tables, subscriptions,
+    assemblies, scheduled events and `CREATE DATABASE` (all refused). Publications, logins (no password check),
+    statistics, full-text catalogs and indexes, partition functions and schemes, tablespaces and the harmless
+    `ALTER DATABASE SET` options are recorded or accepted and change no result. Partitioned, inherited and graph tables
+    and disabled indexes cannot be backed up.
+  - Security: passwords (read and discarded, since no connection is authenticated) and privileges on databases and types
+    (accepted and not stored). A role other than a superuser cannot create objects, alter a table (even one it owns, apart
+    from row level security), create policies, read or write files, back up, or write through a view. Grants on columns do
+    not count for `MERGE`, `ON CONFLICT DO UPDATE` and the `RETURNING` of an insert, which need the table privilege.
+    Sequence grants are not backed up, because sequences are not. A table named in a policy's condition cannot be renamed.
+  - Procedural code: access to a package variable from outside its package or through `INTO`, package variables of record
+    or collection types, records or objects nested in records or collections, object methods and object columns, `KEYSET`
+    and `DYNAMIC` cursors, `WHERE CURRENT OF`, and MySQL handlers other than `NOT FOUND`. A `BEFORE` trigger cannot skip a
+    row of a table that other rows reference by foreign key. A database whose packages declare variables, types, cursors or
+    an initialisation block, or call their members without the package name, cannot be backed up.
+  - Commands: `ATTACH`, `DETACH`, `BACKUP`, `RESTORE`, `KILL`, `COPY` to `STDOUT` or from `STDIN`, index reads of
+    `HANDLER`, and `DBCC` other than checks, cache clearing and `CHECKIDENT`. A cursor reads the rows as they were when it opened.
+  - Data changes: joined `UPDATE` and `DELETE` write tables only (not views), with no `ORDER BY` or `LIMIT`. `MERGE`,
+    joined writes, `OUTPUT` and `UPDATE … FROM` are refused on a table with an `INSTEAD OF` trigger. `ON CONFLICT ON
+    CONSTRAINT` knows a primary key only as `table_pkey` or `PK_table`, not by a name written with `CONSTRAINT`.
+  - Queries: in `GRAPH_TABLE`, unbounded quantifiers and several paths in one `MATCH`, and a view over it. Flashback
+    queries on tables that are not system-versioned (no history is kept) and by SCN. In `MODEL`, `AUTOMATIC ORDER`,
+    `ITERATE`, reference models and rule `ORDER BY`; in `MATCH_RECOGNIZE`, `SUBSET`, `PERMUTE`, anchors and exclusions;
+    `FOR XML EXPLICIT`; set-returning JSON functions in the select list. SQL Server's default recursion limit of 100 is
+    not applied, only an explicit `MAXRECURSION`.
+  - Search and specialised data: full-text search configurations other than `simple`, `english`, `german` and `swedish`; spheres, reference systems and shapes
     other than points, lines and polygons in spatial functions; JSON relational duality views; change event streaming.
+  - Functions: PostgreSQL range types, interval values outside date arithmetic, and filters in JSON paths. `CHECKSUM`,
+    `ORA_HASH` and seeded `RAND` give other values than the real database (see
+    [docs/DATABASE-FEATURES.md](docs/DATABASE-FEATURES.md)).
   - Behaviour: fuzzy matching is ordinal and case-sensitive; collations have only their case rule; date functions read
     and write UTC, with no time zone conversion of stored `DATETIMEOFFSET` values; `DATEPART(weekday)` assumes Sunday is
-    day 1; regular expressions use .NET syntax; `SKIP LOCKED` and `OF` row locks are refused (the lock is
-    database-wide); locking and table hints change nothing; `ANALYZE`, `VACUUM` and similar
-    statements are accepted and do nothing; `EXPLAIN` only reports whether an index is used.
+    day 1; regular expressions use .NET syntax; there are no row locks (`FOR UPDATE` takes the database-wide writer
+    lock, `OF` changes nothing, and `SKIP LOCKED` is refused while another writer holds the lock); table hints change
+    nothing; `ANALYZE`, `VACUUM` and similar statements are accepted and do nothing; `EXPLAIN` reports each table's access
+    path and joins, without costs or row estimates.
+- **Several statements in one command** (`SELECT 1; SELECT 2`) work in the PostgreSQL, SQL Server, MySQL, SQLite, DuckDB,
+  H2, Snowflake and Teradata dialects and their relatives; the others refuse them. See
+  [Commands with several statements](docs/DATABASE-FEATURES.md#commands-with-several-statements). The whole command runs
+  before the reader is returned, so a later statement's error is raised by `ExecuteReader`, not by `NextResult`, and SQL
+  Server's continuing after some errors is not emulated. A SQL Server `CREATE PROCEDURE` or `CREATE TRIGGER` must be alone
+  in its command. `GO` is not SQL and is not accepted.
+- `format()` in PostgreSQL has `%s`, `%I`, `%L` and `%%`, with positions, widths and `-`; a width taken from an argument (`*`)
+  is not supported.
 - Query plans are not computed. An equality lookup on the key of the primary key or of an unfiltered index (`WHERE col = value`,
   ANDed with other conditions) reads only the matching rows; every other query scans the table. Filtered indexes are not used
   for lookups, and a lookup is skipped when the column has a COLLATE or the constant is not the column's storage type.
@@ -938,6 +990,19 @@ Code written against earlier versions may see these differences. Each one matche
 correction of an earlier bug.
 
 - **`^`** is the power operator for `PostgreSql`, `CockroachDb`, `Redshift` and `DuckDb`. It was XOR. Use `#` for XOR.
+- **Several statements and new commands.** A command with several statements now runs instead of failing, and the
+  connection has `InfoMessage` and `Notification` events.
+- **Stricter privileges.** A restricted role needs `USAGE` on PostgreSQL schemas other than `public`, grants on sequences
+  (and on routines in SQL Server, MySQL and Oracle), and `SELECT` on the columns an `UPDATE` reads. `OWNER TO` an unknown
+  role fails.
+- **Constraints and settings.** `NOT VALID` and `WITH NOCHECK` no longer check existing rows. `SET CONSTRAINTS` is refused;
+  it was ignored.
+- **ALTER.** `DROP COLUMN` of an indexed or checked column now succeeds outside SQLite and SQL Server, and `RENAME COLUMN`
+  of a checked column succeeds. A test that expected the refusal now fails.
+- **Procedural code.** `SELECT INTO` returning several rows fails in Oracle and MySQL, `NO_DATA_FOUND` no longer catches
+  other not-found errors, and PostgreSQL's top-level `EXECUTE name` runs a prepared statement, not a procedure.
+- **Stricter dialects.** SQL Server refuses row comparisons, including a list of rows after `IN`. A second identity column
+  is refused outside PostgreSQL and CockroachDB. A casted binary value becomes text in SQL Server and MySQL, not hex.
 - **Ranges and padding.** Sized integer types reject out-of-range values, and `CHAR(n)` values are padded (see Data types).
 - **Unsigned columns.** `ushort` now maps to a 32-bit integer column and `uint` to a 64-bit one, so their largest values fit.
 - **Now accepted.** `INSTEAD OF` and statement triggers, procedure `OUTPUT` parameters, sequence bounds, `CASCADE` on

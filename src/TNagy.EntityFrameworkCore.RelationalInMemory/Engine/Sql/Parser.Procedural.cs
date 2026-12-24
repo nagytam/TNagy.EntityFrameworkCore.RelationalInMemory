@@ -94,6 +94,11 @@ internal sealed partial class Parser
             return new DeclareStmt(variables);
         }
 
+        if (IsMySqlDialect && IsWord("SET") && Peek(1).Kind == TokenKind.Parameter && _sql[Peek(1).Start] == '@')
+        {
+            return SetUserVariables();
+        }
+
         if (IsWord("SET") && Peek(1).Kind == TokenKind.Parameter && IsSymbol("=", 2))
         {
             _index++;
@@ -169,7 +174,7 @@ internal sealed partial class Parser
 
         if (AcceptWord("RETURN"))
         {
-            if (Peek().Kind == TokenKind.End || IsSymbol(";") || IsWord("END"))
+            if (Peek().Kind == TokenKind.End || IsSymbol(";") || IsWord("END") || StartsNextBatchStatement())
             {
                 return new FlowStmt("RETURN");
             }

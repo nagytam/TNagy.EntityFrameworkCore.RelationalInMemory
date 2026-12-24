@@ -10,7 +10,7 @@ internal sealed partial class Parser
 
     private static readonly HashSet<string> IntervalUnits = new(StringComparer.OrdinalIgnoreCase)
     {
-        "YEAR", "MONTH", "WEEK", "DAY", "HOUR", "MINUTE", "SECOND",
+        "YEAR", "QUARTER", "MONTH", "WEEK", "DAY", "HOUR", "MINUTE", "SECOND",
     };
 
     private bool IsCosineOperator() =>
@@ -34,6 +34,12 @@ internal sealed partial class Parser
         _index++;
         var token = Advance();
         var parts = new List<(Expr Count, string Unit)>();
+        if (token.Kind == TokenKind.Parameter)
+        {
+            parts.Add((new Parameter(token.Text), IntervalUnit(Identifier())));
+            return new IntervalExpr(parts);
+        }
+
         if (token.Kind == TokenKind.Number)
         {
             parts.Add((new Literal(token.Value), IntervalUnit(Identifier())));
@@ -60,9 +66,20 @@ internal sealed partial class Parser
     /// <summary>The functions written with keywords between their arguments, and keywords that act as values.</summary>
     private Expr? KeywordCall()
     {
-        if (IsWord("INTERVAL") && Peek(1).Kind is TokenKind.String or TokenKind.Number)
+        if (BuiltinKeywordCall() is { } builtin)
+        {
+            return builtin;
+        }
+
+        if (IsWord("INTERVAL") && (Peek(1).Kind is TokenKind.String or TokenKind.Number
+            || (Peek(1).Kind == TokenKind.Parameter && Peek(2).Kind == TokenKind.Word && IntervalUnits.Contains(Peek(2).Text.TrimEnd('s', 'S')))))
         {
             return Interval();
+        }
+
+        if (SqlServerSyntax && IsWord("MATCH") && IsSymbol("(", 1))
+        {
+            return GraphMatch();
         }
 
         if (Peek().Text.StartsWith("@@", StringComparison.Ordinal))
@@ -74,6 +91,11 @@ internal sealed partial class Parser
         {
             _index++;
             return new Call("CURRENT_TIMESTAMP", [], false, false);
+        }
+
+        if (OracleOuterColumn() is { } outer)
+        {
+            return outer;
         }
 
         if (!IsSymbol("(", 1))

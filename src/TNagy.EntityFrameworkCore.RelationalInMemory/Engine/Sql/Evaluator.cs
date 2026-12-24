@@ -10,7 +10,7 @@ namespace TNagy.EntityFrameworkCore.RelationalInMemory.Engine.Sql;
 /// unqualified references, as the right side of a USING join and the excluded row of an upsert are.
 /// </summary>
 /// <summary>A column of a scope. <see cref="RowId"/> marks SQLite's rowid, which is found by name but is not part of *.</summary>
-internal sealed record ScopeColumn(string Table, string Column, string? Collation = null, bool Hidden = false, bool RowId = false, bool ExactDecimal = false);
+internal sealed record ScopeColumn(string Table, string Column, string? Collation = null, bool Hidden = false, bool RowId = false, bool ExactDecimal = false, bool Denied = false);
 
 /// <summary>The columns a row exposes, in row order.</summary>
 internal sealed class Scope
@@ -52,6 +52,13 @@ internal sealed class Scope
             }
 
             found = i;
+        }
+
+        if (found >= 0 && Columns[found].Denied)
+        {
+            throw new RelationalInMemoryException(
+                RelationalInMemoryErrorCode.PermissionDenied,
+                $"The current role has no permission to read column {Columns[found].Column}.");
         }
 
         return found;
@@ -141,16 +148,18 @@ internal sealed class EvalContext
 
 /// <summary>Evaluates SQL expressions with three-valued logic.</summary>
 /// <remarks>Booleans are returned as 1 or 0, and an unknown result as NULL, the same as in SQL.</remarks>
-internal static class Evaluator
+internal static partial class Evaluator
 {
     private static readonly HashSet<string> AggregateNames = new(StringComparer.OrdinalIgnoreCase)
     {
         "COUNT", "SUM", "AVG", "MIN", "MAX", "TOTAL", "GROUP_CONCAT", "STRING_AGG", "LISTAGG",
         "STDDEV", "STDDEV_POP", "STDDEV_SAMP", "VARIANCE", "VAR_POP", "VAR_SAMP",
-        "BOOL_AND", "BOOL_OR", "EVERY", "ARRAY_AGG", "JSON_ARRAYAGG",
+        "BOOL_AND", "BOOL_OR", "EVERY", "ARRAY_AGG", "#COLLECT", "JSON_ARRAYAGG",
         "PERCENTILE_CONT", "PERCENTILE_DISC", "MODE",
         "JSON_AGG", "JSONB_AGG", "JSON_OBJECT_AGG", "JSONB_OBJECT_AGG", "JSON_OBJECTAGG", "ANY_VALUE", "MEDIAN",
         "BIT_AND", "BIT_OR", "BIT_XOR", "CORR", "COVAR_POP", "COVAR_SAMP",
+        "STDEV", "STDEVP", "VAR", "VARP", "APPROX_COUNT_DISTINCT", "WM_CONCAT", "JSON_GROUP_ARRAY", "JSON_GROUP_OBJECT",
+        "REGR_SLOPE", "REGR_INTERCEPT", "REGR_R2", "REGR_COUNT", "REGR_AVGX", "REGR_AVGY", "REGR_SXX", "REGR_SYY", "REGR_SXY",
     };
 
     /// <summary>True for the names of the aggregate functions that the engine folds.</summary>
@@ -195,6 +204,12 @@ internal static class Evaluator
             case Parameter parameter:
                 if (!ctx.Parameters.TryGetValue(parameter.Name, out var value))
                 {
+                    // A MySQL user variable set earlier on the connection reads like a parameter.
+                    if (ctx.Runner?.TryCallFunction("#USERVARIABLE", [parameter.Name], out var variable) == true)
+                    {
+                        return variable;
+                    }
+
                     throw new RelationalInMemoryException(
                         RelationalInMemoryErrorCode.NotFound,
                         $"No value was supplied for parameter '{parameter.Name}'.");
@@ -239,8 +254,15 @@ internal static class Evaluator
             case ArrayExpr arrayExpr:
                 return ArrayValues.Format(arrayExpr.Items.Select(item => Eval(item, ctx)).ToList());
 
+            // PostgreSQL holds a composite value as its record text.
+            case RowExpr { Explicit: true } record when HasRecords:
+                return RecordText(record.Items.Select(item => Eval(item, ctx)));
+
             case RowExpr:
-                throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotSupported, "A row value is only supported as an operand of OVERLAPS.");
+                throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotSupported, "A row value is only supported in a comparison, IN or OVERLAPS.");
+
+            case RowFieldExpr field:
+                return RowValues(field.Row, ctx, field.Count)[field.Index];
 
             case CaseExpr caseExpr:
                 return EvalCase(caseExpr, ctx);
@@ -251,7 +273,16 @@ internal static class Evaluator
             case CastExpr cast:
                 if (!cast.Try)
                 {
-                    return InRange(Cast(Eval(cast.Operand, ctx), cast.TypeName), cast.TypeName);
+                    var operand = Eval(cast.Operand, ctx);
+                    try
+                    {
+                        return InRange(Cast(operand, cast.TypeName), cast.TypeName);
+                    }
+                    catch (RelationalInMemoryException exception) when (exception.Code == RelationalInMemoryErrorCode.InvalidValue)
+                    {
+                        exception.Condition ??= "conversion";
+                        throw;
+                    }
                 }
 
                 var source = Eval(cast.Operand, ctx);
@@ -369,7 +400,7 @@ internal static class Evaluator
             return null;
         }
 
-        throw new RelationalInMemoryException(RelationalInMemoryErrorCode.InvalidValue, "Division by zero.");
+        throw new RelationalInMemoryException(RelationalInMemoryErrorCode.InvalidValue, "Division by zero.") { Condition = "division_by_zero" };
     }
 
     private static object? EvalBinary(BinaryOp binary, EvalContext ctx)
@@ -419,6 +450,11 @@ internal static class Evaluator
             }
 
             return left is null || right is null ? null : Bool(false);
+        }
+
+        if ((binary.Left is RowExpr || binary.Right is RowExpr) && IsRowComparison(binary.Op) && !ComparesRecord(binary))
+        {
+            return EvalRowComparison(binary, ctx);
         }
 
         var a = Eval(binary.Left, ctx);
@@ -697,6 +733,11 @@ internal static class Evaluator
             return Bool(inExpr.Negated);
         }
 
+        if (inExpr.Operand is RowExpr row)
+        {
+            return EvalRowIn(row, inExpr, ctx);
+        }
+
         var operand = Eval(inExpr.Operand, ctx);
         if (operand is null)
         {
@@ -772,6 +813,11 @@ internal static class Evaluator
     /// </summary>
     private static object? EvalQuantified(Quantified quantified, EvalContext ctx)
     {
+        if (quantified.Left is RowExpr rowLeft)
+        {
+            return EvalRowQuantified(rowLeft, quantified, ctx);
+        }
+
         var left = Eval(quantified.Left, ctx);
         IEnumerable<object?> candidates;
         if (quantified.Select is not null)
@@ -1118,6 +1164,11 @@ internal static class Evaluator
             return Aggregate(call, ctx);
         }
 
+        if (BuiltinFunctions.TryEvaluate(call, ctx, out var evaluated))
+        {
+            return evaluated;
+        }
+
         var args = call.Args.Select(a => Eval(a, ctx)).ToArray();
         switch (call.Name.ToUpperInvariant())
         {
@@ -1201,6 +1252,11 @@ internal static class Evaluator
             }
 
             default:
+                if (BuiltinFunctions.TryInvoke(call.Name, args, out var builtin))
+                {
+                    return builtin;
+                }
+
                 if (DialectScope.Current == RelationalInMemoryCompatibility.Sqlite && SqliteFunctions.TryInvoke(call.Name, args, (ctx.Runner as Executor)?.ConnectionState, call.Args, out var sqliteValue))
                 {
                     return sqliteValue;
@@ -1318,7 +1374,12 @@ internal static class Evaluator
             return Covariance(name, call, rows, ctx);
         }
 
-        var keepNulls = name is "ARRAY_AGG" or "JSON_ARRAYAGG" or "JSON_AGG" or "JSONB_AGG";
+        if (BuiltinFunctions.TryAggregate(name, call, rows, ctx, out var builtin))
+        {
+            return builtin;
+        }
+
+        var keepNulls = name is "#COLLECT" or "ARRAY_AGG" or "JSON_ARRAYAGG" or "JSON_AGG" or "JSONB_AGG";
         var values = new List<object>();
         var nullable = new List<object?>();
         foreach (var row in rows)
@@ -1361,6 +1422,11 @@ internal static class Evaluator
         if (values.Count == 0)
         {
             return null;
+        }
+
+        if (name == "#COLLECT")
+        {
+            return values.ToArray();
         }
 
         if (name is "JSON_AGG" or "JSONB_AGG")
@@ -1505,7 +1571,8 @@ internal static class Evaluator
         switch (name)
         {
             case "COUNT":
-                return (long)values.Count;
+            case "APPROX_COUNT_DISTINCT":
+                return name == "COUNT" ? (long)values.Count : (long)values.Distinct(KeyEqualityComparer.Instance).Count();
 
             case "SUM":
                 return values.Count == 0 ? null : values.Aggregate((object?)0L, (acc, v) => Arithmetic("+", acc, v));
@@ -1536,6 +1603,7 @@ internal static class Evaluator
             case "GROUP_CONCAT":
             case "STRING_AGG":
             case "LISTAGG":
+            case "WM_CONCAT":
                 return values.Count == 0 || separator is null ? null : string.Join(separator, values.Select(Text));
 
             case "STDDEV":
@@ -1544,9 +1612,13 @@ internal static class Evaluator
             case "VAR_SAMP":
             case "STDDEV_POP":
             case "VAR_POP":
+            case "STDEV":
+            case "STDEVP":
+            case "VAR":
+            case "VARP":
             {
                 // The sample forms need two values; the population forms need one.
-                var population = name.EndsWith("_POP", StringComparison.Ordinal);
+                var population = name.EndsWith("_POP", StringComparison.Ordinal) || name is "STDEVP" or "VARP";
                 var count = values.Count;
                 if (count == 0 || (!population && count < 2))
                 {
@@ -1557,7 +1629,7 @@ internal static class Evaluator
                 var mean = numbers.Average();
                 var squares = numbers.Sum(x => (x - mean) * (x - mean));
                 var variance = squares / (population ? count : count - 1);
-                return name.StartsWith("STDDEV", StringComparison.Ordinal) ? Math.Sqrt(variance) : variance;
+                return name.StartsWith("STDDEV", StringComparison.Ordinal) || name.StartsWith("STDEV", StringComparison.Ordinal) ? Math.Sqrt(variance) : variance;
             }
 
             case "ANY_VALUE":
@@ -1660,6 +1732,13 @@ internal static class Evaluator
         if (upper is "REAL" or "DOUBLE" or "FLOAT" or "NUMERIC" or "DECIMAL")
         {
             return SqlValue.ToDouble(CastOperand(value));
+        }
+
+        // SQL Server and MySQL read the bytes of a binary value as characters; here the text is UTF-8.
+        if (value is byte[] binary && upper.Contains("CHAR", StringComparison.Ordinal)
+            && (Dialect.IsSqlServerFamily(DialectScope.Current) || DialectScope.Current is RelationalInMemoryCompatibility.MySql or RelationalInMemoryCompatibility.MariaDb))
+        {
+            return Encoding.UTF8.GetString(binary);
         }
 
         return Text(value);

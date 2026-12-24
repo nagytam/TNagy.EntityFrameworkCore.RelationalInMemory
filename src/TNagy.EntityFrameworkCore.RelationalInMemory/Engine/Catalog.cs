@@ -40,7 +40,21 @@ internal sealed class Catalog
     public long CreatedCount => _created;
 
     /// <summary>The view, procedure or trigger stored under the key, or null.</summary>
-    public object? FindObject(string key) => _objects.TryGetValue(key, out var value) ? value : null;
+    public object? FindObject(string key)
+    {
+        if (_objects.TryGetValue(key, out var value))
+        {
+            return value;
+        }
+
+        // A synonym stands for a view, procedure or function as well as for a table.
+        var colon = key.IndexOf(':', StringComparison.Ordinal);
+        return colon > 0 && key[..colon] is "view" or "procedure" or "function" && SynonymTarget(key[(colon + 1)..]) is { } target
+            ? _objects.GetValueOrDefault(key[..(colon + 1)] + target)
+            : null;
+    }
+
+    private string? SynonymTarget(string name) => (_objects.GetValueOrDefault("synonym:" + name) as SynonymDef)?.Target;
 
     /// <summary>Stores or removes a view, procedure or trigger.</summary>
     public void SetObject(string key, object? value)
@@ -73,8 +87,10 @@ internal sealed class Catalog
         PermissionDef g => g.Ordinal,
         PolicyDef p => p.Ordinal,
         RowSecurityDef s => s.Ordinal,
+        OwnerDef w => w.Ordinal,
         // Last, because the functions its predicates name may have been replaced after it was created.
         SecurityPolicyDef => long.MaxValue,
+        ScriptedDef s => s.Ordinal,
         _ => 0,
     });
 
@@ -83,9 +99,31 @@ internal sealed class Catalog
 
     public IEnumerable<TableData> Tables => _tables.Values;
 
-    public Catalog Clone() => new(new Dictionary<string, TableData>(_tables, StringComparer.OrdinalIgnoreCase), new Dictionary<string, object>(_objects, StringComparer.OrdinalIgnoreCase), Sequences, _created);
+    public Catalog Clone() => new(new Dictionary<string, TableData>(_tables, StringComparer.OrdinalIgnoreCase), new Dictionary<string, object>(_objects, StringComparer.OrdinalIgnoreCase), Sequences, _created)
+    {
+        _undo = _undo,
+    };
 
-    public TableData? Find(string name) => _tables.TryGetValue(name, out var table) ? table : null;
+    /// <summary>What a rollback must take back by hand: changes to the sequences, which the copies of a catalog share.</summary>
+    private System.Collections.Immutable.ImmutableList<Action> _undo = System.Collections.Immutable.ImmutableList<Action>.Empty;
+
+    public int UndoCount => _undo.Count;
+
+    public void OnRollback(Action undo) => _undo = _undo.Add(undo);
+
+    /// <summary>Takes back, newest first, the changes made after the first <paramref name="keep"/>.</summary>
+    public void Undo(int keep)
+    {
+        for (var i = _undo.Count - 1; i >= keep; i--)
+        {
+            _undo[i]();
+        }
+
+        _undo = _undo.RemoveRange(keep, Math.Max(0, _undo.Count - keep));
+    }
+
+    public TableData? Find(string name) =>
+        _tables.TryGetValue(name, out var table) ? table : SynonymTarget(name) is { } target ? _tables.GetValueOrDefault(target) : null;
 
     public TableData Get(string name) =>
         Find(name) ?? throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotFound, $"No such table: {name}.");
@@ -94,6 +132,7 @@ internal sealed class Catalog
     public TableData GetForWrite(string name)
     {
         var table = Get(name);
+        name = table.Def.Name;
         if (_writable.Add(name))
         {
             table = table.Clone();
