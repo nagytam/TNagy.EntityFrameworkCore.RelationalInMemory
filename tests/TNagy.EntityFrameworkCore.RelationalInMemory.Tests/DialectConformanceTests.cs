@@ -249,6 +249,7 @@ public class DialectConformanceTests : RelationalInMemoryTestBase
     [TestMethod]
     [DataRow(Redshift)]
     [DataRow(Snowflake)]
+    [DataRow(RelationalInMemoryCompatibility.Doris)]
     public void KeysAndChecks_AreDeclared_ButNotEnforced(RelationalInMemoryCompatibility compatibility)
     {
         // Redshift and Snowflake accept these statements and do not reject duplicate keys, orphan rows or broken checks.

@@ -13,6 +13,7 @@ internal static class StoreTypes
     private static readonly HashSet<string> IntegerNames = new(StringComparer.OrdinalIgnoreCase)
     {
         "smallint", "int", "integer", "bigint", "tinyint", "mediumint", "int1", "int2", "int3", "int4", "int8",
+        "integer1", "integer2", "integer4", "integer8",
         "bit", "boolean", "bool", "serial", "bigserial", "smallserial", "year", "byteint",
     };
 

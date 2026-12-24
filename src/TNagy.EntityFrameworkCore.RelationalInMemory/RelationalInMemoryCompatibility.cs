@@ -100,4 +100,23 @@ public enum RelationalInMemoryCompatibility
     /// Keys and check constraints are declared but not enforced; NOT NULL is enforced.
     /// </summary>
     AzureSynapse,
+
+    /// <summary>
+    /// SAP ASE (Sybase): T-SQL-like, with double-quoted identifiers, IDENTITY columns, BIT, and trailing blanks ignored in
+    /// comparison. Text is case-sensitive by default. NULLs sort first in ascending order. Not verified against a server.
+    /// </summary>
+    Sybase,
+
+    /// <summary>
+    /// Ingres (Actian): double-quoted identifiers, INTEGER1/2/4/8 and VARBYTE types, and case-sensitive text.
+    /// Not verified against a server; the paging, identity, boolean and NULL placement rules are from its documentation.
+    /// </summary>
+    Ingres,
+
+    /// <summary>
+    /// Apache Doris: MySQL protocol and syntax, with backtick identifiers and backslash-escaped strings. Doris does not
+    /// enforce foreign keys or check constraints, and a duplicate key is not rejected by its default table model.
+    /// Not verified against a server.
+    /// </summary>
+    Doris,
 }
