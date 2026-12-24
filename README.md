@@ -330,7 +330,7 @@ you deploy to. `PRAGMA foreign_keys` cannot change inside a transaction, as in S
 | Other constraints | Unique alternate keys, check constraints, NOT NULL |
 | Schema changes | `ALTER TABLE` (add, drop and rename columns and tables; alter a column's type, nullability and default; add and drop foreign keys, unique and check constraints), and EF Core migrations through `Database.Migrate()` |
 | Transactions | Commit and rollback, atomic `SaveChanges`, savepoints, and the isolation levels `ReadUncommitted`, `ReadCommitted`, `Serializable` and `Snapshot` (see Limitations). `FOR UPDATE` and `FOR SHARE` (with `NOWAIT`) in a transaction take the writer lock |
-| Scalar functions | Math (`CEIL`, `FLOOR`, `POWER`, `SQRT`, `MOD`, `GREATEST`, `LEAST`, …), string (`CONCAT`, `CONCAT_WS`, `LPAD`, `RPAD`, `LEFT`, `RIGHT`, `CHARINDEX`, `SPLIT_PART`, …), date and time (`CURRENT_TIMESTAMP`, `DATEADD`, `DATEDIFF`, `DATEPART`, `EXTRACT`, `DATE_TRUNC`, `EOMONTH`, …), regular expressions (`REGEXP_LIKE`, `REGEXP_REPLACE`, `REGEXP_SUBSTR`, `REGEXP_INSTR`, `REGEXP_COUNT`) and SQL/JSON (`JSON_VALUE`, `JSON_QUERY`, `JSON_EXISTS`, `JSON_OBJECT`, `JSON_ARRAY`) |
+| Scalar functions | Math (`CEIL`, `FLOOR`, `POWER`, `SQRT`, `MOD`, `GREATEST`, `LEAST`, …), string (`CONCAT`, `CONCAT_WS`, `LPAD`, `RPAD`, `LEFT`, `RIGHT`, `CHARINDEX`, `SPLIT_PART`, …), date and time (`CURRENT_TIMESTAMP`, `DATEADD`, `DATEDIFF`, `DATEPART`, `EXTRACT`, `DATE_TRUNC`, `EOMONTH`, …), regular expressions (`REGEXP_LIKE`, `REGEXP_REPLACE`, `REGEXP_SUBSTR`, `REGEXP_INSTR`, `REGEXP_COUNT`) and SQL/JSON (`JSON_VALUE`, `JSON_QUERY`, `JSON_EXISTS`, `JSON_OBJECT`, `JSON_ARRAY`), plus many functions of particular dialects, such as `initcap`, `DATENAME`, `DATE_FORMAT` and `MONTHS_BETWEEN` |
 | Aggregates | `FILTER (WHERE …)`, ordered-set `WITHIN GROUP` (`PERCENTILE_CONT`, `PERCENTILE_DISC`, `MODE`), `STDDEV`, `VARIANCE` (sample and population), `BOOL_AND`, `BOOL_OR`, `LISTAGG`, `ARRAY_AGG`, `JSON_ARRAYAGG` |
 | Dialect syntax | `QUALIFY`, `* EXCLUDE`, `GROUP BY ALL`, `CONNECT BY` with `LEVEL`, `INSERT ALL`, `MINUS`, `PIVOT`/`UNPIVOT`, `TABLESAMPLE`, named windows, `FOR JSON`, `TOP … PERCENT`, `ROWNUM`, table functions (`GENERATE_SERIES`, `UNNEST`, `STRING_SPLIT`, …) `WITH ORDINALITY`, `INTERVAL` date arithmetic, writable CTEs, Db2 `FINAL`/`OLD TABLE`, `CREATE TABLE AS` and `SELECT INTO` |
 | Query clauses | `FETCH FIRST n ROWS WITH TIES`, `DISTINCT ON (…)`, `GROUP BY ROLLUP`, `CUBE` and `GROUPING SETS` with `GROUPING()`, `CROSS APPLY`, `OUTER APPLY`, `LATERAL` subqueries, `JSON_TABLE` |
@@ -906,6 +906,9 @@ or dropping a column is refused while a check, a filtered index or a foreign key
   - Queries: in `GRAPH_TABLE`, unbounded quantifiers and several paths in one `MATCH`, and a view over it.
   - Search and specialised data: languages other than English in full-text search; spheres, reference systems and shapes
     other than points, lines and polygons in spatial functions; JSON relational duality views; change event streaming.
+  - Functions: PostgreSQL range types, interval values outside date arithmetic, and filters in JSON paths. `CHECKSUM`,
+    `ORA_HASH` and seeded `RAND` give other values than the real database (see
+    [docs/DATABASE-FEATURES.md](docs/DATABASE-FEATURES.md)).
   - Behaviour: fuzzy matching is ordinal and case-sensitive; collations have only their case rule; date functions read
     and write UTC, with no time zone conversion of stored `DATETIMEOFFSET` values; `DATEPART(weekday)` assumes Sunday is
     day 1; regular expressions use .NET syntax; `SKIP LOCKED` and `OF` row locks are refused (the lock is

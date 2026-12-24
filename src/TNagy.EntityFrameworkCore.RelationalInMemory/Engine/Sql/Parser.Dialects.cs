@@ -60,6 +60,11 @@ internal sealed partial class Parser
     /// <summary>The functions written with keywords between their arguments, and keywords that act as values.</summary>
     private Expr? KeywordCall()
     {
+        if (BuiltinKeywordCall() is { } builtin)
+        {
+            return builtin;
+        }
+
         if (IsWord("INTERVAL") && Peek(1).Kind is TokenKind.String or TokenKind.Number)
         {
             return Interval();

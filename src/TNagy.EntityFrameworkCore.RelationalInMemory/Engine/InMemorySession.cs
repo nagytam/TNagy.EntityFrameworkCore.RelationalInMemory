@@ -19,6 +19,8 @@ internal sealed class InMemorySession : IDisposable
         ForeignKeys = foreignKeys;
         _compatibility = compatibility;
         _clock = clock;
+        _sqliteState.Database = database;
+        _sqliteState.InTransaction = () => InTransaction;
     }
 
     public bool ForeignKeys { get; set; }
@@ -31,11 +33,15 @@ internal sealed class InMemorySession : IDisposable
         using var dialect = DialectScope.Enter(_compatibility, _clock);
         try
         {
-            return ExecuteStatement(sql, parameters);
+            var result = ExecuteStatement(sql, parameters);
+            _sqliteState.StatementEnded(result);
+            return result;
         }
         catch (RelationalInMemoryException exception)
         {
-            throw exception.InDialect(_compatibility);
+            var error = exception.InDialect(_compatibility);
+            _sqliteState.LastError = error.ErrorCode;
+            throw error;
         }
     }
 
@@ -288,6 +294,7 @@ internal sealed class InMemorySession : IDisposable
     public void Dispose()
     {
         Rollback();
+        _sqliteState.ReleaseNamedLocks();
         _temps = [];
     }
 

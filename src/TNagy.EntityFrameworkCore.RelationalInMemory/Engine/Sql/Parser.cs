@@ -3895,7 +3895,7 @@ internal sealed partial class Parser
     /// <summary>Functions whose first argument is a date part written as a bare word, such as DATEADD(day, 1, d).</summary>
     private static readonly HashSet<string> DatePartFunctions = new(StringComparer.OrdinalIgnoreCase)
     {
-        "DATEADD", "DATEDIFF", "DATEDIFF_BIG", "DATEPART", "DATE_PART", "DATE_TRUNC",
+        "DATEADD", "DATEDIFF", "DATEDIFF_BIG", "DATEPART", "DATE_PART", "DATE_TRUNC", "DATENAME", "DATETRUNC", "DATE_BUCKET",
     };
 
     private Expr ColumnOrCall()
@@ -3966,6 +3966,7 @@ internal sealed partial class Parser
             }
 
             ExpectSymbol(")");
+            StrideAsText(name, args);
             if (_duplicateKeyUpdate && string.Equals(name, "VALUES", StringComparison.OrdinalIgnoreCase)
                 && args is [ColumnRef { Table: null } proposed])
             {

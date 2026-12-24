@@ -251,6 +251,30 @@ expression is an array operator; EF Core mapping of array and JSON properties; c
 | `IIF(condition, a, b)` | `a` when the condition is true, otherwise `b` | `Iif_ChoosesByTheCondition` |
 | `INSTR(x, y)` | The one-based position of `y` in `x`, or 0 | `Instr_ReturnsTheOneBasedPositionOrZero` |
 
+### Functions of particular dialects
+
+Each name is known only in the dialects listed; elsewhere it is an unknown function. CockroachDB follows PostgreSQL;
+MariaDB, TiDB and Doris follow MySQL; Azure Synapse follows SQL Server. Tests: `BuiltinFunctionTests`.
+
+| Dialect | Functions |
+|---------|-----------|
+| Several | `SIN`, `COS`, `TAN`, their inverses, `LOG` (each dialect's base and argument order), `LOG10`, `DEGREES`, `RADIANS`, `TRUNC`, `OCTET_LENGTH`, `SOUNDEX`, `WIDTH_BUCKET` |
+| PostgreSQL | `initcap`, `translate`, `btrim`, `ascii`, `chr`, `starts_with`, `sha256`/`384`/`512`, `to_hex`, `quote_ident`, `quote_literal`, `quote_nullable`, `div`, `gcd`, `lcm`, `factorial`, `cbrt`, `random`, `num_nulls`, `num_nonnulls`, `make_date`, `make_time`, `make_timestamp`, `make_interval`, `to_timestamp(epoch)`, `date_bin`, `clock_timestamp`, `timezone`, the `array_*` functions, `string_to_array`, `to_json`, `to_jsonb`, `row_to_json`, `row`, the `json_`/`jsonb_` inspection, edit and path functions, `regexp_matches`, `regexp_split_to_array`, `version`, `current_database`, `current_schema`, `current_setting('search_path')`, `pg_typeof`, `setval`, `point`, the `regr_*` aggregates |
+| SQL Server | `DATENAME`, `DATETRUNC`, `DATE_BUCKET`, `PARSE`, `TRY_PARSE`, the `...FROMPARTS` functions, `SYSDATETIMEOFFSET`, `SWITCHOFFSET`, `TODATETIMEOFFSET`, `ISDATE`, `ISNUMERIC`, `QUOTENAME`, `REPLICATE`, `STR`, `DIFFERENCE`, `UNICODE`, `NCHAR`, `TRANSLATE`, `STRING_ESCAPE`, `JSON_PATH_EXISTS`, `NEWSEQUENTIALID`, `HASHBYTES`, `CHECKSUM`, `BINARY_CHECKSUM`, `COMPRESS`, `DECOMPRESS`, `RAND`, `SQUARE`, `ATN2`, `STDEV`, `STDEVP`, `VAR`, `VARP`, `APPROX_COUNT_DISTINCT`, `@@TRANCOUNT`, `@@VERSION`, `@@SPID`, `@@ERROR`, `DB_NAME`, `SCHEMA_NAME`, `SUSER_SNAME`, `HOST_NAME`, `APP_NAME`, `SERVERPROPERTY`, `IDENT_CURRENT`, `geometry::STGeomFromText` |
+| MySQL | `IF`, `ELT`, `FIELD`, `FIND_IN_SET`, `SUBSTRING_INDEX`, `DATE_FORMAT`, `STR_TO_DATE`, `UNIX_TIMESTAMP`, `FROM_UNIXTIME`, the week and calendar functions, `INET_ATON`, `INET_NTOA`, `SHA1`, `SHA2`, `CRC32`, `CONV`, `BIN`, `OCT`, `HEX`, `UNHEX`, `RAND`, `TRUNCATE`, `BIT_COUNT`, `DATABASE`, `CONNECTION_ID`, `SLEEP`, `GET_LOCK` and the other named-lock functions, `ROW_COUNT` |
+| Oracle | `MONTHS_BETWEEN`, `NEXT_DAY`, `LAST_DAY`, `TRUNC` of dates and numbers, `NUMTODSINTERVAL`, `NUMTOYMINTERVAL`, `RAWTOHEX`, `HEXTORAW`, `ORA_HASH`, `SYS_GUID`, `BITAND`, `REMAINDER`, `NANVL`, `LNNVL`, `WM_CONCAT`, `SYS_CONTEXT('USERENV', …)`, `USER` |
+| SQLite | `json_group_array`, `json_group_object`, `timediff`, `octet_length`, `soundex`, `sqlite_version` |
+
+Where the answer differs from the real database:
+
+- `CHECKSUM`, `BINARY_CHECKSUM`, `ORA_HASH` and a seeded `RAND` are stable here but give other values.
+- `HASHBYTES` and `COMPRESS` read a string as UTF-8, as for `varchar`; SQL Server reads `nvarchar` as UTF-16.
+- `make_interval`, `NUMTODSINTERVAL` and `NUMTOYMINTERVAL` only add to or subtract from a date; there is no interval value.
+- `row_to_json` takes `row(…)` or a table alias, and `pg_typeof` takes a constant or a cast.
+- `jsonb_path_*` reads member, index and `*` steps; filters are refused. `regexp_matches` and `jsonb_path_query` with
+  several results must be read with `FROM`.
+- Range constructors such as `int4range` are not provided.
+
 ## Updates, deletes and MERGE
 
 | Feature | How it is enforced | Tests |

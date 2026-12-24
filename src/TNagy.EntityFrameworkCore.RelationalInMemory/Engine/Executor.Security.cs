@@ -445,6 +445,11 @@ internal sealed partial class Executor
                 return true;
             case "CURRENT_SETTING" when args.Length is 1 or 2 && args[0] is not null:
                 result = Session.Get(Text(0), out var found);
+                if (!found && DefaultSetting(Text(0)) is { } standard)
+                {
+                    (result, found) = (standard, true);
+                }
+
                 return found || (args.Length == 2 && args[1] is { } missing && Convert.ToInt64(missing) != 0)
                     ? true
                     : throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotFound, $"No setting named {Text(0)}.");

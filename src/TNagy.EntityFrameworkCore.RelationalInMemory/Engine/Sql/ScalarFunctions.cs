@@ -775,7 +775,7 @@ internal static class ScalarFunctions
     }
 
     /// <summary>The canonical name of a date part. SQL Server, PostgreSQL and MySQL abbreviations are all accepted.</summary>
-    private static string DatePart(object value)
+    internal static string DatePart(object value)
     {
         var name = S(value).Trim().ToLowerInvariant();
         return name switch
@@ -864,7 +864,7 @@ internal static class ScalarFunctions
 
     private static DateTime SundayOf(DateTime value) => value.Date.AddDays(-(int)value.DayOfWeek);
 
-    private static object DatePartOf(string part, DateTime value) => part switch
+    internal static object DatePartOf(string part, DateTime value) => part switch
     {
         "year" => (long)value.Year,
         "quarter" => (long)((value.Month - 1) / 3 + 1),

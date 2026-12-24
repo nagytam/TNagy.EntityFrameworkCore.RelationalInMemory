@@ -12,7 +12,7 @@ internal sealed partial class Executor
 
     bool ISubqueryRunner.TryCallFunction(string name, object?[] args, out object? result)
     {
-        if (TrySessionFunction(name, args, out result))
+        if (TrySessionFunction(name, args, out result) || TryServerFunction(name, args, out result))
         {
             return true;
         }
