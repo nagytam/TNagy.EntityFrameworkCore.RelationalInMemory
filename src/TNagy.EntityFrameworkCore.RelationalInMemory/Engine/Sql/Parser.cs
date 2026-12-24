@@ -55,7 +55,7 @@ internal sealed partial class Parser
 
         parser.DeclareVariables(variables ?? []);
         parser._records.UnionWith(records ?? []);
-        var statement = parser.Statement();
+        var statement = parser.StatementOptions(parser.Statement());
         parser.AcceptSymbol(";");
         parser.ExpectEnd();
         parser.ResolveNamedWindows(0, final: true);
@@ -385,7 +385,7 @@ internal sealed partial class Parser
     /// A query: one or more SELECTs joined by UNION, INTERSECT or EXCEPT, then the ORDER BY, LIMIT and OFFSET that apply
     /// to the whole result. Set operations associate to the left.
     /// </summary>
-    private QueryStmt Query()
+    private QueryStmt QueryExpression()
     {
         var query = QueryTerm();
         while (IsWord("UNION") || IsWord("INTERSECT") || IsWord("EXCEPT") || IsWord("MINUS"))
@@ -414,7 +414,7 @@ internal sealed partial class Parser
             withTies |= top.WithTies;
         }
 
-        var forJson = ForClauseJson();
+        var forJson = ForClauseJson() ?? ForClauseXml();
         var locking = forJson is null ? LockingClause() : null;
         if (orderBy.Count == 0 && limit is null && offset is null && !withTies && locking is null)
         {
@@ -527,10 +527,14 @@ internal sealed partial class Parser
     }
 
     /// <summary>A WITH clause followed by the query that reads the common table expressions.</summary>
-    private WithStmt With()
+    private QueryStmt With()
     {
         var (ctes, recursive) = CteList();
-        return new WithStmt(ctes, recursive, Query());
+        var body = Query();
+        // The recursion limit of the body's OPTION clause bounds the common table expressions too.
+        return body is OptionQueryStmt option
+            ? new OptionQueryStmt(new WithStmt(ctes, recursive, option.Query), option.MaxRecursion)
+            : new WithStmt(ctes, recursive, body);
     }
 
     private bool IsWriteStart() => IsWord("INSERT") || IsWord("UPDATE") || IsWord("DELETE") || IsWord("MERGE") || IsWord("REPLACE");
@@ -560,7 +564,8 @@ internal sealed partial class Parser
     private SelectStmt SelectCore()
     {
         ExpectWord("SELECT");
-        var distinct = AcceptWord("DISTINCT");
+        var calcFoundRows = SelectModifiers();
+        var distinct = AcceptWord("DISTINCT") || (IsMySqlDialect && AcceptWord("DISTINCTROW"));
         IReadOnlyList<Expr>? distinctOn = null;
         if (distinct && AcceptWord("ON"))
         {
@@ -574,6 +579,8 @@ internal sealed partial class Parser
         {
             AcceptWord("ALL");
         }
+
+        calcFoundRows |= SelectModifiers();
 
         // SQL Server's TOP (n) or TOP n, with WITH TIES. It limits the rows after the ORDER BY, so Query() applies it.
         Expr? top = null;
@@ -623,6 +630,7 @@ internal sealed partial class Parser
 
         var groupBy = new List<Expr>();
         IReadOnlyList<IReadOnlyList<Expr>>? groupingSets = null;
+        var withRollup = false;
         if (AcceptWord("GROUP"))
         {
             ExpectWord("BY");
@@ -663,6 +671,20 @@ internal sealed partial class Parser
                 }
             }
 
+            if (groupingSets is null && (IsMySqlDialect || IsSqlServerDialect) && IsWord("WITH") && (IsWord("ROLLUP", 1) || IsWord("CUBE", 1)) && !IsSymbol("(", 2))
+            {
+                var cube = IsWord("CUBE", 1);
+                if (cube && IsMySqlDialect)
+                {
+                    throw NotSupported("MySQL has no WITH CUBE.");
+                }
+
+                _index += 2;
+                groupingSets = cube ? Cube(groupBy) : Rollup(groupBy);
+                // MySQL returns each subtotal after the rows it totals.
+                withRollup = IsMySqlDialect;
+            }
+
             if (groupingSets is not null)
             {
                 // GroupBy holds every expression of every set, so the query is an aggregate query and the columns are known.
@@ -675,11 +697,14 @@ internal sealed partial class Parser
         WindowClause(windowStart);
         var qualify = AcceptWord("QUALIFY") ? Expression() : null;
 
-        var stmt = new SelectStmt(distinct, items, from, joins, where, groupBy, having, [], null, null, distinctOn, groupingSets, TopPercent: topPercent) { Hierarchy = hierarchy };
+        var stmt = new SelectStmt(distinct, items, from, joins, where, groupBy, having, [], null, null, distinctOn, groupingSets, TopPercent: topPercent) { Hierarchy = hierarchy, CalcFoundRows = calcFoundRows, RollupOrder = withRollup };
+        stmt = OracleOuterJoins(stmt);
         if (qualify is not null)
         {
             stmt = Qualified(stmt, qualify);
         }
+
+        stmt = ModelClause(stmt);
 
         if (top is not null)
         {
@@ -845,7 +870,7 @@ internal sealed partial class Parser
     /// <summary>A FROM list: the first table, then the joins, commas and NATURAL joins that follow it.</summary>
     private (FromSource First, List<JoinClause> Joins) FromAndJoins()
     {
-        var first = PivotClauses(Source());
+        var first = MatchRecognizeClause(PivotClauses(Source()));
         var joins = new List<JoinClause>();
         while (true)
         {
@@ -856,7 +881,7 @@ internal sealed partial class Parser
             }
 
             // CROSS APPLY and OUTER APPLY take a lateral subquery and no condition, as do JOIN LATERAL forms with ON.
-            var source = PivotClauses(Source(apply || AcceptWord("LATERAL")));
+            var source = MatchRecognizeClause(PivotClauses(Source(apply || AcceptWord("LATERAL"))));
             // A table function in a join may read the columns of the tables before it.
             if (source.Function is not null)
             {
@@ -865,7 +890,13 @@ internal sealed partial class Parser
 
             Expr? on = null;
             IReadOnlyList<string>? usingColumns = null;
-            if (!apply && kind != "CROSS" && !natural)
+            // MySQL's STRAIGHT_JOIN is an inner join, or a cross join when it has no condition.
+            if (kind == "STRAIGHT")
+            {
+                on = AcceptWord("ON") ? Expression() : null;
+                kind = on is null ? "CROSS" : "INNER";
+            }
+            else if (!apply && kind != "CROSS" && !natural)
             {
                 if (AcceptWord("USING"))
                 {
@@ -897,6 +928,11 @@ internal sealed partial class Parser
         if (AcceptSymbol(","))
         {
             return ("CROSS", false, false);
+        }
+
+        if (IsMySqlDialect && AcceptWord("STRAIGHT_JOIN"))
+        {
+            return ("STRAIGHT", false, false);
         }
 
         var natural = AcceptWord("NATURAL");
@@ -976,7 +1012,7 @@ internal sealed partial class Parser
         {
             alias = Identifier();
         }
-        else if (Peek().Kind == TokenKind.QuotedIdentifier || (Peek().Kind == TokenKind.Word && !ClauseWords.Contains(Peek().Text)))
+        else if (Peek().Kind == TokenKind.QuotedIdentifier || (Peek().Kind == TokenKind.Word && !ClauseWords.Contains(Peek().Text) && !IsDialectClause()))
         {
             alias = Identifier();
         }
@@ -1092,20 +1128,23 @@ internal sealed partial class Parser
             systemTime = SystemTimeClause();
         }
 
+        var flashback = Flashback();
+        systemTime ??= flashback;
         string alias = DefaultAlias(table);
         if (AcceptWord("AS"))
         {
             alias = Identifier();
         }
-        else if (!StartsSourceClause() && (Peek().Kind == TokenKind.QuotedIdentifier || (Peek().Kind == TokenKind.Word && !ClauseWords.Contains(Peek().Text))))
+        else if (!StartsSourceClause() && !IsDialectClause() && (Peek().Kind == TokenKind.QuotedIdentifier || (Peek().Kind == TokenKind.Word && !ClauseWords.Contains(Peek().Text))))
         {
             alias = Identifier();
         }
 
+        var index = IndexedBy();
         TableHints();
         var sample = Sample();
         TableHints();
-        return new FromSource(table, null, alias, SystemTime: systemTime, Sample: sample);
+        return new FromSource(table, null, alias, SystemTime: systemTime, Sample: sample) { Flashback = flashback is not null, IndexedBy = index };
     }
 
     /// <summary>
@@ -1193,24 +1232,61 @@ internal sealed partial class Parser
         return new JsonTableSpec(document, path, columns);
     }
 
-    /// <summary>The columns of JSON_TABLE or OPENJSON: each is a name, a type, and an optional path (PATH 'x' or a bare 'x').</summary>
+    /// <summary>
+    /// The columns of JSON_TABLE or OPENJSON: a name, a type and an optional path; FOR ORDINALITY; EXISTS PATH; ON EMPTY and
+    /// ON ERROR; and NESTED PATH 'path' COLUMNS (...).
+    /// </summary>
     private List<JsonTableColumn> JsonColumnList()
     {
         var columns = new List<JsonTableColumn>();
         do
         {
-            var name = Identifier();
-            var type = TypeName();
-            string? columnPath = null;
-            if (Peek().Kind == TokenKind.String || IsWord("PATH"))
+            if (IsWord("NESTED") && (Peek(1).Kind == TokenKind.String || IsWord("PATH", 1)))
             {
+                _index++;
                 AcceptWord("PATH");
-                if (Expression() is not Literal { Value: string text })
+                var nestedPath = JsonColumnPath();
+                if (AcceptWord("AS"))
                 {
-                    throw Error("A column path must be a string literal");
+                    Identifier();
                 }
 
-                columnPath = text;
+                ExpectWord("COLUMNS");
+                ExpectSymbol("(");
+                columns.Add(new JsonTableColumn(string.Empty, string.Empty, nestedPath) { Nested = JsonColumnList() });
+                ExpectSymbol(")");
+                continue;
+            }
+
+            var name = Identifier();
+            if (IsWord("FOR") && IsWord("ORDINALITY", 1))
+            {
+                _index += 2;
+                columns.Add(new JsonTableColumn(name, "int", null) { Ordinality = true });
+                continue;
+            }
+
+            var type = TypeName();
+            // TypeName reads the words of a type, so the column's own keywords are taken back from its end.
+            var exists = type.EndsWith(" EXISTS", StringComparison.OrdinalIgnoreCase);
+            type = exists ? type[..^7] : type;
+            var formatted = type.IndexOf(" FORMAT JSON", StringComparison.OrdinalIgnoreCase);
+            type = formatted > 0 ? type[..formatted] : type;
+            var column = new JsonTableColumn(name, type, Peek().Kind == TokenKind.String || AcceptWord("PATH") ? JsonColumnPath() : null) { Exists = exists };
+            while (IsWord("NULL") || IsWord("ERROR") || IsWord("DEFAULT"))
+            {
+                var word = Advance().Text.ToUpperInvariant();
+                var action = word == "DEFAULT" ? new JsonOnClause("DEFAULT", Unary()) : new JsonOnClause(word, null);
+                ExpectWord("ON");
+                if (AcceptWord("EMPTY"))
+                {
+                    column = column with { OnEmpty = action };
+                }
+                else
+                {
+                    ExpectWord("ERROR");
+                    column = column with { OnError = action };
+                }
             }
 
             if (AcceptWord("AS"))
@@ -1218,11 +1294,14 @@ internal sealed partial class Parser
                 ExpectWord("JSON");
             }
 
-            columns.Add(new JsonTableColumn(name, type, columnPath));
+            columns.Add(column);
         }
         while (AcceptSymbol(","));
         return columns;
     }
+
+    private string JsonColumnPath() =>
+        Advance() is { Kind: TokenKind.String } token ? token.Text : throw Error("A column path must be a string literal");
 
     private InsertStmt Insert()
     {
@@ -1355,13 +1434,14 @@ internal sealed partial class Parser
         ExpectWord("UPDATE");
         var table = Identifier();
         var alias = AcceptWord("AS") ? Identifier() : null;
+        var index = IndexedBy();
         ExpectWord("SET");
         var sets = AssignmentList();
         var output = Output();
         var from = AcceptWord("FROM") ? ParseFromItems() : null;
         var where = AcceptWord("WHERE") ? Expression() : null;
         var limit = RowLimitClause();
-        return new UpdateStmt(table, alias, sets, where, output ?? Returning(), from) { RowLimit = limit };
+        return new UpdateStmt(table, alias, sets, where, output ?? Returning(), from) { RowLimit = limit, IndexedBy = index };
     }
 
     private DeleteStmt Delete()
@@ -1370,11 +1450,12 @@ internal sealed partial class Parser
         AcceptWord("FROM");
         var table = Identifier();
         var alias = AcceptWord("AS") ? Identifier() : null;
+        var index = IndexedBy();
         var output = Output();
         var usingItems = AcceptWord("USING") ? ParseFromItems() : null;
         var where = AcceptWord("WHERE") ? Expression() : null;
         var limit = RowLimitClause();
-        return new DeleteStmt(table, alias, where, output ?? Returning(), usingItems) { RowLimit = limit };
+        return new DeleteStmt(table, alias, where, output ?? Returning(), usingItems) { RowLimit = limit, IndexedBy = index };
     }
 
     /// <summary>
@@ -3661,9 +3742,7 @@ internal sealed partial class Parser
             }
             else if (AcceptSymbol("["))
             {
-                var index = Expression();
-                ExpectSymbol("]");
-                expr = new SubscriptExpr(expr, index);
+                expr = Bracket(expr);
             }
             else if (AcceptWord("COLLATE"))
             {
@@ -3721,6 +3800,11 @@ internal sealed partial class Parser
                 return new Literal(token.Value);
 
             case TokenKind.Parameter:
+                if (Assignment() is { } assignment)
+                {
+                    return assignment;
+                }
+
                 _index++;
                 return new Parameter(token.Text);
 
@@ -3900,6 +3984,11 @@ internal sealed partial class Parser
 
     private Expr ColumnOrCall()
     {
+        if (OracleOuterColumn() is { } outer)
+        {
+            return outer;
+        }
+
         // Inside ON DUPLICATE KEY UPDATE, VALUES(column) is a function call, though VALUES is otherwise a reserved word.
         // LEFT and RIGHT are join words, but followed by ( in an expression they are the string functions.
         // SQLite's like(pattern, text) and glob(pattern, text) are functions with the names of the operators.

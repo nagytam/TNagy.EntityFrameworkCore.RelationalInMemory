@@ -334,6 +334,7 @@ you deploy to. `PRAGMA foreign_keys` cannot change inside a transaction, as in S
 | Aggregates | `FILTER (WHERE …)`, ordered-set `WITHIN GROUP` (`PERCENTILE_CONT`, `PERCENTILE_DISC`, `MODE`), `STDDEV`, `VARIANCE` (sample and population), `BOOL_AND`, `BOOL_OR`, `LISTAGG`, `ARRAY_AGG`, `JSON_ARRAYAGG` |
 | Dialect syntax | `QUALIFY`, `* EXCLUDE`, `GROUP BY ALL`, `CONNECT BY` with `LEVEL`, `INSERT ALL`, `MINUS`, `PIVOT`/`UNPIVOT`, `TABLESAMPLE`, named windows, `FOR JSON`, `TOP … PERCENT`, `ROWNUM`, table functions (`GENERATE_SERIES`, `UNNEST`, `STRING_SPLIT`, …) `WITH ORDINALITY`, `INTERVAL` date arithmetic, writable CTEs, Db2 `FINAL`/`OLD TABLE`, `CREATE TABLE AS` and `SELECT INTO` |
 | Query clauses | `FETCH FIRST n ROWS WITH TIES`, `DISTINCT ON (…)`, `GROUP BY ROLLUP`, `CUBE` and `GROUPING SETS` with `GROUPING()`, `CROSS APPLY`, `OUTER APPLY`, `LATERAL` subqueries, `JSON_TABLE` |
+| Dialect query syntax | `GROUPS` frames, array slices, `json_to_record` and related, `FOR XML`, `OPTION`, `WITH ROLLUP`, `@v :=`, `STRAIGHT_JOIN`, `FOUND_ROWS()`, `(+)` joins, `MATCH_RECOGNIZE`, a subset of `MODEL`, `json_each`/`json_tree`, `INDEXED BY`; see the coverage document |
 | Write statements | `MERGE` with `WHEN NOT MATCHED BY SOURCE` and `RETURNING`, `UPDATE … FROM`, `DELETE … USING`, `INSERT … ON CONFLICT` and `ON DUPLICATE KEY UPDATE`, `TRUNCATE TABLE` (with `RESTART IDENTITY`) |
 | Sequences | `CREATE SEQUENCE` (`START WITH`, `INCREMENT BY`, `MINVALUE`, `MAXVALUE`, `CYCLE`, `CACHE`), `ALTER SEQUENCE`, `DROP SEQUENCE`, `NEXTVAL`, `CURRVAL` and `NEXT VALUE FOR`. A sequence can be a column default. Values are not returned after a rollback, as in PostgreSQL and SQL Server |
 | Generated columns | `GENERATED ALWAYS AS (expression) [STORED \| VIRTUAL]` and MySQL's `AS (expression)`. The value is computed on every write. Writing the column directly is an error |
@@ -903,7 +904,11 @@ or dropping a column is refused while a check, a filtered index or a foreign key
     types, associative arrays with string keys, and exception conditions other than the constraint violations,
     `NO_DATA_FOUND` and `OTHERS`. A `BEFORE` trigger cannot skip a row of a table that other rows reference by foreign key.
     A database whose packages declare variables cannot be backed up.
-  - Queries: in `GRAPH_TABLE`, unbounded quantifiers and several paths in one `MATCH`, and a view over it.
+  - Queries: in `GRAPH_TABLE`, unbounded quantifiers and several paths in one `MATCH`, and a view over it. Flashback
+    queries on tables that are not system-versioned (no history is kept) and by SCN. In `MODEL`, `AUTOMATIC ORDER`,
+    `ITERATE`, reference models and rule `ORDER BY`; in `MATCH_RECOGNIZE`, `SUBSET`, `PERMUTE`, anchors and exclusions;
+    `FOR XML EXPLICIT`; set-returning JSON functions in the select list. SQL Server's default recursion limit of 100 is
+    not applied, only an explicit `MAXRECURSION`.
   - Search and specialised data: languages other than English in full-text search; spheres, reference systems and shapes
     other than points, lines and polygons in spatial functions; JSON relational duality views; change event streaming.
   - Behaviour: fuzzy matching is ordinal and case-sensitive; collations have only their case rule; date functions read

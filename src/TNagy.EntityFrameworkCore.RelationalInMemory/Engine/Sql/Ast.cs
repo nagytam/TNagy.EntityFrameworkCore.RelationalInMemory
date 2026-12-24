@@ -51,6 +51,9 @@ internal sealed record WindowFrame(bool Rows, WindowFrameBound Start, WindowFram
 {
     /// <summary>EXCLUDE CURRENT ROW, GROUP or TIES; null excludes nothing.</summary>
     public string? Exclude { get; init; }
+
+    /// <summary>A GROUPS frame: offsets count groups of rows with equal ORDER BY keys.</summary>
+    public bool Groups { get; init; }
 }
 
 /// <summary>
@@ -135,6 +138,19 @@ internal sealed record FromSource(
 {
     /// <summary>A table function's WITH ORDINALITY column.</summary>
     public bool Ordinality { get; init; }
+
+    /// <summary>The column definition list of json_to_record and json_to_recordset.</summary>
+    public IReadOnlyList<(string Name, string Type)>? ColumnDefinitions { get; init; }
+
+    /// <summary>True for Oracle's AS OF, so that a table without history is refused.</summary>
+    public bool Flashback { get; init; }
+
+    /// <summary>SQLite's INDEXED BY, which fails when the index does not exist.</summary>
+    public string? IndexedBy { get; init; }
+
+    public MatchRecognizeSpec? MatchRecognize { get; init; }
+
+    public ModelSpec? Model { get; init; }
 }
 
 /// <summary>TABLESAMPLE or SAMPLE: the percentage of rows (or the number, when <see cref="Rows"/>) to keep, with an optional seed.</summary>
@@ -166,7 +182,22 @@ internal sealed record TemporalSpec(string Kind, Expr? From, Expr? To);
 internal sealed record JsonTableSpec(Expr Document, Expr Path, IReadOnlyList<JsonTableColumn> Columns, bool OpenJson = false);
 
 /// <summary>One column of JSON_TABLE. The path defaults to the column's name, read as a member of each element.</summary>
-internal sealed record JsonTableColumn(string Name, string Type, string? Path);
+internal sealed record JsonTableColumn(string Name, string Type, string? Path)
+{
+    public bool Ordinality { get; init; }
+
+    public bool Exists { get; init; }
+
+    public JsonOnClause? OnEmpty { get; init; }
+
+    public JsonOnClause? OnError { get; init; }
+
+    /// <summary>The columns of NESTED PATH, whose path is <see cref="Path"/>.</summary>
+    public IReadOnlyList<JsonTableColumn>? Nested { get; init; }
+}
+
+/// <summary>NULL, ERROR or DEFAULT value ON EMPTY or ON ERROR.</summary>
+internal sealed record JsonOnClause(string Kind, Expr? Value);
 
 /// <summary>
 /// A join. <see cref="Kind"/> is INNER, LEFT, RIGHT, FULL or CROSS. <see cref="Using"/> holds the columns of a USING
@@ -201,6 +232,12 @@ internal sealed record SelectStmt(
     bool TopPercent = false) : QueryStmt
 {
     public Hierarchy? Hierarchy { get; init; }
+
+    /// <summary>MySQL's SQL_CALC_FOUND_ROWS: FOUND_ROWS() then counts the rows without the LIMIT.</summary>
+    public bool CalcFoundRows { get; init; }
+
+    /// <summary>MySQL's WITH ROLLUP lists each subtotal after its rows.</summary>
+    public bool RollupOrder { get; init; }
 }
 
 /// <summary>SELECT ... FOR JSON PATH | AUTO [, ROOT(name)] [, INCLUDE_NULL_VALUES] [, WITHOUT_ARRAY_WRAPPER].</summary>
@@ -261,12 +298,16 @@ internal sealed record UpdateStmt(
     FromItems? From = null) : Statement
 {
     public RowLimit? RowLimit { get; init; }
+
+    public string? IndexedBy { get; init; }
 }
 
 /// <summary>DELETE FROM table [USING ...] [WHERE ...] [RETURNING ...].</summary>
 internal sealed record DeleteStmt(string Table, string? Alias, Expr? Where, IReadOnlyList<SelectItem>? Returning, FromItems? Using = null) : Statement
 {
     public RowLimit? RowLimit { get; init; }
+
+    public string? IndexedBy { get; init; }
 }
 
 /// <summary>The tables after FROM (UPDATE ... FROM, or DELETE ... USING): the first table and the joins that follow it.</summary>

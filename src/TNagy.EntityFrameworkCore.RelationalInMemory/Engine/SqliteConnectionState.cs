@@ -12,6 +12,12 @@ internal sealed class SqliteConnectionState
 
     public long LastInsertRowId { get; set; }
 
+    /// <summary>What MySQL's FOUND_ROWS() returns.</summary>
+    public long FoundRows { get; set; }
+
+    /// <summary>MySQL's user variables, which last as long as the connection.</summary>
+    public Dictionary<string, object?> UserVariables { get; } = new(StringComparer.OrdinalIgnoreCase);
+
     /// <summary>The role statements run as; null is the superuser.</summary>
     public string? Role { get; set; }
 

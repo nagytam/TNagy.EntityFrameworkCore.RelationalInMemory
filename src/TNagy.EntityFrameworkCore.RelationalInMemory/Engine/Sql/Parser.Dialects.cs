@@ -76,6 +76,11 @@ internal sealed partial class Parser
             return new Call("CURRENT_TIMESTAMP", [], false, false);
         }
 
+        if (OracleOuterColumn() is { } outer)
+        {
+            return outer;
+        }
+
         if (!IsSymbol("(", 1))
         {
             return null;

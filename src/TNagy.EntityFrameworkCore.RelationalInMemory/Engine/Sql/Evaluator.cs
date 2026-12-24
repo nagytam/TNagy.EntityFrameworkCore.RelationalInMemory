@@ -195,6 +195,12 @@ internal static class Evaluator
             case Parameter parameter:
                 if (!ctx.Parameters.TryGetValue(parameter.Name, out var value))
                 {
+                    // A MySQL user variable set earlier on the connection reads like a parameter.
+                    if (ctx.Runner?.TryCallFunction("#USERVARIABLE", [parameter.Name], out var variable) == true)
+                    {
+                        return variable;
+                    }
+
                     throw new RelationalInMemoryException(
                         RelationalInMemoryErrorCode.NotFound,
                         $"No value was supplied for parameter '{parameter.Name}'.");

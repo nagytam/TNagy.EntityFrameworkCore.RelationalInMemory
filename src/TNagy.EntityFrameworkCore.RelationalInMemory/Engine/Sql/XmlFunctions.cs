@@ -244,7 +244,7 @@ internal static class XmlFunctions
     {
         var first = Evaluate(document, path);
         return first is IEnumerable items and not string
-            ? items.Cast<object>().OfType<XObject>().Select(n => n is XElement e ? e.Value : NodeText(n)).First()
+            ? items.Cast<object>().OfType<XObject>().Select(n => n switch { XElement e => e.Value, XDocument d => d.Root!.Value, _ => NodeText(n) }).First()
             : ScalarFunctions.S(first);
     }
 }

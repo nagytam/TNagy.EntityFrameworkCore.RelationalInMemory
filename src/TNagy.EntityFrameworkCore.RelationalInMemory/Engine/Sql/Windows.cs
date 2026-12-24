@@ -6,7 +6,7 @@ namespace TNagy.EntityFrameworkCore.RelationalInMemory.Engine.Sql;
 /// The window functions of one SELECT. The SELECT's units (its rows, or its groups in an aggregate query) are set once
 /// every unit exists; each window call is computed for all units the first time one of them asks for it.
 /// </summary>
-internal sealed class WindowSet
+internal sealed partial class WindowSet
 {
     private static readonly HashSet<string> RankingNames = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -264,6 +264,11 @@ internal sealed class WindowSet
         }
 
         var frame = call.Frame;
+        if (frame.Groups)
+        {
+            return GroupsFrame(call, frame, part, p, current);
+        }
+
         var rows = frame.Rows;
         long Offset(WindowFrameBound bound) => ArgumentLong(bound.Offset!, current, "window frame");
         // A RANGE frame with an offset compares the ORDER BY value: in the sort direction, the rows at most that far before or after.
