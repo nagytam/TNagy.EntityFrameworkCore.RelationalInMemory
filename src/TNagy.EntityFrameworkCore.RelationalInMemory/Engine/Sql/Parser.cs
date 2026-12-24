@@ -1252,6 +1252,10 @@ internal sealed partial class Parser
 
         ExpectWord("INTO");
         var table = Identifier();
+        if (IsMySqlFamily && AcceptWord("SET"))
+        {
+            return InsertSet(table, ignore, replace);
+        }
 
         var columns = new List<string>();
         if (AcceptSymbol("("))
@@ -1328,53 +1332,19 @@ internal sealed partial class Parser
 
         ExpectWord("CONFLICT");
         IReadOnlyList<string>? target = IsSymbol("(") ? IdentifierList() : null;
+        var constraint = target is null ? ConflictConstraint() : null;
 
         ExpectWord("DO");
         if (AcceptWord("NOTHING"))
         {
-            return new UpsertClause(target, DoNothing: true, Sets: [], Where: null);
+            return new UpsertClause(target, DoNothing: true, Sets: [], Where: null) { Constraint = constraint };
         }
 
         ExpectWord("UPDATE");
-        ExpectWord("SET");
-        var sets = new List<(string Column, Expr Value)>();
-        do
-        {
-            var column = Identifier();
-            ExpectSymbol("=");
-            sets.Add((column, Expression()));
-        }
-        while (AcceptSymbol(","));
-
-        var where = AcceptWord("WHERE") ? Expression() : null;
-        return new UpsertClause(target, DoNothing: false, sets, where);
-    }
-
-    private UpdateStmt Update()
-    {
-        ExpectWord("UPDATE");
-        var table = Identifier();
-        var alias = AcceptWord("AS") ? Identifier() : null;
         ExpectWord("SET");
         var sets = AssignmentList();
-        var output = Output();
-        var from = AcceptWord("FROM") ? ParseFromItems() : null;
         var where = AcceptWord("WHERE") ? Expression() : null;
-        var limit = RowLimitClause();
-        return new UpdateStmt(table, alias, sets, where, output ?? Returning(), from) { RowLimit = limit };
-    }
-
-    private DeleteStmt Delete()
-    {
-        ExpectWord("DELETE");
-        AcceptWord("FROM");
-        var table = Identifier();
-        var alias = AcceptWord("AS") ? Identifier() : null;
-        var output = Output();
-        var usingItems = AcceptWord("USING") ? ParseFromItems() : null;
-        var where = AcceptWord("WHERE") ? Expression() : null;
-        var limit = RowLimitClause();
-        return new DeleteStmt(table, alias, where, output ?? Returning(), usingItems) { RowLimit = limit };
+        return new UpsertClause(target, DoNothing: false, sets, where) { Constraint = constraint };
     }
 
     /// <summary>
@@ -1617,7 +1587,8 @@ internal sealed partial class Parser
 
         ExpectWord("AS");
         var query = Query();
-        return new CreateViewStmt(name, columns, query, TextFrom(startToken), orReplace);
+        var check = CheckOption();
+        return new CreateViewStmt(name, columns, query, TextFrom(startToken), orReplace) { CheckOption = check };
     }
 
     /// <summary>
@@ -2838,12 +2809,29 @@ internal sealed partial class Parser
     }
 
     /// <summary>A comma-separated list of column = value pairs, as in SET.</summary>
-    private List<(string Column, Expr Value)> AssignmentList()
+    private List<(string Column, Expr Value)> AssignmentList(List<string?>? qualifiers = null)
     {
         var sets = new List<(string Column, Expr Value)>();
         do
         {
+            if (IsSymbol("("))
+            {
+                RowAssignment(sets, qualifiers);
+                continue;
+            }
+
             var column = Identifier();
+            if (qualifiers is not null)
+            {
+                string? qualifier = null;
+                if (AcceptSymbol("."))
+                {
+                    (qualifier, column) = (column, Identifier());
+                }
+
+                qualifiers.Add(qualifier);
+            }
+
             ExpectSymbol("=");
             sets.Add((column, Expression()));
         }
@@ -3770,6 +3758,10 @@ internal sealed partial class Parser
         var word = Peek().Text.ToUpperInvariant();
         switch (word)
         {
+            case "ROW" when IsSymbol("(", 1):
+                _index++;
+                return RowConstructor();
+
             case "NULL":
                 _index++;
                 return new Literal(null);

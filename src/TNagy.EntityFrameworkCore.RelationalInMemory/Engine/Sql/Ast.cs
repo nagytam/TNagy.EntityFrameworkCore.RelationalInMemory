@@ -88,7 +88,7 @@ internal sealed record SubscriptExpr(Expr Operand, Expr Index) : Expr;
 /// <summary>An array constructor, <c>ARRAY[1, 2]</c>.</summary>
 internal sealed record ArrayExpr(IReadOnlyList<Expr> Items) : Expr;
 
-/// <summary>A parenthesised row, <c>(a, b)</c>. A row is only an operand of OVERLAPS.</summary>
+/// <summary>A parenthesised row, <c>(a, b)</c>. A row is an operand of a comparison, IN or OVERLAPS.</summary>
 internal sealed record RowExpr(IReadOnlyList<Expr> Items) : Expr;
 
 internal abstract record Statement;
@@ -235,7 +235,11 @@ internal sealed record UpsertClause(
     IReadOnlyList<string>? Target,
     bool DoNothing,
     IReadOnlyList<(string Column, Expr Value)> Sets,
-    Expr? Where);
+    Expr? Where)
+{
+    /// <summary>PostgreSQL's ON CONFLICT ON CONSTRAINT name, which names the target instead of its columns.</summary>
+    public string? Constraint { get; init; }
+}
 
 /// <summary>
 /// INSERT INTO table (columns) VALUES (...), (...) or a query, with ON CONFLICT or OR IGNORE, and RETURNING.
@@ -249,7 +253,14 @@ internal sealed record InsertStmt(
     QueryStmt? Query = null,
     UpsertClause? Upsert = null,
     bool IgnoreConflicts = false,
-    bool ReplaceConflicts = false) : Statement;
+    bool ReplaceConflicts = false) : Statement
+{
+    /// <summary>The WHERE clauses of the views written through WITH CHECK OPTION, over the columns of <see cref="Table"/>.</summary>
+    public IReadOnlyList<Expr>? ViewChecks { get; init; }
+
+    /// <summary>True when a view above has CASCADED CHECK OPTION, so every view below is checked too.</summary>
+    public bool CascadeChecks { get; init; }
+}
 
 /// <summary>UPDATE table SET column = value, ... [WHERE ...] [RETURNING ...].</summary>
 internal sealed record UpdateStmt(
@@ -261,12 +272,30 @@ internal sealed record UpdateStmt(
     FromItems? From = null) : Statement
 {
     public RowLimit? RowLimit { get; init; }
+
+    /// <summary>MySQL's UPDATE t1, t2 or UPDATE t1 JOIN t2: <see cref="From"/> holds every table, the written ones too.</summary>
+    public bool Joined { get; init; }
+
+    /// <summary>The table or alias written before each SET column, or null. One per item of <see cref="Sets"/> when set.</summary>
+    public IReadOnlyList<string?>? SetQualifiers { get; init; }
+
+    /// <inheritdoc cref="InsertStmt.ViewChecks"/>
+    public IReadOnlyList<Expr>? ViewChecks { get; init; }
+
+    /// <inheritdoc cref="InsertStmt.CascadeChecks"/>
+    public bool CascadeChecks { get; init; }
 }
 
 /// <summary>DELETE FROM table [USING ...] [WHERE ...] [RETURNING ...].</summary>
 internal sealed record DeleteStmt(string Table, string? Alias, Expr? Where, IReadOnlyList<SelectItem>? Returning, FromItems? Using = null) : Statement
 {
     public RowLimit? RowLimit { get; init; }
+
+    /// <summary>
+    /// The tables a multi-table DELETE removes rows from, named by table or alias, when <see cref="Using"/> holds every
+    /// table. Null for an ordinary DELETE.
+    /// </summary>
+    public IReadOnlyList<string>? Targets { get; init; }
 }
 
 /// <summary>The tables after FROM (UPDATE ... FROM, or DELETE ... USING): the first table and the joins that follow it.</summary>
@@ -434,7 +463,11 @@ internal sealed record DropSequenceStmt(string Name, bool IfExists) : Statement;
 internal sealed record TruncateStmt(string Table, bool RestartIdentity, bool Cascade = false) : Statement;
 
 /// <summary>CREATE [OR REPLACE] VIEW name [(columns)] AS query.</summary>
-internal sealed record CreateViewStmt(string Name, string[]? Columns, QueryStmt Query, string Sql, bool OrReplace) : Statement;
+internal sealed record CreateViewStmt(string Name, string[]? Columns, QueryStmt Query, string Sql, bool OrReplace) : Statement
+{
+    /// <summary>"LOCAL" or "CASCADED" for WITH CHECK OPTION; null without it.</summary>
+    public string? CheckOption { get; init; }
+}
 
 internal sealed record DropViewStmt(string Name, bool IfExists) : Statement;
 

@@ -182,7 +182,11 @@ internal sealed record ExclusionDef(
 internal sealed record TempDef(string Name, string OnCommit, long Ordinal = 0);
 
 /// <summary>A view: a named query. <see cref="Sql"/> is the CREATE statement as written, kept for the DDL of a backup.</summary>
-internal sealed record ViewDef(string Name, string[]? Columns, QueryStmt Query, string Sql, long Ordinal);
+internal sealed record ViewDef(string Name, string[]? Columns, QueryStmt Query, string Sql, long Ordinal)
+{
+    /// <summary>"LOCAL" or "CASCADED" for WITH CHECK OPTION; null without it.</summary>
+    public string? CheckOption { get; init; }
+}
 
 /// <summary>A stored procedure parameter. <see cref="Default"/> is used when a call leaves the parameter out.</summary>
 internal sealed record ProcedureParam(string Name, string Type, Expr? Default, bool Output = false);

@@ -327,6 +327,7 @@ internal sealed partial class Executor
                 NestingDepth = NestingDepth + 1,
                 ConnectionState = ConnectionState,
                 _readsTransitionTables = true,
+                _suppressedInstead = _suppressedInstead,
             };
             foreach (var body in trigger.Body)
             {

@@ -79,6 +79,15 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
         FetchStmt fetch => Fetch(fetch),
         HandlerStmt handler => Handle(handler),
         SelectIntoStmt into => SelectInto(into),
+        UpdateStmt update when IsJoined(update) => Statement(() => UpdateJoined(update)),
+        DeleteStmt delete when IsJoined(delete) => Statement(() => DeleteJoined(delete)),
+        InsertStmt write when InsteadOfTable(write.Table, "INSERT") => InsertInsteadOfTable(write),
+        UpdateStmt write when InsteadOfTable(write.Table, "UPDATE") => UpdateInsteadOfTable(write),
+        DeleteStmt write when InsteadOfTable(write.Table, "DELETE") => DeleteInsteadOfTable(write),
+        MergeStmt { Target.Table: { } target } when InsteadOfTable(target, null) =>
+            throw Unsupported($"MERGE into {target}, which has an INSTEAD OF trigger, is not supported."),
+        InsertStmt { ViewChecks: not null } view when InsteadOf(view.Table, "INSERT") => throw Unsupported($"A check option cannot reach the INSTEAD OF trigger of {view.Table}."),
+        UpdateStmt { ViewChecks: not null } view when InsteadOf(view.Table, "UPDATE") => throw Unsupported($"A check option cannot reach the INSTEAD OF trigger of {view.Table}."),
         InsertStmt view when InsteadOf(view.Table, "INSERT") => InsertInstead(view),
         UpdateStmt view when InsteadOf(view.Table, "UPDATE") => UpdateInstead(view),
         DeleteStmt view when InsteadOf(view.Table, "DELETE") => DeleteInstead(view),
@@ -173,7 +182,14 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
         }
 
         var ordinal = existing is ViewDef prior ? prior.Ordinal : _catalog.NextOrdinal();
-        _catalog.SetObject(key, new ViewDef(s.Name, s.Columns, s.Query, s.Sql, ordinal));
+        var view = new ViewDef(s.Name, s.Columns, s.Query, s.Sql, ordinal) { CheckOption = s.CheckOption };
+        if (s.CheckOption is not null)
+        {
+            // The check needs a view that rows can be written through.
+            UpdatableView(view);
+        }
+
+        _catalog.SetObject(key, view);
         return QueryResult.Empty();
     }
 
@@ -329,7 +345,7 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
         var definition = s.Definition;
         if (definition.Instead && _catalog.FindObject("view:" + definition.Table) is not ViewDef)
         {
-            throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotSupported, "INSTEAD OF triggers are supported on views only.");
+            RequireInsteadOfTable(definition);
         }
 
         if (!definition.Instead)
@@ -1486,7 +1502,7 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
         Demand(table.Def.Name, "SELECT");
         var rowIds = Visible(table, IndexedRowIds(table, where, source.Alias) ?? table.Rows.Keys.ToList());
         var rows = rowIds.Select(id => RowEvaluator.WithRowId(table.Def, table.Rows[id], id)).ToList();
-        return (scope, rows);
+        return _tracked?.Contains(source) == true ? Tracked(source, scope, rows, rowIds) : (scope, rows);
     }
 
     private static object?[] Concat(object?[] left, object?[] right)
@@ -1526,7 +1542,8 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
             ? Enumerable.Range(0, def.Columns.Count).ToArray()
             : s.Columns.Select(c => WritableColumnIndex(def, c)).ToArray();
 
-        IReadOnlyList<string>? target = s.Upsert?.Target;
+        using var viewChecks = Checking(def, s.ViewChecks);
+        IReadOnlyList<string>? target = s.Upsert?.Constraint is { } constraint ? ConstraintColumns(table, constraint) : s.Upsert?.Target;
         if (target is not null && !table.HasUniqueKeyOn(target))
         {
             throw new RelationalInMemoryException(
@@ -1695,6 +1712,7 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
             Demand(def.Name, "SELECT");
         }
 
+        using var viewChecks = Checking(def, s.ViewChecks);
         if (s.From is not null)
         {
             return UpdateFrom(s, table, s.From);
@@ -2157,6 +2175,7 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
         }
 
         CheckRow(table.Def, row);
+        CheckViewOption(table.Def, row);
         CheckPolicies(table.Def, row, "UPDATE");
         CheckBlockPredicates(table.Def, row, "AFTER UPDATE");
         CheckBlockPredicates(table.Def, table.Rows[rowId], "BEFORE UPDATE");
@@ -2177,6 +2196,7 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
         }
 
         CheckRow(table.Def, row);
+        CheckViewOption(table.Def, row);
         CheckPolicies(table.Def, row, "INSERT");
         CheckBlockPredicates(table.Def, row, "AFTER INSERT");
         CheckExclusions(table, row, null);

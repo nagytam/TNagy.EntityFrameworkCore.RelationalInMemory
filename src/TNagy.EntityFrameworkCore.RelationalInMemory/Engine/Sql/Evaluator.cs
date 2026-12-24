@@ -141,7 +141,7 @@ internal sealed class EvalContext
 
 /// <summary>Evaluates SQL expressions with three-valued logic.</summary>
 /// <remarks>Booleans are returned as 1 or 0, and an unknown result as NULL, the same as in SQL.</remarks>
-internal static class Evaluator
+internal static partial class Evaluator
 {
     private static readonly HashSet<string> AggregateNames = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -240,7 +240,10 @@ internal static class Evaluator
                 return ArrayValues.Format(arrayExpr.Items.Select(item => Eval(item, ctx)).ToList());
 
             case RowExpr:
-                throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotSupported, "A row value is only supported as an operand of OVERLAPS.");
+                throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotSupported, "A row value is only supported in a comparison, IN or OVERLAPS.");
+
+            case RowFieldExpr field:
+                return RowValues(field.Row, ctx, field.Count)[field.Index];
 
             case CaseExpr caseExpr:
                 return EvalCase(caseExpr, ctx);
@@ -419,6 +422,11 @@ internal static class Evaluator
             }
 
             return left is null || right is null ? null : Bool(false);
+        }
+
+        if ((binary.Left is RowExpr || binary.Right is RowExpr) && IsRowComparison(binary.Op))
+        {
+            return EvalRowComparison(binary, ctx);
         }
 
         var a = Eval(binary.Left, ctx);
@@ -697,6 +705,11 @@ internal static class Evaluator
             return Bool(inExpr.Negated);
         }
 
+        if (inExpr.Operand is RowExpr row)
+        {
+            return EvalRowIn(row, inExpr, ctx);
+        }
+
         var operand = Eval(inExpr.Operand, ctx);
         if (operand is null)
         {
@@ -772,6 +785,11 @@ internal static class Evaluator
     /// </summary>
     private static object? EvalQuantified(Quantified quantified, EvalContext ctx)
     {
+        if (quantified.Left is RowExpr rowLeft)
+        {
+            return EvalRowQuantified(rowLeft, quantified, ctx);
+        }
+
         var left = Eval(quantified.Left, ctx);
         IEnumerable<object?> candidates;
         if (quantified.Select is not null)

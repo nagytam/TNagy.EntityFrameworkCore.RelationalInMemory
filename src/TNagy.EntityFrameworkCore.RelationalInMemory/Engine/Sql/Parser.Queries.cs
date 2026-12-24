@@ -239,6 +239,7 @@ internal sealed partial class Parser
         || (IsWord("SAMPLE") && IsSymbol("(", 1))
         || ((IsWord("PIVOT") || IsWord("UNPIVOT")) && (IsSymbol("(", 1) || IsWord("INCLUDE", 1)))
         || (IsWord("WITH") && IsSymbol("(", 1))
+        || (IsWord("WITH") && (IsWord("CHECK", 1) || IsWord("CASCADED", 1) || IsWord("LOCAL", 1)))
         || (IsWord("START") && IsWord("WITH", 1))
         || ((IsWord("USE") || IsWord("FORCE") || IsWord("IGNORE")) && (IsWord("INDEX", 1) || IsWord("KEY", 1)));
 

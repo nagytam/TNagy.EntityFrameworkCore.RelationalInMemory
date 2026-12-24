@@ -398,9 +398,10 @@ internal sealed partial class Executor
 
     private Statement ThroughView(InsertStmt s, ViewDef view)
     {
-        var (_, table, columns) = UpdatableView(view);
+        var (query, table, columns) = UpdatableView(view);
         var targets = s.Columns.Count == 0 ? columns.Select(c => c.Base).ToList() : s.Columns.Select(c => BaseColumn(columns, view, c)).ToList();
-        return s with { Table = table, Columns = targets, Returning = Returned(s.Returning, view, columns) };
+        var (checks, cascade) = ViewChecksThrough(s.ViewChecks, s.CascadeChecks, view, query, columns);
+        return s with { Table = table, Columns = targets, Returning = Returned(s.Returning, view, columns), ViewChecks = checks, CascadeChecks = cascade };
     }
 
     private static Expr? Restrict(Expr? own, Expr? condition, ViewDef view, List<(string View, string Base)> columns)
@@ -417,7 +418,17 @@ internal sealed partial class Executor
         var (query, table, columns) = UpdatableView(view);
         var sets = s.Sets.Select(set => (BaseColumn(columns, view, set.Column), Expressions.Rewrite(set.Value, c =>
             c.Table is null || c.Table.Equals(view.Name, StringComparison.OrdinalIgnoreCase) ? new ColumnRef(null, BaseColumn(columns, view, c.Column)) : c))).ToList();
-        return s with { Table = table, Alias = null, Sets = sets, Where = Restrict(s.Where, query.Where, view, columns), Returning = Returned(s.Returning, view, columns) };
+        var (checks, cascade) = ViewChecksThrough(s.ViewChecks, s.CascadeChecks, view, query, columns);
+        return s with
+        {
+            Table = table,
+            Alias = null,
+            Sets = sets,
+            Where = Restrict(s.Where, query.Where, view, columns),
+            Returning = Returned(s.Returning, view, columns),
+            ViewChecks = checks,
+            CascadeChecks = cascade,
+        };
     }
 
     private Statement ThroughView(DeleteStmt s, ViewDef view)
