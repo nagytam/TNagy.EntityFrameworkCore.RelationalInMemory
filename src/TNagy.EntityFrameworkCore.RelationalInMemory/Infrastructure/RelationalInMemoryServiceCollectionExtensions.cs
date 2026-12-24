@@ -10,6 +10,7 @@ using Microsoft.EntityFrameworkCore.Migrations;
 using Microsoft.EntityFrameworkCore.Query;
 using Microsoft.EntityFrameworkCore.Query.Internal;
 using Microsoft.EntityFrameworkCore.Storage;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.EntityFrameworkCore.Update;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -57,6 +58,10 @@ public static class RelationalInMemoryServiceCollectionExtensions
             .TryAdd<IMigrationsSqlGenerator, RelationalInMemoryMigrationsSqlGenerator>();
 
         builder.TryAddCoreServices();
+
+        // string.Contains, StartsWith and EndsWith: EF Core's own translator does not produce LIKE for them here.
+        serviceCollection.TryAddEnumerable(
+            ServiceDescriptor.Scoped<IMethodCallTranslatorPlugin, RelationalInMemoryStringLikeTranslatorPlugin>());
 
         return serviceCollection;
     }

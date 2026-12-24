@@ -6,7 +6,16 @@ internal static class RowEvaluator
     private static readonly IReadOnlyDictionary<string, object?> NoParameters = new Dictionary<string, object?>();
 
     public static Scope ScopeOf(TableDef table, string? alias = null) =>
-        new(table.Columns.Select(c => new ScopeColumn(alias ?? table.Name, c.Name, c.Collation)).ToList());
+        new(table.Columns.Select(c => new ScopeColumn(alias ?? table.Name, c.Name, c.Collation, ExactDecimal: IsNumeric(c))).ToList());
+
+    /// <summary>
+    /// True when a column compares as a number: an exact decimal type in the other dialects, and a NUMERIC, INTEGER or REAL
+    /// affinity in SQLite. SQLite converts a text operand compared with such a column, as it does here.
+    /// </summary>
+    private static bool IsNumeric(ColumnDef column) =>
+        StoreTypes.IsExactDecimal(column.StoreType)
+        || (DialectScope.Current == RelationalInMemoryCompatibility.Sqlite
+            && column.Affinity is ColumnAffinity.Numeric or ColumnAffinity.Integer or ColumnAffinity.Real);
 
     /// <summary>
     /// The scope of a table with SQLite's rowid: a last column named rowid, unless the table has a column of that name.

@@ -152,7 +152,8 @@ Rules that apply to the types:
   value with `InvalidValue` (SQL Server's error 8152, PostgreSQL's 22001, and so on). The limit is the number of
   characters. An unsized or `max` column is unbounded. SQLite stores long values and ignores the size, as SQLite does.
 - **Exact decimals.** In every dialect except `Sqlite`, `decimal`, `numeric` and `NUMBER(p, s)` with a scale are stored as
-  their exact text, so no digit is lost. In `Sqlite` mode they have NUMERIC affinity and are stored as numbers. The consequence is that `ORDER BY` on a decimal column sorts its text, not its value. This is a limitation
+  their exact text, so no digit is lost. In `Sqlite` mode they have NUMERIC affinity and are stored as numbers. Comparisons (`=`, `<`, `BETWEEN`, `IN`) with a decimal column read its text as a number, so `Balance > 5` is
+  true for `10.50`. `ORDER BY` on a decimal column still sorts its text, not its value. This is a limitation
   of the engine, not of the dialect.
 - **Integers.** Integer types accept any integer width. The engine does not check that a value fits in the declared
   width: `smallint` accepts 100000. Overflow is not emulated.

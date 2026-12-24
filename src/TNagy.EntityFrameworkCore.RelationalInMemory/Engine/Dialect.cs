@@ -136,6 +136,50 @@ internal static class Dialect
         },
     };
 
+    /// <summary>
+    /// The type name of a text column. Without a declared size it is the unbounded text type; with one (HasMaxLength)
+    /// it is the dialect's sized type. SQLite keeps TEXT, because it ignores declared sizes.
+    /// </summary>
+    public static string TextTypeName(RelationalInMemoryCompatibility c, int? size)
+    {
+        if (size is null || c == RelationalInMemoryCompatibility.Sqlite)
+        {
+            return TypeName(c, StoreKind.Text);
+        }
+
+        var n = size.Value.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        return c switch
+        {
+            RelationalInMemoryCompatibility.SqlServer => $"nvarchar({n})",
+            RelationalInMemoryCompatibility.Oracle => $"VARCHAR2({n})",
+            RelationalInMemoryCompatibility.Db2 => $"VARCHAR({n})",
+            _ => $"varchar({n})",
+        };
+    }
+
+    /// <summary>
+    /// The type name of a decimal column. Without a declared precision it is the default (18, 2) of the dialect. SQLite
+    /// has no declared precision, so it keeps NUMERIC.
+    /// </summary>
+    public static string DecimalTypeName(RelationalInMemoryCompatibility c, int? precision, int? scale)
+    {
+        if (precision is null || c == RelationalInMemoryCompatibility.Sqlite)
+        {
+            return TypeName(c, StoreKind.Decimal);
+        }
+
+        var p = precision.Value.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        var s = (scale ?? 0).ToString(System.Globalization.CultureInfo.InvariantCulture);
+        return c switch
+        {
+            RelationalInMemoryCompatibility.SqlServer => $"decimal({p}, {s})",
+            RelationalInMemoryCompatibility.PostgreSql => $"numeric({p}, {s})",
+            RelationalInMemoryCompatibility.Oracle => $"NUMBER({p}, {s})",
+            RelationalInMemoryCompatibility.Db2 => $"DECIMAL({p}, {s})",
+            _ => $"decimal({p}, {s})",
+        };
+    }
+
     private static string MySqlTypeName(StoreKind kind) => kind switch
     {
         StoreKind.Int16 => "smallint",
