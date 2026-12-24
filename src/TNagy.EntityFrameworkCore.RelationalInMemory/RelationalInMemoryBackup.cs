@@ -3,7 +3,6 @@ using System.Data.Common;
 using System.Globalization;
 using System.Text;
 using System.Xml;
-using Microsoft.EntityFrameworkCore.Storage;
 using TNagy.EntityFrameworkCore.RelationalInMemory.Data;
 using TNagy.EntityFrameworkCore.RelationalInMemory.Engine;
 
@@ -109,6 +108,16 @@ internal static class RelationalInMemoryBackup
             writer.WriteEndElement();
         }
 
+        foreach (var (name, state) in session.SequenceStates())
+        {
+            writer.WriteStartElement("Sequence");
+            writer.WriteAttributeString("name", name);
+            writer.WriteAttributeString("value", state.Next.ToString(CultureInfo.InvariantCulture));
+            writer.WriteAttributeString("start", state.Start.ToString(CultureInfo.InvariantCulture));
+            writer.WriteAttributeString("exhausted", state.Exhausted ? "true" : "false");
+            writer.WriteEndElement();
+        }
+
         writer.WriteEndElement();
 
         writer.WriteEndElement();
@@ -144,7 +153,7 @@ internal static class RelationalInMemoryBackup
         writer.WriteEndElement();
     }
 
-    internal static void Restore(DbConnection connection, Stream source, Func<IDbContextTransaction> beginTransaction)
+    internal static void Restore(DbConnection connection, Stream source, Func<DbTransaction> beginTransaction)
     {
         using var reader = XmlReader.Create(source, new XmlReaderSettings
         {
@@ -175,7 +184,7 @@ internal static class RelationalInMemoryBackup
 
         // Disposing an uncommitted transaction rolls it back, so any failure below leaves the database unchanged.
         using var transaction = beginTransaction();
-        var tx = transaction.GetDbTransaction();
+        var tx = transaction;
         var cleared = false;
         var afterRows = new List<string>();
 
@@ -293,9 +302,15 @@ internal static class RelationalInMemoryBackup
                 continue;
             }
 
-            var table = reader.GetAttribute("table") ?? throw new InvalidDataException("A sequence has no table.");
             var value = long.Parse(reader.GetAttribute("value") ?? throw new InvalidDataException("A sequence has no value."), CultureInfo.InvariantCulture);
-            session.SetSequence(table, value);
+            if (reader.GetAttribute("name") is { } name)
+            {
+                var start = long.Parse(reader.GetAttribute("start") ?? throw new InvalidDataException("A sequence has no start."), CultureInfo.InvariantCulture);
+                session.SetSequenceState(name, value, start, reader.GetAttribute("exhausted") == "true");
+                continue;
+            }
+
+            session.SetSequence(reader.GetAttribute("table") ?? throw new InvalidDataException("A sequence has no table."), value);
         }
     }
 

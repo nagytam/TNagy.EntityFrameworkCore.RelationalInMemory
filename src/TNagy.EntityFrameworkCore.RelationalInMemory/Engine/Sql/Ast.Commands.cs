@@ -27,6 +27,16 @@ internal sealed record ListenStmt(string? Channel, bool Listen) : Statement, ICo
 
 internal sealed record NotifyStmt(string Channel, string Payload) : Statement, ICommandStmt;
 
+/// <summary>BACKUP, RESTORE or RESTORE VERIFYONLY. The connection's session runs it, not the executor.</summary>
+internal sealed record DatabaseFileStmt(string Action, Expr? Database, Expr Path) : Statement
+{
+    /// <summary>True when an existing file is not to be overwritten.</summary>
+    public bool KeepExisting { get; init; }
+
+    /// <summary>True when the path is a TiDB storage URL.</summary>
+    public bool Url { get; init; }
+}
+
 internal sealed record PrintStmt(Expr Message) : Statement, ICommandStmt;
 
 /// <summary>WAITFOR DELAY or, with <paramref name="Time"/>, WAITFOR TIME.</summary>

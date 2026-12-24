@@ -103,7 +103,7 @@ public static class RelationalInMemoryBackupExtensions
             session.ForeignKeys = false;
             try
             {
-                RelationalInMemoryBackup.Restore(connection, stream, () => database.BeginTransaction());
+                RelationalInMemoryBackup.Restore(connection, stream, () => database.BeginTransaction().GetDbTransaction());
             }
             finally
             {

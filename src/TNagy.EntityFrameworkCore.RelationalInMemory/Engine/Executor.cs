@@ -59,6 +59,7 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
 
     private QueryResult Dispatch(Statement statement) => statement switch
     {
+        DatabaseFileStmt file => throw Unsupported($"{file.Action} runs only as a statement of a command, not inside procedural code."),
         ForceRowSecurityStmt force => ForceRowSecurity(force),
         AlterObjectStmt alter => AlterObject(alter),
         RedefineStmt redefine => Redefine(redefine),
@@ -432,6 +433,12 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
     /// </summary>
     private bool FireTriggers(TableData table, string @event, bool before, object?[]? oldRow, object?[]? newRow)
     {
+        // A restore writes rows back as they were: what a trigger did to them is already there.
+        if (ConnectionState?.IgnoreSecurityPolicies == true)
+        {
+            return true;
+        }
+
         var triggers = _catalog.Objects.OfType<TriggerDef>()
             .Where(t => t.Before == before && !t.Instead && !t.PerStatement && !t.Disabled
                 && t.Events.Contains(@event, StringComparer.OrdinalIgnoreCase)

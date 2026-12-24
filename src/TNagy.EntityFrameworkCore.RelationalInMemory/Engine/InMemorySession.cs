@@ -96,6 +96,9 @@ internal sealed partial class InMemorySession : IDisposable
             case NoOpStmt:
                 return QueryResult.Empty();
 
+            case DatabaseFileStmt file:
+                return RunDatabaseFile(file, parameters);
+
             // Changing the identity or a setting writes nothing, so a read-only database allows it.
             case SetRoleStmt or SetSettingStmt or SessionContextStmt:
                 return new Executor(ReadCatalog(), parameters, ForeignKeys) { ConnectionState = _sqliteState }.Run(statement);
@@ -362,6 +365,12 @@ internal sealed partial class InMemorySession : IDisposable
     {
         var tables = catalog.Tables.OrderBy(t => t.Def.Name, StringComparer.OrdinalIgnoreCase).ToList();
         var objects = new List<SchemaObject>();
+        // Sequences come first: a column default may take its values from one.
+        foreach (var (name, state) in catalog.Sequences.Definitions())
+        {
+            objects.Add(new SchemaObject("sequence", name, Ddl.CreateSequence(name, state, compatibility)) { Replay = true });
+        }
+
         foreach (var table in tables)
         {
             objects.Add(new SchemaObject("table", table.Def.Name, Ddl.CreateTable(table.Def, compatibility), table.Def.Name));
@@ -429,7 +438,7 @@ internal sealed partial class InMemorySession : IDisposable
                 case PermissionDef grant:
                     objects.AddRange(GrantObjects(grant, compatibility));
                     break;
-                case OwnerDef owner when !owner.Object.StartsWith("sequence::", StringComparison.Ordinal):
+                case OwnerDef owner:
                     objects.Add(new SchemaObject("index", "owner " + owner.Object, OwnerSql(catalog, owner)) { Security = true });
                     break;
                 case RowSecurityDef security:
@@ -471,15 +480,11 @@ internal sealed partial class InMemorySession : IDisposable
         return objects;
     }
 
-    /// <summary>The statements that make one grantee's privileges on one object. Sequences are not saved, so nor are their grants.</summary>
+    /// <summary>The statements that make one grantee's privileges on one object.</summary>
     private static IEnumerable<SchemaObject> GrantObjects(PermissionDef grant, RelationalInMemoryCompatibility compatibility)
     {
-        if (grant.Object.StartsWith("sequence::", StringComparison.Ordinal))
-        {
-            yield break;
-        }
-
         var target = grant.Object == PermissionDef.AllTables ? "*.*"
+            : grant.Object.StartsWith("sequence::", StringComparison.Ordinal) ? "SEQUENCE " + grant.Object["sequence::".Length..]
             : grant.Object == "routine::*" ? "ALL FUNCTIONS IN SCHEMA public"
             : grant.Object.StartsWith("routine::", StringComparison.Ordinal) ? "FUNCTION " + grant.Object["routine::".Length..]
             : grant.Object == "schema::" ? "SCHEMA public"
@@ -514,6 +519,10 @@ internal sealed partial class InMemorySession : IDisposable
             name = name["routine::".Length..];
             kind = catalog.FindObject("procedure:" + name) is null ? "FUNCTION" : "PROCEDURE";
         }
+        else if (name.StartsWith("sequence::", StringComparison.Ordinal))
+        {
+            (kind, name) = ("SEQUENCE", name["sequence::".Length..]);
+        }
         else if (catalog.FindObject("view:" + name) is not null)
         {
             kind = "VIEW";
@@ -528,6 +537,20 @@ internal sealed partial class InMemorySession : IDisposable
             .Where(t => t.Def.Columns.Any(c => c.Autoincrement))
             .Select(t => (t.Def.Name, t.Sequence))
             .ToList();
+
+    /// <summary>Where each sequence stands, which a backup writes after the rows.</summary>
+    internal IReadOnlyList<(string Name, SequenceStore.Definition State)> SequenceStates() => ReadCatalog().Sequences.Definitions();
+
+    /// <summary>Puts a sequence where a backup says it stood.</summary>
+    internal void SetSequenceState(string name, long next, long start, bool exhausted) =>
+        Mutate(catalog =>
+        {
+            // Sequences are not copied with the catalog, so a restore that fails has to put this one back itself.
+            var sequences = catalog.Sequences;
+            var before = sequences.Definitions().FirstOrDefault(s => s.Name.Equals(name, StringComparison.OrdinalIgnoreCase)).State;
+            sequences.SetState(name, next, start, exhausted);
+            catalog.OnRollback(() => sequences.SetState(name, before.Next, before.Start, before.Exhausted));
+        });
 
     /// <summary>The names of a table's generated columns. Their values are computed, so a backup leaves them out.</summary>
     internal IReadOnlySet<string> GeneratedColumns(string table) =>

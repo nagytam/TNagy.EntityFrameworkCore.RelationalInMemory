@@ -365,7 +365,7 @@ you deploy to. `PRAGMA foreign_keys` cannot change inside a transaction, as in S
 | Triggers | `CREATE [OR REPLACE] TRIGGER name BEFORE\|AFTER INSERT\|UPDATE\|DELETE [OR …] ON table [FOR EACH ROW] [WHEN (condition)] AS BEGIN … END` (also `INSTEAD OF` on a view, `FOR EACH STATEMENT`, and the SQL Server form `ON table AFTER … AS`), and `DROP TRIGGER [IF EXISTS] name [ON table]`. Row triggers read `NEW.col` and `OLD.col`; statement triggers read the `inserted` and `deleted` tables. Each reference is bound as a parameter, so row values are never written into the SQL text. A BEFORE trigger can change the row with `SET NEW.col = …`. Nesting is limited to 16 levels. Dropping a table drops its triggers |
 | JSON | `ISJSON`, `JSON_MODIFY`, `JSON_SET`, `JSON_INSERT`, `JSON_REPLACE`, `JSON_REMOVE`, `JSON_EXTRACT`, `JSON_LENGTH`, `JSON_KEYS`, `JSON_CONTAINS` and `JSON_MERGE_PATCH` (RFC 7396). `OPENJSON(doc [, path]) [WITH (…)]` returns one row per element, with key, value and type columns when there is no `WITH` clause. `JSON_TABLE` also works. `JSON_MODIFY` with a NULL value removes the property |
 | XML | `XMLPARSE`, `XMLSERIALIZE`, `XMLELEMENT` (with `XMLATTRIBUTES`), `XMLFOREST`, `XMLCONCAT`, `XPATH`, `XMLEXISTS`, `XMLQUERY` (with `PASSING` and `RETURNING CONTENT`), and the SQL Server methods `.value(path, type)`, `.query(path)` and `.exist(path)` on a column. XML is stored as text, and XPath is evaluated by .NET's XPath engine |
-| Backup | XML backup and restore that keeps the schema, indexes, keys, id counters, views, procedures and triggers |
+| Backup | XML backup and restore that keeps the schema, indexes, keys, id counters, sequences, views, procedures and triggers, also run by SQL [`BACKUP` and `RESTORE`](#backup-and-restore-statements) |
 | Dialects | Seven values of `RelationalInMemoryCompatibility`: SQL, types, identity, paging, NULL, text, error and length rules as above |
 
 The complete list, with the test that covers each behaviour, is in
@@ -883,6 +883,24 @@ operations that migrations generate are supported:
 `ALTER TABLE` in SQL can also drop a primary key that no foreign key refers to, and add a generated column.
 See [ALTER support](#alter-support) for what renaming and dropping a column do.
 
+### BACKUP and RESTORE statements
+
+| Dialect | Statements |
+|---------|------------|
+| SQL Server, Azure Synapse | `BACKUP DATABASE db TO DISK = 'file'`, `RESTORE DATABASE db FROM DISK = 'file'`, `RESTORE VERIFYONLY FROM DISK = 'file'` |
+| TiDB | `BACKUP DATABASE db \| * TO 'local:///file'`, `RESTORE DATABASE db \| * FROM 'local:///file'` |
+| SQLite | `VACUUM INTO 'file'` |
+| H2 | `BACKUP TO 'file'` |
+
+- The file is the XML that `BackupToXml` writes, not the real database's format, so restore it with `RestoreFromXml` or
+  with `RESTORE` above. It must be under the system temporary directory, and only a superuser may run these statements.
+- `RESTORE` replaces the whole database: what was created after the backup is gone. It cannot run in a transaction, and a
+  restore that fails changes nothing. `RestoreFromXml` differs: it replaces rows and creates what is missing.
+- A file holds one backup. It is overwritten unless `WITH NOINIT` is given; `VACUUM INTO` never overwrites.
+- `WITH` options that say how to write media (`COMPRESSION`, `CHECKSUM`, `STATS`, `MOVE` and the like) change nothing.
+  `DIFFERENTIAL`, `NORECOVERY`, `BACKUP LOG` and several files are refused.
+- What `BackupToXml` cannot save is refused here too, such as system-versioned and partitioned tables.
+
 ### ALTER support
 
 - **Columns.** `RENAME COLUMN` also rewrites the checks, generated expressions and index filters that use the column.
@@ -928,13 +946,13 @@ See [ALTER support](#alter-support) for what renaming and dropping a column do.
     (accepted and not stored). A role other than a superuser cannot create objects, alter a table (even one it owns, apart
     from row level security), create policies, read or write files, back up, or write through a view. Grants on columns do
     not count for `MERGE`, `ON CONFLICT DO UPDATE` and the `RETURNING` of an insert, which need the table privilege.
-    Sequence grants are not backed up, because sequences are not. A table named in a policy's condition cannot be renamed.
+    A table named in a policy's condition cannot be renamed.
   - Procedural code: access to a package variable from outside its package or through `INTO`, package variables of record
     or collection types, records or objects nested in records or collections, object methods and object columns, `KEYSET`
     and `DYNAMIC` cursors, `WHERE CURRENT OF`, and MySQL handlers other than `NOT FOUND`. A `BEFORE` trigger cannot skip a
     row of a table that other rows reference by foreign key. A database whose packages declare variables, types, cursors or
     an initialisation block, or call their members without the package name, cannot be backed up.
-  - Commands: `ATTACH`, `DETACH`, `BACKUP`, `RESTORE`, `KILL`, `COPY` to `STDOUT` or from `STDIN`, index reads of
+  - Commands: `ATTACH`, `DETACH`, `KILL`, transaction log, differential and file backups, `COPY` to `STDOUT` or from `STDIN`, index reads of
     `HANDLER`, and `DBCC` other than checks, cache clearing and `CHECKIDENT`. A cursor reads the rows as they were when it opened.
   - Data changes: joined `UPDATE` and `DELETE` write tables only (not views), with no `ORDER BY` or `LIMIT`. `MERGE`,
     joined writes, `OUTPUT` and `UPDATE … FROM` are refused on a table with an `INSTEAD OF` trigger. `ON CONFLICT ON
@@ -997,6 +1015,8 @@ correction of an earlier bug.
   role fails.
 - **Constraints and settings.** `NOT VALID` and `WITH NOCHECK` no longer check existing rows. `SET CONSTRAINTS` is refused;
   it was ignored.
+- **Backups.** They now hold sequences with their position, grants and owners, and a restore no longer fires triggers for
+  the rows it writes back.
 - **ALTER.** `DROP COLUMN` of an indexed or checked column now succeeds outside SQLite and SQL Server, and `RENAME COLUMN`
   of a checked column succeeds. A test that expected the refusal now fails.
 - **Procedural code.** `SELECT INTO` returning several rows fails in Oracle and MySQL, `NO_DATA_FOUND` no longer catches
@@ -1149,8 +1169,8 @@ fresh.Database.RestoreFromXml("fixture.xml");
 Streams work as well: `BackupToXml(Stream)` and `RestoreFromXml(Stream)`.
 
 **What is stored.** The file records the schema of every table and index as DDL, each row with a type for
-every value, and the `AUTOINCREMENT` counters, so an id that was deleted before the backup is not handed out
-again after a restore. Integers, reals, text, blobs and NULLs round-trip exactly. Text that XML cannot carry
+every value, the `AUTOINCREMENT` counters, so an id that was deleted before the backup is not handed out
+again after a restore, and each sequence with its position. Integers, reals, text, blobs and NULLs round-trip exactly. Text that XML cannot carry
 unchanged, such as control characters, carriage returns, or unpaired surrogates, is base64-encoded, so those
 values also round-trip.
 

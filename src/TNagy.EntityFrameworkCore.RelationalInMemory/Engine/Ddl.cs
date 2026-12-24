@@ -197,6 +197,18 @@ internal static class Ddl
     private static string Columns(RelationalInMemoryCompatibility compatibility, IEnumerable<string> names) =>
         string.Join(", ", names.Select(n => Quote(compatibility, n)));
 
+    /// <summary>A sequence with its step and bounds. Where it stands is restored separately.</summary>
+    public static string CreateSequence(string name, SequenceStore.Definition sequence, RelationalInMemoryCompatibility compatibility)
+    {
+        var invariant = System.Globalization.CultureInfo.InvariantCulture;
+        // A start within the bounds, which ALTER SEQUENCE may have moved away from where the sequence stands.
+        var start = sequence.Minimum ?? sequence.Maximum ?? sequence.Next;
+        return string.Create(invariant, $"CREATE SEQUENCE {Quote(compatibility, name)} START WITH {start} INCREMENT BY {sequence.Increment}")
+            + (sequence.Minimum is { } minimum ? " MINVALUE " + minimum.ToString(invariant) : string.Empty)
+            + (sequence.Maximum is { } maximum ? " MAXVALUE " + maximum.ToString(invariant) : string.Empty)
+            + (sequence.Cycle ? " CYCLE" : string.Empty);
+    }
+
     private static string Quote(RelationalInMemoryCompatibility compatibility, string identifier) =>
         Dialect.Quote(compatibility, identifier);
 }

@@ -105,6 +105,9 @@ public sealed class BusyDatabaseSimulation
             || word.Equals("PRAGMA", StringComparison.OrdinalIgnoreCase)
             || word.Equals("EXPLAIN", StringComparison.OrdinalIgnoreCase)
             || word.Equals("SHOW", StringComparison.OrdinalIgnoreCase)
+            // A backup only reads, and so does checking one.
+            || word.Equals("BACKUP", StringComparison.OrdinalIgnoreCase)
+            || (word.Equals("RESTORE", StringComparison.OrdinalIgnoreCase) && text.Contains("VERIFYONLY", StringComparison.OrdinalIgnoreCase))
             || ConnectionCommands.Contains(word.ToString());
     }
 

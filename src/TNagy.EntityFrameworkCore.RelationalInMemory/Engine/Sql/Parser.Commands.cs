@@ -57,8 +57,12 @@ internal sealed partial class Parser
             "HANDLER" => TableHandler(),
             "ATTACH" or "DETACH" when IsSqliteSyntax => throw NotSupported(
                 "ATTACH and DETACH are not supported: a connection has one database. Open another connection for another database."),
-            "BACKUP" or "RESTORE" when IsTransactSqlSyntax => throw NotSupported(
-                "BACKUP and RESTORE are not supported. Use the BackupToXml and RestoreFromXml methods."),
+            "BACKUP" when IsTransactSqlSyntax || _compatibility is RelationalInMemoryCompatibility.TiDb or RelationalInMemoryCompatibility.H2
+                => BackupOrRestore(),
+            "RESTORE" when IsTransactSqlSyntax || _compatibility == RelationalInMemoryCompatibility.TiDb => BackupOrRestore(),
+            "BACKUP" or "RESTORE" => throw NotSupported(
+                $"{_compatibility} has no such statement. Use the BackupToXml and RestoreFromXml methods."),
+            "VACUUM" when IsSqliteSyntax && (IsWord("INTO", 1) || IsWord("INTO", 2)) => VacuumInto(),
             "KILL" when IsTransactSqlSyntax || IsMySqlSyntax => throw NotSupported("KILL is not supported: connections have no process ids."),
             "DBCC" => Dbcc(),
             "FLASHBACK" => FlashbackTable(),
