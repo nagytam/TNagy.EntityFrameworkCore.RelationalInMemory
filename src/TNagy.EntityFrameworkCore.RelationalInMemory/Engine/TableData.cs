@@ -329,6 +329,12 @@ internal sealed class TableData
     /// <summary>The unique maps that apply to a row. A partial index only covers rows its filter accepts.</summary>
     private IEnumerable<(string Name, string[] Columns, bool Filtered)> KeyMaps(object?[] row)
     {
+        // Redshift and Snowflake declare primary and unique keys without enforcing them: no key map rejects a duplicate.
+        if (!Dialect.EnforcesKeys(DialectScope.Current))
+        {
+            yield break;
+        }
+
         if (Def.PrimaryKey is not null)
         {
             yield return (PrimaryKeyMap, Def.PrimaryKey, false);

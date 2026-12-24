@@ -343,7 +343,9 @@ internal sealed class AlterTableRunner
     {
         var current = _catalog.Get(table);
         var expression = check.Expression ?? throw NotSupported("The check constraint has no expression.");
-        foreach (var row in current.Rows.Values)
+        // Redshift and Snowflake declare a check constraint without enforcing it, so the existing rows are not tested.
+        IEnumerable<object?[]> rows = Dialect.EnforcesChecks(DialectScope.Current) ? current.Rows.Values : Array.Empty<object?[]>();
+        foreach (var row in rows)
         {
             if (RowEvaluator.Predicate(expression, current.Def, row) == false)
             {

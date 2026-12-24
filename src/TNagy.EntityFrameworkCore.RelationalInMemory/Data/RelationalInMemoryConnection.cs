@@ -152,7 +152,8 @@ public sealed class RelationalInMemoryConnection : DbConnection
             _holdsConnectionPlace = true;
         }
 
-        _session = new InMemorySession(_database, _foreignKeys, _compatibility, _settings.Clock);
+        // The session enforces foreign keys only when the option is on and the dialect enforces them (Redshift and Snowflake do not).
+        _session = new InMemorySession(_database, _foreignKeys && Dialect.EnforcesForeignKeys(_compatibility), _compatibility, _settings.Clock);
         _state = ConnectionState.Open;
     }
 

@@ -320,6 +320,17 @@ internal static class Evaluator
     }
 
     /// <summary>The result of dividing by zero: NULL in the MySQL family and the SQLite emulation, an error elsewhere.</summary>
+    /// <summary>The result of <c>/</c> by zero: infinity in DuckDB, signed by the numerator; otherwise <see cref="DivideByZero"/>.</summary>
+    private static object? QuotientByZero(double numerator)
+    {
+        if (Dialect.DivideByZeroIsInfinity(DialectScope.Current))
+        {
+            return numerator > 0 ? double.PositiveInfinity : numerator < 0 ? double.NegativeInfinity : double.NaN;
+        }
+
+        return DivideByZero();
+    }
+
     private static object? DivideByZero()
     {
         if (Dialect.DivideByZeroIsNull(DialectScope.Current))
@@ -608,7 +619,7 @@ internal static class Evaluator
                 case "/":
                     if (ly == 0)
                     {
-                        return DivideByZero();
+                        return QuotientByZero(lx);
                     }
 
                     // MySQL and Oracle divide to a fraction; the other dialects truncate an integer quotient.
@@ -630,7 +641,7 @@ internal static class Evaluator
             "+" => dx + dy,
             "-" => dx - dy,
             "*" => dx * dy,
-            "/" => dy == 0 ? DivideByZero() : dx / dy,
+            "/" => dy == 0 ? QuotientByZero(dx) : dx / dy,
             "%" => dy == 0 ? DivideByZero() : dx % dy,
             "DIV" => dy == 0 ? DivideByZero() : (long)Math.Truncate(dx / dy),
             _ => throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotSupported, $"Unknown operator {op}."),

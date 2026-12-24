@@ -2147,7 +2147,9 @@ internal sealed class Executor : ISubqueryRunner, ISequenceHost
         }
 
         var context = new EvalContext(RowEvaluator.ScopeOf(def), row, _parameters, null);
-        foreach (var check in def.Checks)
+        // Redshift and Snowflake do not enforce CHECK constraints: they are declared, and a row that breaks one is accepted.
+        var checks = Dialect.EnforcesChecks(DialectScope.Current) ? def.Checks : Array.Empty<CheckDef>();
+        foreach (var check in checks)
         {
             if (check.Expression is not null && Evaluator.Predicate(check.Expression, context) == false)
             {

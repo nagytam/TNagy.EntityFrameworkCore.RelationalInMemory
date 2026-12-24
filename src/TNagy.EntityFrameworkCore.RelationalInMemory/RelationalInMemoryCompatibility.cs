@@ -30,4 +30,31 @@ public enum RelationalInMemoryCompatibility
 
     /// <summary>SQLite: double-quoted identifiers, LIMIT/OFFSET, INTEGER/TEXT/REAL/BLOB storage, AUTOINCREMENT, no length limits, NULLs sort first.</summary>
     Sqlite,
+
+    /// <summary>
+    /// Firebird 3.0 or later: double-quoted identifiers, OFFSET/FETCH FIRST, GENERATED AS IDENTITY, case-sensitive text,
+    /// NULLs sort first, and foreign keys with NO ACTION (no RESTRICT).
+    /// </summary>
+    Firebird,
+
+    /// <summary>DuckDB: PostgreSQL-style SQL, VARCHAR without a length (the length is ignored), DOUBLE division, NULLs sort last.</summary>
+    DuckDb,
+
+    /// <summary>H2 2.x in its default mode: double-quoted identifiers, LIMIT/OFFSET, case-sensitive text, NULLs sort first.</summary>
+    H2,
+
+    /// <summary>HSQLDB 2.x: double-quoted identifiers, LIMIT/OFFSET, case-sensitive text, NULLs sort first.</summary>
+    HsqlDb,
+
+    /// <summary>
+    /// Amazon Redshift: PostgreSQL-derived SQL with IDENTITY(1, 1). Primary, unique and foreign keys and check constraints
+    /// are declared but not enforced, as the database documents; NOT NULL is enforced.
+    /// </summary>
+    Redshift,
+
+    /// <summary>
+    /// Snowflake: double-quoted identifiers, AUTOINCREMENT, NUMBER types and TIMESTAMP_NTZ/TIMESTAMP_TZ. Primary, unique and
+    /// foreign keys and check constraints are declared but not enforced, as the database documents; NOT NULL is enforced.
+    /// </summary>
+    Snowflake,
 }
