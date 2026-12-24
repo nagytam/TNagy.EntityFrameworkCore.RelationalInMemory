@@ -51,6 +51,20 @@ internal sealed partial class Executor
 
     private void Define(ScriptedDef definition) => _catalog.SetObject(definition.Key, definition with { Ordinal = _catalog.NextOrdinal() });
 
+    // ---- row level security ----
+
+    /// <summary>
+    /// A table's rows are read through its parent without the row level security of either, so a table that has row
+    /// level security or a security predicate cannot become a parent.
+    /// </summary>
+    private void RefuseSecuredParent(string table)
+    {
+        if (_catalog.FindObject("rls:" + table) is RowSecurityDef { Enabled: true } || HasSecurityPredicate(table))
+        {
+            throw Unsupported($"A table cannot inherit from {table}, which has row level security.");
+        }
+    }
+
     // ---- creating ----
 
     private QueryResult CreateHierarchy(CreateHierarchyStmt s)
@@ -83,6 +97,7 @@ internal sealed partial class Executor
                 }
 
                 var inherited = _catalog.Get(parent).Def;
+                RefuseSecuredParent(inherited.Name);
                 MergeColumns(columns, inherited.Columns);
                 checks.AddRange(inherited.Checks.Where(c => checks.All(x => x.Sql != c.Sql)));
             }

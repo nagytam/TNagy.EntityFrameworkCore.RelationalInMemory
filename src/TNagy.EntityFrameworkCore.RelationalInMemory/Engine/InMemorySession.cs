@@ -257,6 +257,7 @@ internal sealed partial class InMemorySession : IDisposable
     public void Commit()
     {
         var transaction = RequireTransaction();
+        List<Signal> signals = [];
         try
         {
             if (transaction.Working is not null)
@@ -274,6 +275,7 @@ internal sealed partial class InMemorySession : IDisposable
             }
 
             KeepCursors();
+            signals.AddRange(_pendingSignals);
         }
         catch (RelationalInMemoryException exception)
         {
@@ -281,11 +283,11 @@ internal sealed partial class InMemorySession : IDisposable
         }
         finally
         {
+            // A commit that fails sends none of them.
+            _pendingSignals.Clear();
             EndTransaction(transaction);
         }
 
-        var signals = _pendingSignals.ToList();
-        _pendingSignals.Clear();
         Apply(signals);
     }
 
@@ -386,7 +388,7 @@ internal sealed partial class InMemorySession : IDisposable
                     objects.Add(new SchemaObject("trigger", trigger.Name, trigger.Sql));
                     if (trigger.Disabled)
                     {
-                        objects.Add(new SchemaObject("index", "disabled " + trigger.Name, $"ALTER TABLE {trigger.Table} DISABLE TRIGGER {trigger.Name}", trigger.Table));
+                        objects.Add(new SchemaObject("index", "disabled " + trigger.Name, $"ALTER TABLE {trigger.Table} DISABLE TRIGGER {trigger.Name}", trigger.Table) { Replay = true });
                     }
 
                     break;
@@ -583,7 +585,7 @@ internal sealed partial class InMemorySession : IDisposable
     }
 
     /// <summary>One table or index of the schema, with the DDL that creates it.</summary>
-    internal sealed record SchemaObject(string Type, string Name, string Sql, string? Table = null, bool Security = false);
+    internal sealed record SchemaObject(string Type, string Name, string Sql, string? Table = null, bool Security = false, bool Replay = false);
 
     private QueryResult RunTransactionStatement(TransactionStmt statement)
     {

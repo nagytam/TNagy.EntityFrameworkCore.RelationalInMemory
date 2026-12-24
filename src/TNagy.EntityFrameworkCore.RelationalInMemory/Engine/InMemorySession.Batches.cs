@@ -34,6 +34,11 @@ internal sealed partial class InMemorySession
         return result;
     }
 
+    /// <summary>The statements of a command, read with the catalog this session sees.</summary>
+    internal List<(Statement Statement, string Text)> ParseCommand(string sql) => Parser.ParseBatch(sql, _compatibility, UserType, FindObject);
+
+    internal Statement? PreparedStatement(string name) => _sqliteState.Prepared.GetValueOrDefault(name).Statement;
+
     private UserTypeDef? UserType(string name) => ReadCatalog().FindObject("type:" + name) as UserTypeDef;
 
     private object? FindObject(string key) => ReadCatalog().FindObject(key);

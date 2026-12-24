@@ -252,6 +252,7 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
     private QueryResult DropProcedure(DropProcedureStmt s)
     {
         var key = "procedure:" + s.Name;
+        RefuseSynonymDrop(key, s.Name);
         if (_catalog.FindObject(key) is not ProcedureDef)
         {
             if (s.IfExists)
@@ -1567,7 +1568,8 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
         {
             var catalogColumns = new[] { "type", "name", "tbl_name", "rootpage", "sql" };
             var catalogRows = InMemorySession.SchemaObjectsOf(_catalog, RelationalInMemoryCompatibility.Sqlite)
-                .Where(o => !o.Security)
+                // Entries that only replay security or a disabled trigger for a backup are not schema objects.
+                .Where(o => !o.Security && !o.Replay)
                 .Select(o => (object?[])[o.Type, o.Name, o.Table ?? o.Name, 0L, o.Sql])
                 .ToList();
             return (new Scope(catalogColumns.Select(c => new ScopeColumn(source.Alias, c)).ToList()), catalogRows);

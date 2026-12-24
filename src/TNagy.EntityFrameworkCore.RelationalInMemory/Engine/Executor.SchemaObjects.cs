@@ -108,6 +108,8 @@ internal sealed partial class Executor
                 throw Unsupported("Triggers on a partitioned table are not supported.");
             case RowSecurityStmt security when Parent(security.Table) is not null:
                 throw Unsupported("Row level security on a partitioned or parent table is not supported.");
+            case SecurityPolicyStmt policy when policy.Changes.Any(c => c.Verb != "DROP" && Parent(c.Predicate.Table) is not null):
+                throw Unsupported("A security predicate on a partitioned or parent table is not supported.");
         }
 
         return null;
@@ -126,6 +128,15 @@ internal sealed partial class Executor
     private void RefuseSynonym(string name)
     {
         if (_catalog.FindObject("synonym:" + name) is not null && !_catalog.Contains(name))
+        {
+            throw Unsupported($"{name} is a synonym: use the name of the object.");
+        }
+    }
+
+    /// <summary>A drop removes the object stored under the name itself, so a synonym's name would remove nothing.</summary>
+    private void RefuseSynonymDrop(string key, string name)
+    {
+        if (_catalog.FindObject("synonym:" + name) is not null && !_catalog.ObjectKeys.Contains(key, StringComparer.OrdinalIgnoreCase))
         {
             throw Unsupported($"{name} is a synonym: use the name of the object.");
         }

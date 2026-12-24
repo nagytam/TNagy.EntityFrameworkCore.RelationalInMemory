@@ -13,15 +13,19 @@ public sealed partial class RelationalInMemoryCommand
     private string ClassificationText()
     {
         var text = CommandText;
-        if (_connection is not { } connection || !Parser.SupportsBatches(connection.Compatibility))
+        if (_connection is not { } connection)
         {
             return text;
         }
 
-        // A command that already reads as a write, and does not start with a variable, needs no parsing.
+        // Only a command that starts like a read, a variable or EXECUTE needs parsing. The others already read as writes.
         var start = text.AsSpan().TrimStart();
-        if (!BusyDatabaseSimulation.IsReadStatement(text)
-            && !start.StartsWith("DECLARE", StringComparison.OrdinalIgnoreCase) && !start.StartsWith("SET", StringComparison.OrdinalIgnoreCase))
+        var executes = start.StartsWith("EXECUTE", StringComparison.OrdinalIgnoreCase);
+        var batch = Parser.SupportsBatches(connection.Compatibility)
+            && (BusyDatabaseSimulation.IsReadStatement(text)
+                || start.StartsWith("DECLARE", StringComparison.OrdinalIgnoreCase)
+                || start.StartsWith("SET", StringComparison.OrdinalIgnoreCase));
+        if (!executes && !batch)
         {
             return text;
         }
@@ -29,7 +33,8 @@ public sealed partial class RelationalInMemoryCommand
         List<(Statement Statement, string Text)> statements;
         try
         {
-            statements = Parser.ParseBatch(text, connection.Compatibility);
+            // With the catalog, as execution parses it: a table variable of a table type only reads that way.
+            statements = connection.Session.ParseCommand(text);
         }
         catch (RelationalInMemoryException)
         {
@@ -37,7 +42,7 @@ public sealed partial class RelationalInMemoryCommand
             return text;
         }
 
-        if (statements.Count == 1 && statements[0].Statement is not (DeclareStmt or SetVariableStmt))
+        if (statements.Count == 1 && statements[0].Statement is not (DeclareStmt or SetVariableStmt or ExecutePreparedStmt))
         {
             return text;
         }
@@ -45,7 +50,9 @@ public sealed partial class RelationalInMemoryCommand
         foreach (var (statement, source) in statements)
         {
             if (statement is not (DeclareStmt or SetVariableStmt or AssignSelectStmt or TransactionStmt or NoOpStmt)
-                && !BusyDatabaseSimulation.IsReadStatement(source))
+                && !(statement is ExecutePreparedStmt execute
+                    ? OnlyReads(Prepared(connection, statements, execute.Name))
+                    : BusyDatabaseSimulation.IsReadStatement(source)))
             {
                 return source;
             }
@@ -53,4 +60,18 @@ public sealed partial class RelationalInMemoryCommand
 
         return "SELECT";
     }
+
+    /// <summary>The statement EXECUTE runs: one this command prepares, else one the session holds.</summary>
+    private static Statement? Prepared(RelationalInMemoryConnection connection, List<(Statement Statement, string Text)> statements, string name) =>
+        statements.Select(s => s.Statement).OfType<PrepareStmt>().LastOrDefault(p => p.Name.Equals(name, StringComparison.OrdinalIgnoreCase)) is { } made
+            ? made.Body
+            : connection.Session.PreparedStatement(name);
+
+    private static bool OnlyReads(Statement? statement) => statement switch
+    {
+        SelectStmt or SetOpStmt or ForJsonStmt or ForXmlStmt or ExplainStmt => true,
+        OptionQueryStmt option => OnlyReads(option.Query),
+        WithStmt with => with.Ctes.All(cte => OnlyReads(cte.Query)) && OnlyReads(with.Body),
+        _ => false,
+    };
 }

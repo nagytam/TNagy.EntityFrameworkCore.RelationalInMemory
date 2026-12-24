@@ -279,6 +279,7 @@ internal sealed partial class Executor
             "TYPE" or "DOMAIN" => "type:",
             _ => "materialized:",
         } + s.Name;
+        RefuseSynonymDrop(key, s.Name);
         if (_catalog.FindObject(key) is null)
         {
             return s.IfExists
