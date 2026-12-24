@@ -881,7 +881,7 @@ operations that migrations generate are supported:
 - Data and SQL: `InsertData`, `UpdateData`, `DeleteData` and `Sql`.
 
 `ALTER TABLE` in SQL can also drop a primary key that no foreign key refers to, and add a generated column.
-Not supported: identity columns added after the table is created. Renaming
+Renaming
 or dropping a column is refused while a check, a filtered index or a foreign key of another table still uses it.
 
 ## Limitations
@@ -968,6 +968,17 @@ Code written against earlier versions may see these differences. Each one matche
 correction of an earlier bug.
 
 - **`^`** is the power operator for `PostgreSql`, `CockroachDb`, `Redshift` and `DuckDb`. It was XOR. Use `#` for XOR.
+- **Several statements and new commands.** A command with several statements now runs instead of failing, and the
+  connection has `InfoMessage` and `Notification` events.
+- **Stricter privileges.** A restricted role needs `USAGE` on PostgreSQL schemas other than `public`, grants on sequences
+  (and on routines in SQL Server, MySQL and Oracle), and `SELECT` on the columns an `UPDATE` reads. `OWNER TO` an unknown
+  role fails.
+- **Constraints and settings.** `NOT VALID` and `WITH NOCHECK` no longer check existing rows. `SET CONSTRAINTS` is refused;
+  it was ignored.
+- **Procedural code.** `SELECT INTO` returning several rows fails in Oracle and MySQL, `NO_DATA_FOUND` no longer catches
+  other not-found errors, and PostgreSQL's top-level `EXECUTE name` runs a prepared statement, not a procedure.
+- **Stricter dialects.** SQL Server refuses row comparisons, including a list of rows after `IN`. A second identity column
+  is refused outside PostgreSQL and CockroachDB. A casted binary value becomes text in SQL Server and MySQL, not hex.
 - **Ranges and padding.** Sized integer types reject out-of-range values, and `CHAR(n)` values are padded (see Data types).
 - **Unsigned columns.** `ushort` now maps to a 32-bit integer column and `uint` to a 64-bit one, so their largest values fit.
 - **Now accepted.** `INSTEAD OF` and statement triggers, procedure `OUTPUT` parameters, sequence bounds, `CASCADE` on
