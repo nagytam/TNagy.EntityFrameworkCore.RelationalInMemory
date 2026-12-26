@@ -58,15 +58,26 @@ public sealed class DialectProbeTests
         }
     }
 
-    private static readonly RelationalInMemoryCompatibility[] Dialects =
+    private static readonly RelationalInMemoryCompatibility[] Dialects = Enum.GetValues<RelationalInMemoryCompatibility>();
+
+    /// <summary>
+    /// Dialects that declare primary, unique and foreign keys without enforcing them (see the remarks in
+    /// <see cref="RelationalInMemoryCompatibility"/>). A duplicate key or an orphan row is accepted there.
+    /// </summary>
+    private static readonly HashSet<RelationalInMemoryCompatibility> NonEnforcingKeys =
     [
-        RelationalInMemoryCompatibility.PostgreSql,
-        RelationalInMemoryCompatibility.SqlServer,
-        RelationalInMemoryCompatibility.MySql,
-        RelationalInMemoryCompatibility.MariaDb,
-        RelationalInMemoryCompatibility.Oracle,
-        RelationalInMemoryCompatibility.Db2,
+        RelationalInMemoryCompatibility.Redshift,
+        RelationalInMemoryCompatibility.Snowflake,
+        RelationalInMemoryCompatibility.Databricks,
+        RelationalInMemoryCompatibility.AzureSynapse,
+        RelationalInMemoryCompatibility.Doris,
+    ];
+
+    /// <summary>Dialects that store a sized text column without rejecting longer values.</summary>
+    private static readonly HashSet<RelationalInMemoryCompatibility> IgnoringTextLength =
+    [
         RelationalInMemoryCompatibility.Sqlite,
+        RelationalInMemoryCompatibility.DuckDb,
     ];
 
     private static readonly Guid CodeOne = new("11111111-1111-1111-1111-111111111111");
@@ -150,12 +161,7 @@ public sealed class DialectProbeTests
         Step(dialect, "Decimal sum and comparison", failures, () =>
         {
             Assert.AreEqual(110.49m, context.Customers.Sum(c => c.Balance));
-            // Known gap: in SQLite mode an EF-written NUMERIC value is still stored as text (a raw bound parameter is
-            // converted correctly), so this comparison is skipped there. See the summary of the change.
-            if (dialect != RelationalInMemoryCompatibility.Sqlite)
-            {
-                Assert.AreEqual(2, context.Customers.Count(c => c.Balance > 5m));
-            }
+            Assert.AreEqual(2, context.Customers.Count(c => c.Balance > 5m));
         });
 
         Step(dialect, "Order by with Skip and Take", failures, () =>
@@ -252,6 +258,13 @@ public sealed class DialectProbeTests
         Step(dialect, "Foreign key violation is a DbUpdateException", failures, () =>
         {
             context.Orders.Add(new ProbeOrder { CustomerId = 999_999, Total = 1m, Status = "bad" });
+            if (NonEnforcingKeys.Contains(dialect))
+            {
+                context.SaveChanges();
+                context.ChangeTracker.Clear();
+                return;
+            }
+
             var ex = Assert.ThrowsExactly<DbUpdateException>(() => context.SaveChanges());
             Assert.AreEqual(RelationalInMemoryErrorCode.ForeignKeyViolation, ErrorCodeOf(ex));
             context.ChangeTracker.Clear();
@@ -260,6 +273,13 @@ public sealed class DialectProbeTests
         Step(dialect, "Duplicate unique key is a DbUpdateException", failures, () =>
         {
             context.Customers.Add(new ProbeCustomer { Name = "Eve", Created = DateTime.UnixEpoch, Code = CodeOne });
+            if (NonEnforcingKeys.Contains(dialect))
+            {
+                context.SaveChanges();
+                context.ChangeTracker.Clear();
+                return;
+            }
+
             var ex = Assert.ThrowsExactly<DbUpdateException>(() => context.SaveChanges());
             Assert.AreEqual(RelationalInMemoryErrorCode.UniqueViolation, ErrorCodeOf(ex));
             context.ChangeTracker.Clear();
@@ -268,7 +288,7 @@ public sealed class DialectProbeTests
         Step(dialect, "Over-long value is rejected only in sized dialects", failures, () =>
         {
             context.Customers.Add(new ProbeCustomer { Name = new string('x', 101), Created = DateTime.UnixEpoch, Code = Guid.NewGuid() });
-            if (dialect == RelationalInMemoryCompatibility.Sqlite)
+            if (IgnoringTextLength.Contains(dialect))
             {
                 context.SaveChanges();
             }

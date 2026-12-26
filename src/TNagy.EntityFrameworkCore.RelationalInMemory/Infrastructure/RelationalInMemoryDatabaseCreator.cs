@@ -153,6 +153,9 @@ public sealed class RelationalInMemoryDatabaseCreator : RelationalDatabaseCreato
 
     private static TableDef BuildTable(ITable table, RelationalInMemoryCompatibility compatibility)
     {
+        // Affinity depends on the dialect (SQLite maps NUMERIC to NUMERIC affinity; the others keep exact decimals as text),
+        // and this runs outside any statement, so the table's own dialect is entered here.
+        using var dialect = DialectScope.Enter(compatibility);
         var columns = table.Columns.Select(column => new ColumnDef(
             column.Name,
             StoreTypes.AffinityOf(column.StoreType),

@@ -118,6 +118,8 @@ The engine reads the DDL of the emulated dialect, and the schema it writes to a 
 | Column-level `CONSTRAINT name ...`, `UNIQUE`, `REFERENCES` | Named column constraints; `UNIQUE` becomes a unique index; `REFERENCES` becomes a foreign key | `ColumnLevelUnique_IsEnforced_AndListedAsUniqueIndex`, `ColumnLevelReferences_IsEnforced_AndKeepsOnDeleteAction`, `ReferencesWithoutColumnList_ResolvesToPrincipalPrimaryKey` |
 | Named table constraints and checks | The name is kept in the schema | `NamedTableConstraints_KeepTheirNames_InSchema`, `NamedCheckConstraint_KeepsItsName_InBackup_AndStillEnforces` |
 | Type arguments such as `VARCHAR(20)` or `DECIMAL(10, 2)` | Arguments are skipped; affinity comes from the type name | `ParameterizedTypeNames_AreAccepted_WithTheirAffinity` |
+| Decimal column compared with a number in every dialect | In `Sqlite` mode a decimal column has NUMERIC affinity and compares numerically. Affinity is taken from each table's own dialect when the schema is built | `EveryDialect_RunsCommonEfCorePatterns` (Decimal sum and comparison) |
+| Unsigned 64-bit column in every dialect | Stored as exact text in every dialect, including `Sqlite`, so values above `long.MaxValue` are not rounded | `EveryCommonClrType_RoundTrips_InEveryDialect` |
 | `DROP TABLE` of a table that rows still reference | `ForeignKeyViolation` while enforcement is on; the table stays. Cascades are not run for a drop | `DropTable_ReferencedByRows_IsForeignKeyViolation_AndTableRemains`, `DropTable_OfReferencedTable_SucceedsOnceReferencingRowsAreGone`, `DropTable_OfReferencedTable_IsAllowed_WhenForeignKeysAreOff` |
 | Schema survives a backup and restore | The restored keys, indexes and foreign keys match the source | `SchemaRoundTrip_RestoresEveryDeclaredForm` |
 
