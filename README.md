@@ -166,7 +166,7 @@ the one the dialect uses. The table lists the names EF Core writes.
 | `decimal` | `decimal(18, 2)` | `numeric(18, 2)` | `decimal(18, 2)` | `NUMBER(18, 2)` | `DECIMAL(18, 2)` | `NUMERIC` |
 | `string` | `nvarchar(max)` | `text` | `longtext` | `CLOB` | `CLOB(2G)` | `TEXT` |
 | `byte[]` | `varbinary(max)` | `bytea` | `longblob` | `BLOB` | `BLOB(2G)` | `BLOB` |
-| `ulong` | `numeric(20, 0)` | `numeric(20, 0)` | `decimal(20, 0)` | `VARCHAR2(20)` | `DECIMAL(20, 0)` | `NUMERIC` |
+| `ulong` | `numeric(20, 0)` | `numeric(20, 0)` | `decimal(20, 0)` | `VARCHAR2(20)` | `DECIMAL(20, 0)` | `TEXT` |
 | `DateTimeOffset` | `datetimeoffset` | `timestamp with time zone` | `varchar(64)` (MySQL), `varchar(64)` (MariaDB) | `TIMESTAMP WITH TIME ZONE` | `VARCHAR(64)` | `TEXT` |
 | `DateOnly` | `date` | `date` | `date` | `DATE` | `DATE` | `TEXT` |
 | `TimeOnly` | `time` | `time` | `time(6)` | `VARCHAR2(16)` | `TIME` | `TEXT` |
@@ -1035,6 +1035,10 @@ correction of an earlier bug.
 - **Identity columns.** An `INTEGER PRIMARY KEY` column generates values only in `Sqlite` mode. Use an identity clause
   in the other dialects.
 - **Length limits.** `varchar(n)` and similar types reject longer values in every dialect except `Sqlite`.
+- **SQLite decimals and affinity.** In `Sqlite` mode a `decimal` column has NUMERIC affinity and stores numbers, so
+  `Balance > 5` compares numerically. Earlier versions stored the decimal as text and compared text. Column affinity is now
+  taken from each table's own dialect when the schema is built. Earlier versions used the default dialect's rules, which
+  gave a SQLite `NUMERIC` column TEXT affinity. A `ulong` in `Sqlite` mode is stored as exact text, as in the other dialects.
 - **Command timeout.** `CommandTimeout` defaults to 30 seconds, as in ADO.NET, and is now enforced against the simulated
   latency of `SimulateBusyDatabase`. A simulated delay longer than the timeout fails with `CommandTimeout`. Use
   `SetCommandTimeout(0)` to wait indefinitely.

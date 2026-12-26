@@ -175,7 +175,9 @@ internal static class Dialect
         {
             StoreKind.Int16 or StoreKind.Int32 or StoreKind.Int64 or StoreKind.Boolean => "INTEGER",
             StoreKind.Single or StoreKind.Double => "REAL",
-            StoreKind.Decimal or StoreKind.UnsignedInt64 => "NUMERIC",
+            // An unsigned 64-bit value can exceed SQLite's INTEGER range, which NUMERIC affinity would turn into a lossy REAL,
+            // so it is kept as exact text.
+            StoreKind.Decimal => "NUMERIC",
             StoreKind.Binary => "BLOB",
             _ => "TEXT",
         },

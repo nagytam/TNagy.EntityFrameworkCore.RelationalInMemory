@@ -97,10 +97,7 @@ internal static class SqlValue
     /// </summary>
     internal static object SqliteCoerce(object value, ColumnAffinity affinity)
     {
-        if (value is bool flag)
-        {
-            value = flag ? 1L : 0L;
-        }
+        value = SqliteStorageValue(value, affinity);
 
         switch (affinity)
         {
@@ -133,6 +130,23 @@ internal static class SqlValue
                 };
         }
     }
+
+    /// <summary>
+    /// Reduces a bound CLR value to the four storage classes SQLite keeps: INTEGER (long), REAL (double), TEXT (string) and BLOB.
+    /// A decimal is stored as its text in a TEXT column, and as a number in every other column.
+    /// </summary>
+    private static object SqliteStorageValue(object value, ColumnAffinity affinity) => value switch
+    {
+        bool flag => flag ? 1L : 0L,
+        decimal m when affinity == ColumnAffinity.Text => m.ToString(CultureInfo.InvariantCulture),
+        decimal m when m == Math.Floor(m) && Math.Abs(m) < 9.2e18m => (long)m,
+        decimal m => (double)m,
+        float f => (double)f,
+        int i => (long)i,
+        short s => (long)s,
+        byte b => (long)b,
+        _ => value,
+    };
 
     /// <summary>The number that a text reads as, if the whole text (ignoring spaces) is a number: an INTEGER when it has no point or exponent and fits, else a REAL.</summary>
     private static object? SqliteNumber(string text)
