@@ -8,6 +8,7 @@ internal sealed partial class Parser
     private UpdateStmt Update()
     {
         ExpectWord("UPDATE");
+        var conflict = UpdateConflictAction();
         string table;
         string? alias;
         FromItems? tables = null;
@@ -49,7 +50,39 @@ internal sealed partial class Parser
             IndexedBy = index,
             Joined = tables is not null,
             SetQualifiers = qualifiers,
+            ConflictAction = conflict,
         };
+    }
+
+    /// <summary>SQLite's UPDATE OR IGNORE, REPLACE or ABORT, read after UPDATE. Null when the statement has none.</summary>
+    private string? UpdateConflictAction()
+    {
+        if (!AcceptWord("OR"))
+        {
+            return null;
+        }
+
+        if (AcceptWord("IGNORE"))
+        {
+            return "IGNORE";
+        }
+
+        if (AcceptWord("REPLACE"))
+        {
+            return "REPLACE";
+        }
+
+        if (AcceptWord("ABORT"))
+        {
+            return "ABORT";
+        }
+
+        if (AcceptWord("FAIL") || AcceptWord("ROLLBACK"))
+        {
+            throw NotSupported("UPDATE OR FAIL and UPDATE OR ROLLBACK are not supported. Use ABORT, IGNORE or REPLACE.");
+        }
+
+        throw Error("Expected IGNORE, REPLACE or ABORT after UPDATE OR.");
     }
 
     private static bool NamesSource(FromItems items, string name) =>

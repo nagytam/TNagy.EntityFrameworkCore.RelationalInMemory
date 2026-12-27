@@ -544,6 +544,13 @@ internal sealed partial class Parser
             }
 
             ExpectWord("AS");
+            // SQLite and PostgreSQL's AS [NOT] MATERIALIZED choose how the query runs, not what it returns.
+            if ((IsWord("NOT") && IsWord("MATERIALIZED", 1)) || IsWord("MATERIALIZED"))
+            {
+                AcceptWord("NOT");
+                ExpectWord("MATERIALIZED");
+            }
+
             ExpectSymbol("(");
             var query = IsWriteStart() ? new WriteQuery(Statement()) : Query();
             ExpectSymbol(")");
@@ -1358,9 +1365,17 @@ internal sealed partial class Parser
                 {
                     replace = true;
                 }
+                else if (AcceptWord("ABORT"))
+                {
+                    // ABORT is the default: the statement stops at the first conflict and changes nothing.
+                }
+                else if (AcceptWord("FAIL") || AcceptWord("ROLLBACK"))
+                {
+                    throw NotSupported("INSERT OR FAIL and INSERT OR ROLLBACK are not supported. Use ABORT, IGNORE or REPLACE.");
+                }
                 else
                 {
-                    throw Error("Expected IGNORE or REPLACE after INSERT OR.");
+                    throw Error("Expected IGNORE, REPLACE or ABORT after INSERT OR.");
                 }
             }
         }
@@ -3663,7 +3678,7 @@ internal sealed partial class Parser
     private Expr InTail(Expr operand, bool negated)
     {
         ExpectSymbol("(");
-        if (StartsQuery())
+        if (StartsQuery() || StartsTableConstructor())
         {
             var subquery = Query();
             ExpectSymbol(")");
@@ -4084,6 +4099,13 @@ internal sealed partial class Parser
 
             var distinct = AcceptWord("DISTINCT");
             if (AcceptSymbol("*"))
+            {
+                ExpectSymbol(")");
+                return FinishCall(new Call(name, [], distinct, Star: true));
+            }
+
+            // SQLite's count() with no argument counts the rows, as count(*) does.
+            if (!distinct && _compatibility == RelationalInMemoryCompatibility.Sqlite && name.Equals("COUNT", StringComparison.OrdinalIgnoreCase) && IsSymbol(")"))
             {
                 ExpectSymbol(")");
                 return FinishCall(new Call(name, [], distinct, Star: true));

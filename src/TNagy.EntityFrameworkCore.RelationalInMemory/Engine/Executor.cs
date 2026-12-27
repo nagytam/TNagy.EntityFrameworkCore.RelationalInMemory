@@ -771,7 +771,22 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
             }
         }
 
-        for (var depth = 1; working.Count > 0; depth++)
+        // The LIMIT and OFFSET of the compound apply to the whole recursion, as in SQLite: once enough rows exist, no further
+        // step runs, so an endless recursion with a LIMIT ends.
+        if (union.Limit is not null && union.OrderBy.Count > 0)
+        {
+            throw Unsupported("A recursive common table expression cannot have both ORDER BY and LIMIT.");
+        }
+
+        long? wanted = null;
+        if (union.Limit is not null)
+        {
+            var take = ToLimit(union.Limit, outer);
+            var skip = union.Offset is null ? 0L : Math.Max(0L, ToLimit(union.Offset, outer) ?? 0L);
+            wanted = take is >= 0 ? take.Value + skip : null;
+        }
+
+        for (var depth = 1; working.Count > 0 && (wanted is null || produced.Count < wanted); depth++)
         {
             _ctes[cte.Name] = new QueryResult(columns, working, 0);
             var step = RunQuery(union.Right, outer);
@@ -794,7 +809,7 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
             working = next;
         }
 
-        return new QueryResult(columns, produced, 0);
+        return new QueryResult(columns, Page(produced, union.Limit, union.Offset, outer), 0);
     }
 
     private static RelationalInMemoryException ColumnCountMismatch(string kind, int left, int right) =>
@@ -1818,6 +1833,11 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
         }
 
         using var viewChecks = Checking(def, s.ViewChecks);
+        if (s.ConflictAction is not null && (s.From is not null || s.Joined))
+        {
+            throw Unsupported($"UPDATE OR {s.ConflictAction} is not supported over joined tables.");
+        }
+
         if (s.From is not null)
         {
             return UpdateFrom(s, table, s.From);
@@ -1830,6 +1850,12 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
         var replaced = new List<object?[]>();
         foreach (var rowId in Limited(table, MatchingRowIds(table, s.Where, s.Alias, "UPDATE"), s.RowLimit, s.Alias))
         {
+            // A REPLACE may have deleted this row while an earlier row was written.
+            if (!table.Rows.ContainsKey(rowId))
+            {
+                continue;
+            }
+
             var old = table.Rows[rowId];
             var context = new EvalContext(scope, RowEvaluator.WithRowId(def, old, rowId), _parameters, this);
             var row = (object?[])old.Clone();
@@ -1841,6 +1867,11 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
             }
 
             if (MoveRow(table, rowId, row))
+            {
+                continue;
+            }
+
+            if (s.ConflictAction is not null && !ResolveUpdateConflict(table, rowId, row, s.ConflictAction))
             {
                 continue;
             }
@@ -1859,6 +1890,43 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
         }
 
         return Returning(s.Returning, def, updated.Select((r, i) => ((object?[]?)replaced[i], (object?[]?)r, "UPDATE")), updated.Count, s.Alias);
+    }
+
+    /// <summary>
+    /// SQLite's UPDATE OR IGNORE skips a row whose new values break a NOT NULL, CHECK or unique constraint. UPDATE OR REPLACE
+    /// deletes each other row that holds a key the new values take. ABORT is the default, so it changes nothing here. Returns
+    /// false when the row is skipped.
+    /// </summary>
+    private bool ResolveUpdateConflict(TableData table, long rowId, object?[] row, string action)
+    {
+        switch (action)
+        {
+            case "IGNORE":
+                if (!ConstraintsHold(table.Def, row))
+                {
+                    return false;
+                }
+
+                // A key held by the row itself is no conflict, since the row is replaced.
+                var holder = table.FindConflict(row, null);
+                return holder is null || holder == rowId;
+
+            case "REPLACE":
+                while (table.FindConflict(row, null) is long replaced && replaced != rowId)
+                {
+                    if (Visible(table, [replaced], "DELETE").Count == 0)
+                    {
+                        throw Denied($"The row to replace is hidden by the row level security policy of table {table.Def.Name}.");
+                    }
+
+                    DeleteRow(table.Def.Name, replaced);
+                }
+
+                return true;
+
+            default:
+                return true;
+        }
     }
 
     private QueryResult Delete(DeleteStmt s)
