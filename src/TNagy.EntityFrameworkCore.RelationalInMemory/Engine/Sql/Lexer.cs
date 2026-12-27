@@ -147,8 +147,8 @@ internal sealed class Lexer
         }
 
         // SQL Server accepts double-quoted identifiers as well as [brackets] (QUOTED_IDENTIFIER is on by default).
-        // SQLite also quotes an identifier in [brackets].
-        if (c == '"' || c == IdentifierQuote || (c == '[' && _compatibility == RelationalInMemoryCompatibility.Sqlite))
+        // SQLite also quotes an identifier in [brackets] and in `backticks`, as MySQL does.
+        if (c == '"' || c == IdentifierQuote || (c is '[' or '`' && _compatibility == RelationalInMemoryCompatibility.Sqlite))
         {
             var text = ReadIdentifier(c);
             return new Token(TokenKind.QuotedIdentifier, text, null, start, _pos);

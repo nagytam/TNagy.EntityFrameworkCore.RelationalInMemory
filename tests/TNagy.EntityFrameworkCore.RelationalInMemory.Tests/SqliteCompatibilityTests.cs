@@ -1,0 +1,159 @@
+using Microsoft.EntityFrameworkCore;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+using TNagy.EntityFrameworkCore.RelationalInMemory.Tests.Model;
+
+namespace TNagy.EntityFrameworkCore.RelationalInMemory.Tests;
+
+/// <summary>SQLite statements that the engine ran as an error or looped on, now run as SQLite runs them.</summary>
+[TestClass]
+public class SqliteCompatibilityTests : SqlFeatureTestBase
+{
+    private static readonly string[] Setup =
+    [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b TEXT)",
+        "INSERT INTO t (id, a, b) VALUES (1, 10, 'x')",
+        "INSERT INTO t (id, a, b) VALUES (2, 20, 'y')",
+        "INSERT INTO t (id, a, b) VALUES (3, NULL, NULL)",
+    ];
+
+    private TestDbContext Open()
+    {
+        var context = OpenEngine();
+        foreach (var statement in Setup)
+        {
+            Exec(context, statement);
+        }
+
+        return context;
+    }
+
+    [TestMethod]
+    public void RecursiveCte_LimitInsideTheRecursion_StopsTheRecursion()
+    {
+        // The LIMIT of the compound ends the recursion; without it the recursion would never end.
+        using var context = Open();
+        AssertRows(Read(context, "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c LIMIT 3) SELECT n FROM c"), "1", "2", "3");
+    }
+
+    [TestMethod]
+    public void RecursiveCte_LimitAndOffsetInsideTheRecursion_PagesTheRows()
+    {
+        using var context = Open();
+        AssertRows(
+            Read(context, "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c LIMIT 2 OFFSET 2) SELECT n FROM c"),
+            "3", "4");
+    }
+
+    [TestMethod]
+    public void RecursiveCte_WithOrderByAndLimit_IsRefused()
+    {
+        using var context = Open();
+        var error = ExpectEngineError(context, "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c ORDER BY 1 LIMIT 3) SELECT n FROM c");
+        Assert.AreEqual(RelationalInMemoryErrorCode.NotSupported, error.Code);
+    }
+
+    [TestMethod]
+    public void RecursiveCte_WithAConditionAndNoLimit_StillEnds()
+    {
+        using var context = Open();
+        AssertRows(Read(context, "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 4) SELECT n FROM c"), "1", "2", "3", "4");
+    }
+
+    [TestMethod]
+    public void Count_WithNoArgument_CountsTheRows()
+    {
+        using var context = Open();
+        AssertRows(Read(context, "SELECT count(), count(*), count(a) FROM t"), "3|3|2");
+        AssertRows(Read(context, "SELECT count() FROM t WHERE a > 5"), "2");
+    }
+
+    [TestMethod]
+    public void CommonTableExpression_MaterializedHint_IsAccepted()
+    {
+        using var context = Open();
+        AssertRows(Read(context, "WITH x(n) AS MATERIALIZED (SELECT 1) SELECT n FROM x"), "1");
+        AssertRows(Read(context, "WITH x(n) AS NOT MATERIALIZED (SELECT 2) SELECT n FROM x"), "2");
+    }
+
+    [TestMethod]
+    public void BacktickQuotedIdentifiers_AreIdentifiers()
+    {
+        using var context = Open();
+        AssertRows(Read(context, "SELECT `id`, `b` FROM `t` WHERE `id` = 1"), "1|x");
+    }
+
+    [TestMethod]
+    public void RowId_HasSQLiteAliases_RowidUnderscoreRowidAndOid()
+    {
+        using var context = Open();
+        AssertRows(Read(context, "SELECT _rowid_, oid, rowid FROM t WHERE id = 2"), "2|2|2");
+        AssertRows(Read(context, "SELECT id FROM t WHERE oid = 3"), "3");
+    }
+
+    [TestMethod]
+    public void RowValueIn_WithValuesList_MatchesTheRow()
+    {
+        using var context = Open();
+        AssertRows(Read(context, "SELECT id FROM t WHERE (a, id) IN (VALUES (10, 1), (30, 3)) ORDER BY id"), "1");
+        AssertRows(Read(context, "SELECT id FROM t WHERE id IN (VALUES (1), (3)) ORDER BY id"), "1", "3");
+    }
+
+    [TestMethod]
+    public void InsertOrAbort_IsTheDefault_AndStillRaisesTheConflict()
+    {
+        using var context = Open();
+        var error = ExpectEngineError(context, "INSERT OR ABORT INTO t (id, a) VALUES (1, 9)");
+        Assert.AreEqual(RelationalInMemoryErrorCode.PrimaryKeyViolation, error.Code);
+    }
+
+    [TestMethod]
+    public void InsertOrFail_AndRollback_AreRefusedNotRunAsAbort()
+    {
+        using var context = Open();
+        Assert.AreEqual(RelationalInMemoryErrorCode.NotSupported, ExpectEngineError(context, "INSERT OR FAIL INTO t (id, a) VALUES (7, 9)").Code);
+        Assert.AreEqual(RelationalInMemoryErrorCode.NotSupported, ExpectEngineError(context, "INSERT OR ROLLBACK INTO t (id, a) VALUES (7, 9)").Code);
+    }
+
+    [TestMethod]
+    public void UpdateOrIgnore_SkipsTheRowThatWouldConflict_AndUpdatesTheOthers()
+    {
+        using var context = Open();
+        Exec(context, "UPDATE OR IGNORE t SET id = 2 WHERE id = 1");
+        Exec(context, "UPDATE OR IGNORE t SET a = a + 1 WHERE id IN (1, 2)");
+        AssertRows(Read(context, "SELECT id, a FROM t ORDER BY id"), "1|11", "2|21", "3|NULL");
+    }
+
+    [TestMethod]
+    public void UpdateOrIgnore_SkipsTheRowThatWouldViolateNotNull()
+    {
+        using var context = Open();
+        Exec(context, "CREATE TABLE n (id INTEGER PRIMARY KEY, v TEXT NOT NULL)");
+        Exec(context, "INSERT INTO n (id, v) VALUES (1, 'a'), (2, 'b')");
+        Exec(context, "UPDATE OR IGNORE n SET v = NULL WHERE id = 1");
+        AssertRows(Read(context, "SELECT id, v FROM n ORDER BY id"), "1|a", "2|b");
+    }
+
+    [TestMethod]
+    public void UpdateOrReplace_DeletesTheRowThatHoldsTheKey()
+    {
+        using var context = Open();
+        Exec(context, "UPDATE OR REPLACE t SET id = 2 WHERE id = 1");
+        AssertRows(Read(context, "SELECT id, a, b FROM t ORDER BY id"), "2|10|x", "3|NULL|NULL");
+    }
+
+    [TestMethod]
+    public void UpdateOrFailAndRollback_AreRefused()
+    {
+        using var context = Open();
+        Assert.AreEqual(RelationalInMemoryErrorCode.NotSupported, ExpectEngineError(context, "UPDATE OR FAIL t SET a = 1").Code);
+        Assert.AreEqual(RelationalInMemoryErrorCode.NotSupported, ExpectEngineError(context, "UPDATE OR ROLLBACK t SET a = 1").Code);
+    }
+
+    [TestMethod]
+    public void UpdateOrIgnore_WithoutConflict_IsAnOrdinaryUpdate()
+    {
+        using var context = Open();
+        Exec(context, "UPDATE OR IGNORE t SET b = 'z' WHERE id = 3");
+        AssertRows(Read(context, "SELECT b FROM t WHERE id = 3"), "z");
+    }
+}

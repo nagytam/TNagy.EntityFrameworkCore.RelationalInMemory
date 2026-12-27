@@ -314,6 +314,9 @@ internal sealed record UpdateStmt(
 {
     public RowLimit? RowLimit { get; init; }
 
+    /// <summary>SQLite's conflict action: "IGNORE" (UPDATE OR IGNORE), "REPLACE" or "ABORT"; null when the statement has none.</summary>
+    public string? ConflictAction { get; init; }
+
     /// <summary>MySQL's UPDATE t1, t2 or UPDATE t1 JOIN t2: <see cref="From"/> holds every table, the written ones too.</summary>
     public bool Joined { get; init; }
 

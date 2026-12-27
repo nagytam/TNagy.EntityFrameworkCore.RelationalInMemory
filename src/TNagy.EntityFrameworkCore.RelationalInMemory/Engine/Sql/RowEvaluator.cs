@@ -18,24 +18,32 @@ internal static class RowEvaluator
             && column.Affinity is ColumnAffinity.Numeric or ColumnAffinity.Integer or ColumnAffinity.Real);
 
     /// <summary>
-    /// The scope of a table with SQLite's rowid: a last column named rowid, unless the table has a column of that name.
-    /// Only the SQLite dialect has the rowid.
+    /// The names of SQLite's rowid: rowid, _rowid_ and oid, which are the same column. A name the table declares itself is
+    /// not one of them. Only the SQLite dialect has the rowid.
+    /// </summary>
+    private static readonly string[] RowIdColumnNames = ["rowid", "_rowid_", "oid"];
+
+    /// <summary>
+    /// The scope of a table with SQLite's rowid: the last columns are rowid, _rowid_ and oid, unless the table has a column of
+    /// that name.
     /// </summary>
     public static Scope RowIdScope(TableDef table, string? alias = null)
     {
         var scope = ScopeOf(table, alias);
-        if (!HasRowId(table))
+        var names = RowIdNames(table);
+        if (names.Count == 0)
         {
             return scope;
         }
 
-        return new Scope([.. scope.Columns, new ScopeColumn(alias ?? table.Name, "rowid", RowId: true)]);
+        return new Scope([.. scope.Columns, .. names.Select(name => new ScopeColumn(alias ?? table.Name, name, RowId: true))]);
     }
 
-    /// <summary>The row as <see cref="RowIdScope"/> lays it out: the stored values, then the rowid, which is the row's id or the integer primary key.</summary>
+    /// <summary>The row as <see cref="RowIdScope"/> lays it out: the stored values, then each rowid name's value, which is the row's id or the integer primary key.</summary>
     public static object?[] WithRowId(TableDef table, object?[] row, long rowId)
     {
-        if (!HasRowId(table))
+        var names = RowIdNames(table);
+        if (names.Count == 0)
         {
             return row;
         }
@@ -47,14 +55,20 @@ internal static class RowEvaluator
             value = row[index];
         }
 
-        var result = new object?[row.Length + 1];
+        var result = new object?[row.Length + names.Count];
         row.CopyTo(result, 0);
-        result[^1] = value;
+        for (var i = row.Length; i < result.Length; i++)
+        {
+            result[i] = value;
+        }
+
         return result;
     }
 
-    private static bool HasRowId(TableDef table) =>
-        DialectScope.Current == RelationalInMemoryCompatibility.Sqlite && table.ColumnIndex("rowid") < 0;
+    private static IReadOnlyList<string> RowIdNames(TableDef table) =>
+        DialectScope.Current == RelationalInMemoryCompatibility.Sqlite
+            ? RowIdColumnNames.Where(name => table.ColumnIndex(name) < 0).ToList()
+            : [];
 
     /// <summary>The truth of the expression for the row: true, false, or null when unknown.</summary>
     public static bool? Predicate(Expr expr, TableDef table, object?[] row) =>
