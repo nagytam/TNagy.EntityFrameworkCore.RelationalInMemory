@@ -2318,8 +2318,28 @@ internal sealed partial class Parser
 
         ExpectSymbol(")");
 
+        // SQLite WITHOUT ROWID: the table needs a primary key, whose columns cannot be NULL. No column is the rowid alias,
+        // so an INTEGER primary key does not generate a missing value.
+        var withoutRowId = _compatibility == RelationalInMemoryCompatibility.Sqlite && AcceptWord("WITHOUT");
+        if (withoutRowId)
+        {
+            ExpectWord("ROWID");
+            if (parts.PrimaryKey is null)
+            {
+                throw new RelationalInMemoryException(RelationalInMemoryErrorCode.SyntaxError, $"PRIMARY KEY missing on table {parts.Name}");
+            }
+
+            for (var i = 0; i < parts.Columns.Count; i++)
+            {
+                if (parts.PrimaryKey.Any(k => string.Equals(k, parts.Columns[i].Name, StringComparison.OrdinalIgnoreCase)))
+                {
+                    parts.Columns[i] = parts.Columns[i] with { NotNull = true };
+                }
+            }
+        }
+
         // SQLite emulation: a single primary key declared with exactly the type INTEGER is the rowid alias, so a missing value is generated.
-        if (_compatibility == RelationalInMemoryCompatibility.Sqlite && parts.PrimaryKey is [var keyColumn])
+        if (_compatibility == RelationalInMemoryCompatibility.Sqlite && !withoutRowId && parts.PrimaryKey is [var keyColumn])
         {
             var position = parts.Columns.FindIndex(c => string.Equals(c.Name, keyColumn, StringComparison.OrdinalIgnoreCase));
             if (position >= 0 && string.Equals(parts.Columns[position].StoreType, "INTEGER", StringComparison.OrdinalIgnoreCase))

@@ -3300,6 +3300,34 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
             return IndexInfo(name == "index_xinfo", Convert.ToString(pragma.Value, System.Globalization.CultureInfo.InvariantCulture) ?? string.Empty);
         }
 
+        // SQLite's user_version is stored with the database. Setting it returns no rows; reading it returns the value.
+        if (name == "user_version")
+        {
+            if (pragma.Value is null)
+            {
+                return new QueryResult(["user_version"], [[_catalog.UserVersion]], 0);
+            }
+
+            if (!long.TryParse(Convert.ToString(pragma.Value, System.Globalization.CultureInfo.InvariantCulture), System.Globalization.NumberStyles.AllowLeadingSign, System.Globalization.CultureInfo.InvariantCulture, out var version))
+            {
+                throw new RelationalInMemoryException(RelationalInMemoryErrorCode.InvalidValue, "PRAGMA user_version takes an integer.");
+            }
+
+            _catalog.UserVersion = version;
+            return QueryResult.Empty();
+        }
+
+        // A database that is not corrupt passes its checks, and an in-memory database is always UTF-8.
+        if (name is "integrity_check" or "quick_check")
+        {
+            return new QueryResult([name], [["ok"]], 0);
+        }
+
+        if (name == "encoding" && pragma.Value is null)
+        {
+            return new QueryResult(["encoding"], [["UTF-8"]], 0);
+        }
+
         if (!string.Equals(pragma.Name, "foreign_key_check", StringComparison.OrdinalIgnoreCase))
         {
             return QueryResult.Empty();

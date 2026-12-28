@@ -115,6 +115,10 @@ internal sealed partial class InMemorySession : IDisposable
                 var assigned = new Executor(WithTemps(ReadCatalog()), parameters, ForeignKeys) { ConnectionState = _sqliteState }.Run(statement);
                 return new QueryResult(assigned.Columns, assigned.Rows, assigned.RowsAffected) { Outputs = new Dictionary<string, object?>(parameters, StringComparer.OrdinalIgnoreCase) };
 
+            // Setting user_version changes the database, so it runs as a write.
+            case PragmaStmt { Value: not null } version when string.Equals(version.Name, "user_version", StringComparison.OrdinalIgnoreCase):
+                return Write(statement, parameters);
+
             case QueryStmt or PragmaStmt:
                 return new Executor(WithTemps(ReadCatalog()), parameters, ForeignKeys) { ConnectionState = _sqliteState }.Run(statement);
 
