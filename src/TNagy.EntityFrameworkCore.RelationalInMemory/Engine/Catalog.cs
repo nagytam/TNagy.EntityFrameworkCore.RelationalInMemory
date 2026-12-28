@@ -97,11 +97,15 @@ internal sealed class Catalog
     /// <summary>The database's named sequences. Shared by every clone, and not reverted by a rollback.</summary>
     public SequenceStore Sequences { get; }
 
+    /// <summary>SQLite's PRAGMA user_version: a number the application stores in the database. Rolled back with the transaction.</summary>
+    public long UserVersion { get; set; }
+
     public IEnumerable<TableData> Tables => _tables.Values;
 
     public Catalog Clone() => new(new Dictionary<string, TableData>(_tables, StringComparer.OrdinalIgnoreCase), new Dictionary<string, object>(_objects, StringComparer.OrdinalIgnoreCase), Sequences, _created)
     {
         _undo = _undo,
+        UserVersion = UserVersion,
     };
 
     /// <summary>What a rollback must take back by hand: changes to the sequences, which the copies of a catalog share.</summary>

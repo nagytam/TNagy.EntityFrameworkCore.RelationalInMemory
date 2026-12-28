@@ -156,4 +156,70 @@ public class SqliteCompatibilityTests : SqlFeatureTestBase
         Exec(context, "UPDATE OR IGNORE t SET b = 'z' WHERE id = 3");
         AssertRows(Read(context, "SELECT b FROM t WHERE id = 3"), "z");
     }
+
+    [TestMethod]
+    public void UserVersion_DefaultsToZero_AndKeepsTheValueSet()
+    {
+        using var context = Open();
+        AssertRows(Read(context, "PRAGMA user_version"), "0");
+        Exec(context, "PRAGMA user_version = 7");
+        AssertRows(Read(context, "PRAGMA user_version"), "7");
+    }
+
+    [TestMethod]
+    public void UserVersion_IsSeenByOtherConnections()
+    {
+        var databaseName = $"{DatabaseName}-user-version-{Guid.NewGuid():N}";
+        using var first = OpenEngine(databaseName);
+        Exec(first, "CREATE TABLE t (id INTEGER PRIMARY KEY)");
+        Exec(first, "PRAGMA user_version = 3");
+        using var second = OpenEngine(databaseName);
+        AssertRows(Read(second, "PRAGMA user_version"), "3");
+    }
+
+    [TestMethod]
+    public void UserVersion_RollsBackWithTheTransaction()
+    {
+        using var context = Open();
+        using var transaction = context.Database.BeginTransaction();
+        Exec(context, "PRAGMA user_version = 9");
+        transaction.Rollback();
+        AssertRows(Read(context, "PRAGMA user_version"), "0");
+    }
+
+    [TestMethod]
+    public void IntegrityCheckAndEncoding_ReportAHealthyUtf8Database()
+    {
+        using var context = Open();
+        AssertRows(Read(context, "PRAGMA integrity_check"), "ok");
+        AssertRows(Read(context, "PRAGMA quick_check"), "ok");
+        AssertRows(Read(context, "PRAGMA encoding"), "UTF-8");
+    }
+
+    [TestMethod]
+    public void WithoutRowId_CreatesATableThatRequiresAPrimaryKeyValue()
+    {
+        using var context = Open();
+        Exec(context, "CREATE TABLE w (k TEXT PRIMARY KEY, v INTEGER) WITHOUT ROWID");
+        Exec(context, "INSERT INTO w (k, v) VALUES ('a', 1)");
+        AssertRows(Read(context, "SELECT k, v FROM w"), "a|1");
+        AssertRows(Read(context, "SELECT rowid FROM w"), "1");
+        Assert.AreEqual(RelationalInMemoryErrorCode.NotNullViolation, ExpectEngineError(context, "INSERT INTO w (k, v) VALUES (NULL, 2)").Code);
+    }
+
+    [TestMethod]
+    public void WithoutRowId_IntegerPrimaryKeyIsNotGenerated()
+    {
+        // Only a rowid table makes an INTEGER primary key the rowid alias, which generates a missing value.
+        using var context = Open();
+        Exec(context, "CREATE TABLE w (id INTEGER PRIMARY KEY, v TEXT) WITHOUT ROWID");
+        Assert.AreEqual(RelationalInMemoryErrorCode.NotNullViolation, ExpectEngineError(context, "INSERT INTO w (v) VALUES ('x')").Code);
+    }
+
+    [TestMethod]
+    public void WithoutRowId_WithoutAPrimaryKey_IsRefused()
+    {
+        using var context = Open();
+        Assert.AreEqual(RelationalInMemoryErrorCode.SyntaxError, ExpectEngineError(context, "CREATE TABLE w (v TEXT) WITHOUT ROWID").Code);
+    }
 }

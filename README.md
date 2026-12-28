@@ -973,9 +973,12 @@ See [ALTER support](#alter-support) for what renaming and dropping a column do.
     lock, `OF` changes nothing, and `SKIP LOCKED` is refused while another writer holds the lock); table hints change
     nothing; `ANALYZE`, `VACUUM` and similar statements are accepted and do nothing; `EXPLAIN` reports each table's access
     path and joins, without costs or row estimates.
-- **SQLite gaps still open.** `?`, `?NNN` and `$name` parameters are refused (use `@name` or `:name`). `WITHOUT ROWID`
-  and `STRICT` tables are refused. Table-valued pragmas such as `pragma_table_info('t')` are refused, and `PRAGMA
-  user_version`, `integrity_check` and `encoding` return no rows. `UPDATE OR FAIL` and `UPDATE OR ROLLBACK` are refused.
+- **SQLite gaps still open.** `?`, `?NNN` and `$name` parameters are refused (use `@name` or `:name`). `STRICT` tables
+  are refused. A `WITHOUT ROWID` table is accepted: it needs a primary key whose columns cannot be NULL, and an INTEGER
+  primary key is not a rowid alias, but its rows still have an internal rowid that `rowid` reads. Table-valued pragmas
+  such as `pragma_table_info('t')` are refused. `PRAGMA user_version` is stored with the database and rolls back with
+  its transaction. `PRAGMA integrity_check` and `quick_check` return `ok`, and `PRAGMA encoding` returns `UTF-8`.
+  `UPDATE OR FAIL` and `UPDATE OR ROLLBACK` are refused.
   A recursive common table expression that never ends stops only when its own compound has a `LIMIT`; a `LIMIT` that
   only the outer query applies does not stop it.
 - **Several statements in one command** (`SELECT 1; SELECT 2`) work in the PostgreSQL, SQL Server, MySQL, SQLite, DuckDB,

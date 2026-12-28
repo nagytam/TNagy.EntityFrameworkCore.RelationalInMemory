@@ -172,6 +172,11 @@ internal sealed class InMemoryDatabase
             }
 
             var merged = committed.Clone();
+            if (@base.UserVersion != working.UserVersion)
+            {
+                merged.UserVersion = working.UserVersion;
+            }
+
             foreach (var name in changed)
             {
                 var table = working.Find(name);
