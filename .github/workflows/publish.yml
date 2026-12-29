@@ -20,12 +20,12 @@ jobs:
     runs-on: ubuntu-latest
     environment: production # must match the environment in the NuGet trusted publishing policy
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.workflow_run.head_sha }} # the exact commit CI built and tested
 
       - name: Setup .NET 11
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@v6
         with:
           dotnet-version: "11.0.x"
 
