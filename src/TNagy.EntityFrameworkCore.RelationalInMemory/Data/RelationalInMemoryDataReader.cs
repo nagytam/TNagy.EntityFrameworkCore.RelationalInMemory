@@ -99,7 +99,7 @@ public sealed class RelationalInMemoryDataReader : DbDataReader
     public override bool IsDBNull(int ordinal) => CurrentRow()[ordinal] is null;
 
     /// <inheritdoc />
-    public override object GetValue(int ordinal) => CurrentRow()[ordinal] ?? DBNull.Value;
+    public override object GetValue(int ordinal) => Detach(CurrentRow()[ordinal]) ?? DBNull.Value;
 
     /// <inheritdoc />
     public override int GetValues(object[] values)
@@ -108,7 +108,7 @@ public sealed class RelationalInMemoryDataReader : DbDataReader
         var count = Math.Min(values.Length, row.Length);
         for (var i = 0; i < count; i++)
         {
-            values[i] = row[i] ?? DBNull.Value;
+            values[i] = Detach(row[i]) ?? DBNull.Value;
         }
 
         return count;
@@ -293,7 +293,7 @@ public sealed class RelationalInMemoryDataReader : DbDataReader
         }
 
         // A NULL stored value reaches here only for a nullable or reference type, where T itself allows null.
-        return (T)value!;
+        return (T)Detach(value)!;
     }
 
     /// <inheritdoc />
@@ -310,4 +310,9 @@ public sealed class RelationalInMemoryDataReader : DbDataReader
         var value = CurrentRow()[ordinal];
         return value ?? throw new InvalidCastException("The column value is NULL.");
     }
+
+    // Hands out a copy of a binary value. The row keeps its own array, so a caller that changes the
+    // array it received (a value converter that works in place, for example) must not change the stored
+    // value that a later read returns. Real providers return a new array on every read, and so does this one.
+    private static object? Detach(object? value) => value is byte[] bytes ? bytes.Clone() : value;
 }
