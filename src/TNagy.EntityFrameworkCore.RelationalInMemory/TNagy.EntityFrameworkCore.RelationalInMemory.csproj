@@ -21,6 +21,7 @@
     <PackageTags>entityframeworkcore;efcore;in-memory;relational;testing;foreign-key;transactions</PackageTags>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageIcon>icon.png</PackageIcon>
     <PackageProjectUrl>https://github.com/nagytam/TNagy.EntityFrameworkCore.RelationalInMemory</PackageProjectUrl>
     <RepositoryUrl>https://github.com/nagytam/TNagy.EntityFrameworkCore.RelationalInMemory</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
@@ -33,6 +34,7 @@
 
   <ItemGroup>
     <None Include="../../README.md" Pack="true" PackagePath="\" />
+    <None Include="icon.png" Pack="true" PackagePath="\" />
   </ItemGroup>
 
   <ItemGroup>
