@@ -10,8 +10,35 @@ permissions:
   contents: read
 
 jobs:
-  build-and-test:
+  # Prefers our own runner when it is online and idle, otherwise GitHub's. Needs the repository secret
+  # RUNNER_STATUS_TOKEN (fine-grained token, Administration: read). Without it, everything runs on GitHub's.
+  pick-runner:
+    name: Pick the Linux runner
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      runner: ${{ steps.pick.outputs.runner }}
+    steps:
+      - id: pick
+        env:
+          GH_TOKEN: ${{ secrets.RUNNER_STATUS_TOKEN }}
+          REPO: ${{ github.repository }}
+          # Runner labels, most preferred first.
+          PREFERRED: github-runner-linux
+        run: |
+          runner='"ubuntu-latest"'
+          if [ -n "$GH_TOKEN" ] && idle=$(gh api "repos/$REPO/actions/runners?per_page=100" --jq '.runners[] | select(.status == "online" and (.busy | not)) | .labels[].name'); then
+            for label in $PREFERRED; do
+              if grep -qxF "$label" <<< "$idle"; then runner="[\"$label\"]"; break; fi
+            done
+          fi
+          echo "Linux jobs run on $runner"
+          echo "runner=$runner" >> "$GITHUB_OUTPUT"
+
+  build-and-test:
+    needs: pick-runner
+    runs-on: ${{ fromJSON(needs.pick-runner.outputs.runner) }}
     steps:
       - uses: actions/checkout@v7
 
