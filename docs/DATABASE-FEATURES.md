@@ -219,12 +219,14 @@ Precedence follows PostgreSQL, from loosest to tightest:
 
 `^` is the power operator in the PostgreSQL, CockroachDB, Redshift and DuckDB dialects, and XOR elsewhere. Not emulated: arrays and JSON are recognised by their text form and by
 their `ARRAY[...]`, cast or JSON syntax, so a plain text column that holds `{a,b}` is compared as text unless the
-expression is an array operator; EF Core mapping of JSON properties and of array properties other than `string[]`; EF Core translation of primitive collection operators over array columns other than `string[]`; collation rules beyond the case rule.
+expression is an array operator; EF Core mapping of JSON properties and of array properties other than `string[]`, `int[]`, `long[]`, `short[]` and `double[]`; EF Core translation of primitive collection operators over array columns other than those five; collation rules beyond the case rule.
 
 A `string[]` property is stored as a PostgreSQL array literal (`{"a","b,c",NULL}`) in a `text[]` column under the `PostgreSql` compatibility, and in the dialect's text column otherwise. It reads back as the same array, with null elements preserved. Queries over a `string[]` column are translated for the `PostgreSql` compatibility:
 
 - `column.Contains(value)` becomes `value = ANY(column)`.
 - `parameters.Any(p => column.Contains(p))` becomes an `EXISTS` over `unnest(column) AS alias("value")`, which the engine evaluates. This is the query in [#35619](https://github.com/dotnet/efcore/issues/35619).
+
+`int[]`, `long[]`, `short[]` and `double[]` properties follow the same rules: they are stored as array literals (`{1,2,3}`), read back by value, and queried with the same translations. A nullable array column (`int[]?`) works too. Tests: `PrimitiveArrayTests`.
 
 Tests: `StringArray_RoundTrips_ThroughSaveAndQuery`, `StringArray_WrittenByTheEngine_ReadsBack`, `StringArray_StoredValue_WorksWithPostgreSqlArrayOverlap`, `Contains_OverArrayColumn_FilterOnTheServer`, `Any_OfParameterArray_ContainsInArrayColumn_FilterOnTheServer`, `Any_OfParameterArray_WithNoMatch_ReturnsNothing`. The `int` mapping now derives from EF Core's `IntTypeMapping`, which EF Core needs to expand parameter lists into VALUES tables.
 

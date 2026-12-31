@@ -9,7 +9,7 @@ using TNagy.EntityFrameworkCore.RelationalInMemory.Infrastructure;
 namespace TNagy.EntityFrameworkCore.RelationalInMemory.Query;
 
 /// <summary>
-/// Translates LINQ over a <c>string[]</c> column for the RelationalInMemory provider. EF Core's relational translator
+/// Translates LINQ over a stored array column (<c>string[]</c>, <c>int[]</c> and so on) for the RelationalInMemory provider. EF Core's relational translator
 /// does not read a primitive collection column itself, so the provider supplies the table: the column is unnested with
 /// <c>unnest(column) AS alias(value)</c>. EF Core then translates <c>Contains</c> over that table to an
 /// <c>EXISTS</c> subquery, which the engine evaluates.
@@ -42,7 +42,7 @@ internal sealed class RelationalInMemoryQueryableMethodTranslatingExpressionVisi
     {
         var elementMapping = (sqlExpression.TypeMapping as CoreTypeMapping)?.ElementTypeMapping as RelationalTypeMapping;
         var compatibility = (sqlExpression.TypeMapping as RelationalInMemoryTypeMapping)?.Compatibility;
-        if (sqlExpression.Type != typeof(string[])
+        if (!PrimitiveArrayConverter.IsStoredArray(sqlExpression.Type)
             || elementMapping is null
             || compatibility != RelationalInMemoryCompatibility.PostgreSql)
         {
@@ -51,7 +51,8 @@ internal sealed class RelationalInMemoryQueryableMethodTranslatingExpressionVisi
 
         // SELECT alias."value" FROM unnest(column) AS alias("value")
         var table = new TableValuedFunctionExpression(tableAlias, RelationalInMemoryQuerySqlGenerator.UnnestFunctionName, [sqlExpression]);
-        var value = new ColumnExpression(RelationalInMemoryQuerySqlGenerator.UnnestColumnName, tableAlias, typeof(string), elementMapping, nullable: true);
+        var value = new ColumnExpression(
+            RelationalInMemoryQuerySqlGenerator.UnnestColumnName, tableAlias, sqlExpression.Type.GetElementType()!, elementMapping, nullable: true);
         var select = new SelectExpression(
             [table],
             value,
@@ -60,6 +61,6 @@ internal sealed class RelationalInMemoryQueryableMethodTranslatingExpressionVisi
 
         return new ShapedQueryExpression(
             select,
-            new ProjectionBindingExpression(select, new ProjectionMember(), typeof(string)));
+            new ProjectionBindingExpression(select, new ProjectionMember(), sqlExpression.Type.GetElementType()!));
     }
 }

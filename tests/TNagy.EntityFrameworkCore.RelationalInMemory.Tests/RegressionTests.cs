@@ -197,6 +197,28 @@ public class RegressionTests : RelationalInMemoryTestBase
         Assert.AreEqual(1, context.OrderLines.Count(l => l.ProductId.ToString() == "7"));
     }
 
+    /// <summary>A NULL <c>Nullable&lt;int&gt;</c> gives "" from <c>ToString()</c>, as in C# and EF Core's SQLite translation.</summary>
+    [TestMethod]
+    public void NullableInt_ToString_OfNull_IsEmptyString()
+    {
+        using var context = CreateContext();
+        context.Products.Add(new Product { Id = 8, Sku = "SKU-8", Price = 1 });
+        var customer = new Customer { Name = "c" };
+        context.Customers.Add(customer);
+        context.SaveChanges();
+
+        var order = new Order { CustomerId = customer.Id };
+        context.Orders.Add(order);
+        context.SaveChanges();
+
+        context.OrderLines.Add(new OrderLine { OrderId = order.Id, ProductId = null, Quantity = 2 });
+        context.SaveChanges();
+
+        var text = context.OrderLines.Select(l => l.ProductId.ToString()).Single();
+        Assert.AreEqual(((int?)null).ToString(), text);
+        Assert.AreEqual(1, context.OrderLines.Count(l => l.ProductId.ToString() == ""));
+    }
+
     private static long Pragma(DbContext context, string pragma)
     {
         var connection = context.Database.GetDbConnection();
