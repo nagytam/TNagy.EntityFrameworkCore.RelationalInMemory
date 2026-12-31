@@ -93,6 +93,16 @@ public sealed class RelationalInMemoryTypeMappingSource : RelationalTypeMappingS
             return Map(StoreKind.Binary);
         }
 
+        if (clrType == typeof(string[]))
+        {
+            // A text array is stored as a PostgreSQL array literal. PostgreSQL declares it text[]; the other
+            // dialects have no array type, so the same literal is stored in their text column.
+            var storeType = _compatibility == RelationalInMemoryCompatibility.PostgreSql
+                ? "text[]"
+                : Dialect.TextTypeName(_compatibility, null);
+            return new RelationalInMemoryTypeMapping(clrType, storeType, _compatibility, new StringArrayConverter());
+        }
+
         if (clrType == typeof(decimal))
         {
             // HasPrecision(p, s) declares the column's precision and scale; without it the default is (18, 2).

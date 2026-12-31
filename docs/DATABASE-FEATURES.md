@@ -219,7 +219,9 @@ Precedence follows PostgreSQL, from loosest to tightest:
 
 `^` is the power operator in the PostgreSQL, CockroachDB, Redshift and DuckDB dialects, and XOR elsewhere. Not emulated: arrays and JSON are recognised by their text form and by
 their `ARRAY[...]`, cast or JSON syntax, so a plain text column that holds `{a,b}` is compared as text unless the
-expression is an array operator; EF Core mapping of array and JSON properties; collation rules beyond the case rule.
+expression is an array operator; EF Core mapping of JSON properties and of array properties other than `string[]`; EF Core translation of primitive collection operators such as `Any` and `Contains` over an array column (see [#35619](https://github.com/dotnet/efcore/issues/35619)); collation rules beyond the case rule.
+
+A `string[]` property is stored as a PostgreSQL array literal (`{"a","b,c",NULL}`) in a `text[]` column under the `PostgreSql` compatibility, and in the dialect's text column otherwise. It reads back as the same array, with null elements preserved. Tests: `StringArray_RoundTrips_ThroughSaveAndQuery`, `StringArray_WrittenByTheEngine_ReadsBack`, `StringArray_StoredValue_WorksWithPostgreSqlArrayOverlap`.
 
 ## Queries
 
