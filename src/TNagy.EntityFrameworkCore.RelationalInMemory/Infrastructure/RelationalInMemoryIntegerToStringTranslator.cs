@@ -9,8 +9,8 @@ namespace TNagy.EntityFrameworkCore.RelationalInMemory.Infrastructure;
 
 /// <summary>
 /// Translates <c>ToString()</c> on an integer or <c>Nullable</c> integer column, such as <c>o.Score.ToString() == "5"</c>,
-/// to a <c>CAST</c> to text. EF Core's relational translator has no <c>ToString</c> translation of its own, so without
-/// this plugin the query fails with "Translation of method 'object.ToString' failed". A NULL value stays NULL.
+/// to <c>COALESCE(CAST(value AS text), '')</c>. EF Core's relational translator has no <c>ToString</c> translation of its own, so without
+/// this plugin the query fails with "Translation of method 'object.ToString' failed". A NULL value becomes "", as in C#.
 /// </summary>
 public sealed class RelationalInMemoryIntegerToStringPlugin(ISqlExpressionFactory sqlExpressionFactory)
     : IMethodCallTranslatorPlugin
@@ -20,7 +20,7 @@ public sealed class RelationalInMemoryIntegerToStringPlugin(ISqlExpressionFactor
         [new IntegerToStringMethodTranslator(sqlExpressionFactory)];
 }
 
-/// <summary>Translates the parameterless <c>ToString</c> of an integer value to <c>CAST(value AS text)</c>.</summary>
+/// <summary>Translates the parameterless <c>ToString</c> of an integer value to <c>COALESCE(CAST(value AS text), '')</c>.</summary>
 internal sealed class IntegerToStringMethodTranslator(ISqlExpressionFactory sqlExpressionFactory) : IMethodCallTranslator
 {
     private static readonly HashSet<Type> IntegerTypes = [typeof(byte), typeof(short), typeof(int), typeof(long)];
@@ -45,8 +45,13 @@ internal sealed class IntegerToStringMethodTranslator(ISqlExpressionFactory sqlE
         }
 
         var type = Nullable.GetUnderlyingType(value.Type) ?? value.Type;
-        return IntegerTypes.Contains(type)
-            ? sqlExpressionFactory.Convert(value, typeof(string))
-            : null;
+        if (!IntegerTypes.Contains(type))
+        {
+            return null;
+        }
+
+        // C# gives "" for a null Nullable<T>, so a NULL becomes an empty string, as in EF Core's SQLite translation.
+        var text = sqlExpressionFactory.Convert(value, typeof(string));
+        return sqlExpressionFactory.Coalesce(text, sqlExpressionFactory.Constant(string.Empty, text.TypeMapping));
     }
 }

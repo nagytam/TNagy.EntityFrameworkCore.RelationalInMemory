@@ -110,6 +110,26 @@ public sealed class RelationalInMemoryTypeMappingSource : RelationalTypeMappingS
             return new RelationalInMemoryTypeMapping(clrType, storeType, _compatibility, new StringArrayConverter(), element as RelationalTypeMapping);
         }
 
+        if (clrType == typeof(int[]))
+        {
+            return PrimitiveArrayMapping(clrType, "integer[]", typeof(int), PrimitiveArrayConverter.Int32(), mappingInfo);
+        }
+
+        if (clrType == typeof(long[]))
+        {
+            return PrimitiveArrayMapping(clrType, "bigint[]", typeof(long), PrimitiveArrayConverter.Int64(), mappingInfo);
+        }
+
+        if (clrType == typeof(short[]))
+        {
+            return PrimitiveArrayMapping(clrType, "smallint[]", typeof(short), PrimitiveArrayConverter.Int16(), mappingInfo);
+        }
+
+        if (clrType == typeof(double[]))
+        {
+            return PrimitiveArrayMapping(clrType, "double precision[]", typeof(double), PrimitiveArrayConverter.Double(), mappingInfo);
+        }
+
         if (clrType == typeof(decimal))
         {
             // HasPrecision(p, s) declares the column's precision and scale; without it the default is (18, 2).
@@ -175,6 +195,24 @@ public sealed class RelationalInMemoryTypeMappingSource : RelationalTypeMappingS
         }
 
         return null;
+    }
+
+    /// <summary>
+    /// A numeric array is stored as its PostgreSQL array literal. PostgreSQL declares the typed array; the other dialects
+    /// have no array type, so the same literal is stored in their text column.
+    /// </summary>
+    private RelationalTypeMapping PrimitiveArrayMapping(
+        Type clrType,
+        string postgreSqlStoreType,
+        Type elementType,
+        ValueConverter converter,
+        in RelationalTypeMappingInfo mappingInfo)
+    {
+        var storeType = _compatibility == RelationalInMemoryCompatibility.PostgreSql
+            ? postgreSqlStoreType
+            : Dialect.TextTypeName(_compatibility, null);
+        var element = FindMapping(new RelationalTypeMappingInfo(elementType)) as RelationalTypeMapping;
+        return new RelationalInMemoryTypeMapping(clrType, storeType, _compatibility, converter, element);
     }
 
     /// <summary>

@@ -34,7 +34,7 @@ internal sealed class ArrayContainsMethodTranslator(ISqlExpressionFactory sqlExp
             || method.DeclaringType != typeof(Enumerable)
             || method.Name != nameof(Enumerable.Contains)
             || arguments.Count != 2
-            || arguments[0].Type != typeof(string[])
+            || !PrimitiveArrayConverter.IsStoredArray(arguments[0].Type)
             || (arguments[0].TypeMapping as RelationalInMemoryTypeMapping)?.Compatibility != RelationalInMemoryCompatibility.PostgreSql)
         {
             return null;
