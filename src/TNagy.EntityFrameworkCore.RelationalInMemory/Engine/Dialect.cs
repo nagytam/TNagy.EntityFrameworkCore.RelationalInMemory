@@ -24,7 +24,8 @@ internal enum StoreKind
 /// <summary>The SQL and value rules of each emulated database.</summary>
 internal static class Dialect
 {
-    private static bool IsMySqlFamily(RelationalInMemoryCompatibility c) =>
+    /// <summary>True for MySQL, MariaDB, TiDB and Doris, where || is logical OR and strings are joined with CONCAT.</summary>
+    internal static bool IsMySqlFamily(RelationalInMemoryCompatibility c) =>
         c is RelationalInMemoryCompatibility.MySql or RelationalInMemoryCompatibility.MariaDb or RelationalInMemoryCompatibility.TiDb
             or RelationalInMemoryCompatibility.Doris;
 
