@@ -100,7 +100,9 @@ public sealed class RelationalInMemoryTypeMappingSource : RelationalTypeMappingS
             var storeType = _compatibility == RelationalInMemoryCompatibility.PostgreSql
                 ? "text[]"
                 : Dialect.TextTypeName(_compatibility, null);
-            return new RelationalInMemoryTypeMapping(clrType, storeType, _compatibility, new StringArrayConverter());
+            // The element mapping marks this as a collection, so EF can still expand a string[] parameter into an IN list.
+            var element = FindMapping(new RelationalTypeMappingInfo(typeof(string)));
+            return new RelationalInMemoryTypeMapping(clrType, storeType, _compatibility, new StringArrayConverter(), element as RelationalTypeMapping);
         }
 
         if (clrType == typeof(decimal))
