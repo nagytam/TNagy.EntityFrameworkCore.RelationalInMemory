@@ -1,6 +1,7 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Metadata;
+using Microsoft.EntityFrameworkCore.Migrations.Operations;
 using Microsoft.EntityFrameworkCore.Storage;
 using TNagy.EntityFrameworkCore.RelationalInMemory.Engine;
 using TNagy.EntityFrameworkCore.RelationalInMemory.Engine.Sql;
@@ -57,7 +58,13 @@ public sealed class RelationalInMemoryDatabaseCreator : RelationalDatabaseCreato
     {
         RequireWritableForNewTables();
         Create();
-        return _options.Database.CreateTables(TableDefinitions());
+        if (!_options.Database.CreateTables(TableDefinitions()))
+        {
+            return false;
+        }
+
+        InsertSeedData();
+        return true;
     }
 
     /// <inheritdoc />
@@ -71,7 +78,30 @@ public sealed class RelationalInMemoryDatabaseCreator : RelationalDatabaseCreato
     public override void CreateTables()
     {
         RequireWritableForNewTables();
-        _options.Database.CreateTables(TableDefinitions());
+        if (_options.Database.CreateTables(TableDefinitions()))
+        {
+            InsertSeedData();
+        }
+    }
+
+    /// <summary>
+    /// Inserts the rows given by HasData, as the Migrations path does for a new table. The differ produces the insert
+    /// operations of the model; the Migrations SQL generator writes them in this dialect, and the connection runs them.
+    /// </summary>
+    private void InsertSeedData()
+    {
+        var designModel = Dependencies.CurrentContext.Context.GetService<IDesignTimeModel>().Model;
+        var operations = Dependencies.ModelDiffer.GetDifferences(null, designModel.GetRelationalModel())
+            .OfType<Microsoft.EntityFrameworkCore.Migrations.Operations.InsertDataOperation>()
+            .Cast<Microsoft.EntityFrameworkCore.Migrations.Operations.MigrationOperation>()
+            .ToList();
+        if (operations.Count == 0)
+        {
+            return;
+        }
+
+        var commands = Dependencies.MigrationsSqlGenerator.Generate(operations, designModel);
+        Dependencies.MigrationCommandExecutor.ExecuteNonQuery(commands, Dependencies.Connection);
     }
 
     /// <summary>

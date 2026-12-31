@@ -77,7 +77,8 @@ internal static class SqlValue
                 case ColumnAffinity.Blob:
                     return value switch
                     {
-                        byte[] bytes => bytes,
+                        // A copy: the caller keeps its array, and changing it later must not change the stored value.
+                        byte[] bytes => (byte[])bytes.Clone(),
                         _ => throw new InvalidCastException(),
                     };
             }
