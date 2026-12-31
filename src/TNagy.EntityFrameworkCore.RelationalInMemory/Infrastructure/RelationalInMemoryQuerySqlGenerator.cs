@@ -55,6 +55,40 @@ public sealed class RelationalInMemoryQuerySqlGenerator : QuerySqlGenerator
     }
 
     /// <inheritdoc />
+    /// <remarks>
+    /// EF Core writes string concatenation as <c>+</c>, which is the SQL Server form. Elsewhere <c>+</c> adds numbers, so
+    /// the string form is written in the dialect's own syntax: <c>||</c>, or <c>CONCAT</c> for the MySQL family, where
+    /// <c>||</c> is OR. SQL Server and Sybase keep <c>+</c>.
+    /// </remarks>
+    protected override Expression VisitSqlBinary(SqlBinaryExpression sqlBinaryExpression)
+    {
+        if (sqlBinaryExpression.OperatorType != ExpressionType.Add
+            || sqlBinaryExpression.Type != typeof(string)
+            || Dialect.IsSqlServerFamily(_compatibility)
+            || _compatibility is RelationalInMemoryCompatibility.Sybase)
+        {
+            return base.VisitSqlBinary(sqlBinaryExpression);
+        }
+
+        if (Dialect.IsMySqlFamily(_compatibility))
+        {
+            Sql.Append("CONCAT(");
+            Visit(sqlBinaryExpression.Left);
+            Sql.Append(", ");
+            Visit(sqlBinaryExpression.Right);
+            Sql.Append(")");
+            return sqlBinaryExpression;
+        }
+
+        Sql.Append("(");
+        Visit(sqlBinaryExpression.Left);
+        Sql.Append(" || ");
+        Visit(sqlBinaryExpression.Right);
+        Sql.Append(")");
+        return sqlBinaryExpression;
+    }
+
+    /// <inheritdoc />
     protected override void GenerateLimitOffset(SelectExpression selectExpression)
     {
         if (!Dialect.UsesFetchPaging(_compatibility))
