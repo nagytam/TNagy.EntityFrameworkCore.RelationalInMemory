@@ -111,4 +111,55 @@ public class StringArrayTests : RelationalInMemoryTestBase
 
         CollectionAssert.AreEqual(new[] { 1, 3 }, ids);
     }
+
+    [TestMethod]
+    public void Contains_OverArrayColumn_FilterOnTheServer()
+    {
+        using (var writer = CreateContext())
+        {
+            writer.Products.Add(new Product { Id = 1, Codes = ["code1", "x"] });
+            writer.Products.Add(new Product { Id = 2, Codes = ["code3"] });
+            writer.Products.Add(new Product { Id = 3, Codes = [] });
+            writer.SaveChanges();
+        }
+
+        using var context = CreateContext();
+        var ids = context.Products.Where(p => p.Codes.Contains("code3")).Select(p => p.Id).ToList();
+
+        CollectionAssert.AreEqual(new[] { 2 }, ids);
+    }
+
+    [TestMethod]
+    public void Any_OfParameterArray_ContainsInArrayColumn_FilterOnTheServer()
+    {
+        using (var writer = CreateContext())
+        {
+            writer.Products.Add(new Product { Id = 1, Codes = ["code1", "x"] });
+            writer.Products.Add(new Product { Id = 2, Codes = ["code3"] });
+            writer.Products.Add(new Product { Id = 3, Codes = ["code2"] });
+            writer.SaveChanges();
+        }
+
+        using var context = CreateContext();
+        string[] wanted = ["code1", "code2"];
+        var ids = context.Products.Where(p => wanted.Any(c => p.Codes.Contains(c))).OrderBy(p => p.Id).Select(p => p.Id).ToList();
+
+        CollectionAssert.AreEqual(new[] { 1, 3 }, ids);
+    }
+
+    [TestMethod]
+    public void Any_OfParameterArray_WithNoMatch_ReturnsNothing()
+    {
+        using (var writer = CreateContext())
+        {
+            writer.Products.Add(new Product { Id = 1, Codes = ["code1"] });
+            writer.Products.Add(new Product { Id = 2, Codes = [] });
+            writer.SaveChanges();
+        }
+
+        using var context = CreateContext();
+        string[] wanted = ["nothing"];
+
+        Assert.AreEqual(0, context.Products.Count(p => wanted.Any(c => p.Codes.Contains(c))));
+    }
 }

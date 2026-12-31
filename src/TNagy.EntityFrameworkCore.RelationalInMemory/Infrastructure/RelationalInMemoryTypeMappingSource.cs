@@ -39,7 +39,12 @@ public sealed class RelationalInMemoryTypeMappingSource : RelationalTypeMappingS
             new RelationalInMemoryTypeMapping(clrType, Dialect.TypeName(_compatibility, kind), _compatibility, converter);
 
         // An unsigned type is stored in the next wider signed type, so its largest value fits, as the real providers do.
-        if (clrType == typeof(int) || clrType == typeof(ushort))
+        if (clrType == typeof(int))
+        {
+            return new RelationalInMemoryIntTypeMapping(Dialect.TypeName(_compatibility, StoreKind.Int32), _compatibility);
+        }
+
+        if (clrType == typeof(ushort))
         {
             return Map(StoreKind.Int32);
         }
@@ -252,6 +257,9 @@ public sealed class RelationalInMemoryTypeMapping : RelationalTypeMapping
 
     /// <inheritdoc />
     public override CoreTypeMapping? ElementTypeMapping => _elementMapping;
+
+    /// <summary>The compatibility the mapping was created for.</summary>
+    public RelationalInMemoryCompatibility Compatibility => _compatibility;
 
     /// <inheritdoc />
     protected override RelationalTypeMapping Clone(RelationalTypeMappingParameters parameters) =>

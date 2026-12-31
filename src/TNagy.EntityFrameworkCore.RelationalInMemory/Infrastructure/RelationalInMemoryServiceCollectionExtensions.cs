@@ -9,6 +9,7 @@ using Microsoft.EntityFrameworkCore.Metadata.Conventions.Infrastructure;
 using Microsoft.EntityFrameworkCore.Migrations;
 using Microsoft.EntityFrameworkCore.Query;
 using Microsoft.EntityFrameworkCore.Query.Internal;
+using TNagy.EntityFrameworkCore.RelationalInMemory.Query;
 using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.EntityFrameworkCore.Update;
@@ -62,6 +63,14 @@ public static class RelationalInMemoryServiceCollectionExtensions
         // string.Contains, StartsWith and EndsWith: EF Core's own translator does not produce LIKE for them here.
         serviceCollection.TryAddEnumerable(
             ServiceDescriptor.Scoped<IMethodCallTranslatorPlugin, RelationalInMemoryStringLikeTranslatorPlugin>());
+
+        // Contains over a string[] column: value = ANY(column).
+        serviceCollection.TryAddEnumerable(
+            ServiceDescriptor.Scoped<IMethodCallTranslatorPlugin, RelationalInMemoryArrayContainsPlugin>());
+
+        // Primitive collection columns (string[]): the query translator reads them as tables.
+        serviceCollection.Replace(ServiceDescriptor.Scoped<IQueryableMethodTranslatingExpressionVisitorFactory, RelationalInMemoryQueryableMethodTranslatingExpressionVisitorFactory>());
+
 
         return serviceCollection;
     }

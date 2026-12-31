@@ -1,5 +1,7 @@
+using System.Linq.Expressions;
 using Microsoft.EntityFrameworkCore.Query;
 using Microsoft.EntityFrameworkCore.Query.SqlExpressions;
+using Microsoft.EntityFrameworkCore.Storage;
 using TNagy.EntityFrameworkCore.RelationalInMemory.Engine;
 
 namespace TNagy.EntityFrameworkCore.RelationalInMemory.Infrastructure;
@@ -11,12 +13,45 @@ namespace TNagy.EntityFrameworkCore.RelationalInMemory.Infrastructure;
 public sealed class RelationalInMemoryQuerySqlGenerator : QuerySqlGenerator
 {
     private readonly RelationalInMemoryCompatibility _compatibility;
+    private readonly ISqlGenerationHelper _sqlGenerationHelper;
 
     /// <summary>Creates the generator.</summary>
     public RelationalInMemoryQuerySqlGenerator(QuerySqlGeneratorDependencies dependencies, RelationalInMemoryCompatibility compatibility)
         : base(dependencies)
     {
         _compatibility = compatibility;
+        _sqlGenerationHelper = dependencies.SqlGenerationHelper;
+    }
+
+    /// <summary>The name of the table function that unnests a primitive collection column.</summary>
+    internal const string UnnestFunctionName = "unnest";
+
+    /// <summary>The column that an unnested primitive collection produces.</summary>
+    internal const string UnnestColumnName = "value";
+
+    /// <inheritdoc />
+    /// <remarks>
+    /// An <c>unnest</c> of one array is written with its column named, as <c>unnest(array) AS alias("value")</c>.
+    /// The column list is needed because a function table is otherwise named only by its alias.
+    /// </remarks>
+    protected override Expression VisitTableValuedFunction(TableValuedFunctionExpression tableValuedFunctionExpression)
+    {
+        if (tableValuedFunctionExpression.Name != UnnestFunctionName
+            || tableValuedFunctionExpression.Arguments.Count != 1
+            || !string.IsNullOrEmpty(tableValuedFunctionExpression.Schema))
+        {
+            return base.VisitTableValuedFunction(tableValuedFunctionExpression);
+        }
+
+        Sql.Append(UnnestFunctionName).Append("(");
+        Visit(tableValuedFunctionExpression.Arguments[0]);
+        Sql.Append(")")
+            .Append(" AS ")
+            .Append(_sqlGenerationHelper.DelimitIdentifier(tableValuedFunctionExpression.Alias))
+            .Append("(")
+            .Append(_sqlGenerationHelper.DelimitIdentifier(UnnestColumnName))
+            .Append(")");
+        return tableValuedFunctionExpression;
     }
 
     /// <inheritdoc />
