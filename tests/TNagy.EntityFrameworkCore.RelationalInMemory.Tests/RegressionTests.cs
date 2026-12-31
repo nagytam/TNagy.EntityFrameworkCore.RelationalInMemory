@@ -173,6 +173,30 @@ public class RegressionTests : RelationalInMemoryTestBase
         Assert.AreEqual(0, context.Customers.Count(c => EF.Functions.Like(c.Name, "ALICE")));
     }
 
+    /// <summary>
+    /// Regression test for EF Core InMemory parity: <c>Nullable&lt;int&gt;.ToString()</c> inside a
+    /// <c>Where</c> clause (dotnet/efcore#35299). The InMemory provider translates it; this library did not.
+    /// </summary>
+    [TestMethod]
+    public void NullableInt_ToString_InWhere_IsTranslated()
+    {
+        using var context = CreateContext();
+        context.Products.Add(new Product { Id = 7, Sku = "SKU-7", Price = 1 });
+        var customer = new Customer { Name = "c" };
+        context.Customers.Add(customer);
+        context.SaveChanges();
+
+        var order = new Order { CustomerId = customer.Id };
+        context.Orders.Add(order);
+        context.SaveChanges();
+
+        context.OrderLines.Add(new OrderLine { OrderId = order.Id, ProductId = 7, Quantity = 1 });
+        context.OrderLines.Add(new OrderLine { OrderId = order.Id, ProductId = null, Quantity = 2 });
+        context.SaveChanges();
+
+        Assert.AreEqual(1, context.OrderLines.Count(l => l.ProductId.ToString() == "7"));
+    }
+
     private static long Pragma(DbContext context, string pragma)
     {
         var connection = context.Database.GetDbConnection();

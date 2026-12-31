@@ -68,6 +68,10 @@ public static class RelationalInMemoryServiceCollectionExtensions
         serviceCollection.TryAddEnumerable(
             ServiceDescriptor.Scoped<IMethodCallTranslatorPlugin, RelationalInMemoryArrayContainsPlugin>());
 
+        // ToString() on an integer or Nullable<int> column: CAST to text. EF Core has no translation for it here.
+        serviceCollection.TryAddEnumerable(
+            ServiceDescriptor.Scoped<IMethodCallTranslatorPlugin, RelationalInMemoryIntegerToStringPlugin>());
+
         // Primitive collection columns (string[]): the query translator reads them as tables.
         serviceCollection.Replace(ServiceDescriptor.Scoped<IQueryableMethodTranslatingExpressionVisitorFactory, RelationalInMemoryQueryableMethodTranslatingExpressionVisitorFactory>());
 
