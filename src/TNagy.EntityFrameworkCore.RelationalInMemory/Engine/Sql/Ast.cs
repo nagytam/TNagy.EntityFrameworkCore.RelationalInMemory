@@ -3,8 +3,11 @@ namespace TNagy.EntityFrameworkCore.RelationalInMemory.Engine.Sql;
 /// <summary>An SQL expression.</summary>
 internal abstract record Expr;
 
-/// <summary>A constant. <see cref="Value"/> is null for NULL.</summary>
-internal sealed record Literal(object? Value) : Expr;
+/// <summary>
+/// A constant. <see cref="Value"/> is null for NULL. <see cref="Exact"/> is the value of a decimal literal such as 0.1, which
+/// arithmetic keeps exact in the dialects where decimal literals are exact.
+/// </summary>
+internal sealed record Literal(object? Value, decimal? Exact = null) : Expr;
 
 /// <summary>A bound parameter, named without its prefix.</summary>
 internal sealed record Parameter(string Name) : Expr;

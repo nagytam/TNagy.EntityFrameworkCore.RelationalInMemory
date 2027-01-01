@@ -14,6 +14,8 @@ internal static partial class BuiltinFunctions
     private static void RegisterSqlServer(Dictionary<string, List<Entry>> f)
     {
         // ---- dates and times ----
+        // The storage size in bytes. The engine does not track varchar against nvarchar, so a text counts its UTF-8 bytes.
+        Add(f, "DATALENGTH", In.Ms, 1, 1, a => a[0] is byte[] bytes ? (long)bytes.Length : (long)System.Text.Encoding.UTF8.GetByteCount(S(a[0])));
         Add(f, "DATENAME", In.Ms, 2, 2, a => DateName(S(a[0]), a[1]!));
         Add(f, "DATETRUNC", In.Ms, 2, 2, a => Like(a[1], TruncateTo(S(a[0]), Time(a[1]))));
         Add(f, "DATE_BUCKET", In.Ms, 3, 4, a => Like(a[2], Bucket(S(a[0]), L(a[1]), Time(a[2]), a.Length > 3 ? Time(a[3]) : new DateTime(1900, 1, 1))));

@@ -26,9 +26,43 @@ internal static partial class ScalarFunctions
     /// Evaluates a scalar function. Returns false when the name is not one of them, so the caller can report it as
     /// unknown. The arguments are already evaluated; the date-part keyword of DATEADD and similar is passed as text.
     /// </summary>
+    /// <summary>
+    /// Functions that exist only in some of the emulated databases. In any other dialect the name is unknown, as it is in
+    /// the real database (LEN is SQL Server's LENGTH, and PostgreSQL has no CHARINDEX or INSTR, for example).
+    /// </summary>
+    private static readonly Dictionary<string, Func<RelationalInMemoryCompatibility, bool>> DialectOnly = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["LEN"] = c => Dialect.IsSqlServerFamily(c) || c is RelationalInMemoryCompatibility.Sybase or RelationalInMemoryCompatibility.Snowflake,
+        ["LENGTH"] = c => !Dialect.IsSqlServerFamily(c),
+        ["CHARINDEX"] = c => Dialect.IsSqlServerFamily(c) || c is RelationalInMemoryCompatibility.Sybase or RelationalInMemoryCompatibility.Snowflake,
+        ["ISNULL"] = c => Dialect.IsSqlServerFamily(c) || c is RelationalInMemoryCompatibility.Sybase,
+        ["IIF"] = c => Dialect.IsSqlServerFamily(c) || c is RelationalInMemoryCompatibility.Sqlite,
+        ["STRPOS"] = c => c is RelationalInMemoryCompatibility.PostgreSql or RelationalInMemoryCompatibility.CockroachDb
+            or RelationalInMemoryCompatibility.Redshift or RelationalInMemoryCompatibility.DuckDb,
+        ["SPLIT_PART"] = c => c is RelationalInMemoryCompatibility.PostgreSql or RelationalInMemoryCompatibility.CockroachDb
+            or RelationalInMemoryCompatibility.Redshift or RelationalInMemoryCompatibility.DuckDb or RelationalInMemoryCompatibility.Snowflake
+            or RelationalInMemoryCompatibility.Databricks,
+        ["INSTR"] = c => Dialect.IsMySqlFamily(c) || c is RelationalInMemoryCompatibility.Oracle or RelationalInMemoryCompatibility.Sqlite
+            or RelationalInMemoryCompatibility.Db2 or RelationalInMemoryCompatibility.H2,
+        ["LOCATE"] = c => Dialect.IsMySqlFamily(c) || c is RelationalInMemoryCompatibility.H2 or RelationalInMemoryCompatibility.Db2,
+        ["NVL"] = c => c is RelationalInMemoryCompatibility.Oracle or RelationalInMemoryCompatibility.Db2 or RelationalInMemoryCompatibility.H2
+            or RelationalInMemoryCompatibility.Redshift or RelationalInMemoryCompatibility.Snowflake or RelationalInMemoryCompatibility.Databricks,
+        ["CHR"] = c => c is RelationalInMemoryCompatibility.PostgreSql or RelationalInMemoryCompatibility.Oracle or RelationalInMemoryCompatibility.Db2
+            or RelationalInMemoryCompatibility.H2 or RelationalInMemoryCompatibility.Redshift or RelationalInMemoryCompatibility.CockroachDb,
+    };
+
+    /// <summary>False for a function that the given dialect does not have under that name.</summary>
+    public static bool IsAvailable(string name, RelationalInMemoryCompatibility dialect) =>
+        !DialectOnly.TryGetValue(name, out var available) || available(dialect);
+
     public static bool TryInvoke(string name, object?[] args, RelationalInMemoryCompatibility dialect, out object? result)
     {
         result = null;
+        if (!IsAvailable(name, dialect))
+        {
+            return false;
+        }
+
         switch (name.ToUpperInvariant())
         {
             // ---- math ----
@@ -116,6 +150,12 @@ internal static partial class ScalarFunctions
 
             case "GREATEST":
             case "LEAST":
+                // SQLite has no GREATEST or LEAST (its MAX and MIN take several arguments): the name is unknown there.
+                if (dialect == RelationalInMemoryCompatibility.Sqlite)
+                {
+                    return false;
+                }
+
                 Arity(name, args, 1, int.MaxValue);
                 result = Extreme(name.ToUpperInvariant() == "GREATEST", args, dialect);
                 return true;
@@ -160,13 +200,27 @@ internal static partial class ScalarFunctions
                 return true;
 
             case "LEFT":
-                Arity(name, args, 2, 2);
-                result = args.Any(a => a is null) ? null : Left(S(args[0]!), L(args[1]!));
-                return true;
-
             case "RIGHT":
                 Arity(name, args, 2, 2);
-                result = args.Any(a => a is null) ? null : Right(S(args[0]!), L(args[1]!));
+                if (args.Any(a => a is null))
+                {
+                    return true;
+                }
+
+                // A negative length: the MySQL family returns an empty string, SQL Server raises an error, and
+                // PostgreSQL returns all but the last (or first) |n| characters.
+                if (L(args[1]!) < 0 && Dialect.IsSqlServerFamily(dialect))
+                {
+                    throw Invalid($"Invalid length parameter passed to the {name.ToUpperInvariant()} function.");
+                }
+
+                if (L(args[1]!) < 0 && Dialect.IsMySqlFamily(dialect))
+                {
+                    result = string.Empty;
+                    return true;
+                }
+
+                result = name.ToUpperInvariant() == "LEFT" ? Left(S(args[0]!), L(args[1]!)) : Right(S(args[0]!), L(args[1]!));
                 return true;
 
             case "REVERSE":
@@ -682,6 +736,12 @@ internal static partial class ScalarFunctions
         var y = Evaluator.ToNumber(b);
         if (D(y) == 0)
         {
+            // Oracle's MOD(n, 0) is n. The other dialects return NULL (the MySQL family, SQLite) or raise an error.
+            if (dialect == RelationalInMemoryCompatibility.Oracle)
+            {
+                return x;
+            }
+
             if (Dialect.DivideByZeroIsNull(dialect))
             {
                 return null;
