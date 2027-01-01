@@ -277,6 +277,7 @@ internal static partial class Evaluator
                 if (!cast.Try)
                 {
                     var operand = Eval(cast.Operand, ctx);
+                    RejectFractionalTextLiteral(cast);
                     try
                     {
                         return InRange(Cast(operand, cast.TypeName), cast.TypeName);
@@ -406,8 +407,78 @@ internal static partial class Evaluator
         throw new RelationalInMemoryException(RelationalInMemoryErrorCode.InvalidValue, "Division by zero.") { Condition = "division_by_zero" };
     }
 
+    /// <summary>
+    /// The exact value of an arithmetic tree over integer and decimal literals, such as <c>0.1 + 0.2</c>. Its
+    /// <paramref name="hasDecimal"/> is true when a decimal literal takes part. Integer division keeps its own rules, so a
+    /// division of integers alone is not exact here. Returns false for a tree that contains anything else, divides by zero or overflows.
+    /// </summary>
+    private static bool TryExactDecimal(Expr expr, out decimal value, out bool hasDecimal)
+    {
+        value = 0m;
+        hasDecimal = false;
+        switch (expr)
+        {
+            case Literal { Exact: decimal exact }:
+                value = exact;
+                hasDecimal = true;
+                return true;
+
+            case Literal { Value: long whole }:
+                value = whole;
+                return true;
+
+            case UnaryOp { Op: "-" or "+" } unary:
+                if (!TryExactDecimal(unary.Operand, out var operand, out hasDecimal))
+                {
+                    return false;
+                }
+
+                value = unary.Op == "-" ? -operand : operand;
+                return true;
+
+            case BinaryOp { Op: "+" or "-" or "*" or "/" } binary:
+                if (!TryExactDecimal(binary.Left, out var x, out var leftDecimal) || !TryExactDecimal(binary.Right, out var y, out var rightDecimal))
+                {
+                    return false;
+                }
+
+                hasDecimal = leftDecimal || rightDecimal;
+                if (binary.Op == "/" && (!hasDecimal || y == 0m))
+                {
+                    return false;
+                }
+
+                try
+                {
+                    value = binary.Op switch
+                    {
+                        "+" => x + y,
+                        "-" => x - y,
+                        "*" => x * y,
+                        _ => x / y,
+                    };
+                }
+                catch (OverflowException)
+                {
+                    return false;
+                }
+
+                return true;
+
+            default:
+                return false;
+        }
+    }
+
     private static object? EvalBinary(BinaryOp binary, EvalContext ctx)
     {
+        // Outside SQLite a decimal literal is exact, so 0.1 + 0.2 is 0.3. The result is still carried as a double.
+        if (binary.Op is "+" or "-" or "*" or "/" && DialectScope.Current != RelationalInMemoryCompatibility.Sqlite
+            && TryExactDecimal(binary, out var exact, out var hasDecimal) && hasDecimal)
+        {
+            return (double)exact;
+        }
+
         if (binary.Op == "AND" || (binary.Op == "&&" && Dialect.DoubleAmpersandIsAnd(DialectScope.Current)))
         {
             var left = SqlValue.Truth(Eval(binary.Left, ctx));
@@ -656,6 +727,14 @@ internal static partial class Evaluator
         if (exactDecimal && TryAsDecimal(a, out var x) && TryAsDecimal(b, out var y))
         {
             return x.CompareTo(y);
+        }
+
+        // A number compared with text: the strict dialects convert the text to a number (and reject text that is not one),
+        // the MySQL family reads its leading number. SQLite keeps the rule that a number sorts before any text.
+        if (DialectScope.Current != RelationalInMemoryCompatibility.Sqlite
+            && (a is string && b is long or double || b is string && a is long or double))
+        {
+            return SqlValue.Compare(a is string ta ? OperandNumber(ta) : a, b is string tb ? OperandNumber(tb) : b, ignoreCase);
         }
 
         return SqlValue.Compare(a, b, ignoreCase);
@@ -955,7 +1034,10 @@ internal static partial class Evaluator
     {
         var value = Eval(like.Operand, ctx);
         var pattern = Eval(like.Pattern, ctx);
-        var escape = like.Escape is null ? null : Eval(like.Escape, ctx) as string;
+        // PostgreSQL's LIKE, ILIKE and SIMILAR TO escape with a backslash unless an ESCAPE clause says otherwise.
+        var escape = like.Escape is null
+            ? DialectScope.Current == RelationalInMemoryCompatibility.PostgreSql ? "\\" : null
+            : Eval(like.Escape, ctx) as string;
         if (value is null || pattern is null)
         {
             return null;
@@ -1252,6 +1334,18 @@ internal static partial class Evaluator
             return Aggregate(call, ctx);
         }
 
+        // A name that this dialect does not have is unknown here, so a user-defined function of that name is the only match.
+        if (!ScalarFunctions.IsAvailable(call.Name, DialectScope.Current))
+        {
+            var userArgs = call.Args.Select(a => Eval(a, ctx)).ToArray();
+            if (ctx.Runner?.TryCallFunction(call.Name, userArgs, out var userResult) == true)
+            {
+                return userResult;
+            }
+
+            throw new RelationalInMemoryException(RelationalInMemoryErrorCode.NotSupported, $"Unknown function {call.Name}.");
+        }
+
         if (BuiltinFunctions.TryEvaluate(call, ctx, out var evaluated))
         {
             return evaluated;
@@ -1303,11 +1397,24 @@ internal static partial class Evaluator
             case "IIF":
                 return SqlValue.Truth(args[0]) == true ? args[1] : args.Length > 2 ? args[2] : null;
 
+            // POSITION(needle IN haystack) is the standard form of INSTR(haystack, needle).
             case "INSTR":
-                return args.Any(a => a is null) ? null : (object)(long)(Text(args[0]!).IndexOf(Text(args[1]!), StringComparison.Ordinal) + 1);
+            case "POSITION":
+                if (args[0] is null || args[1] is null)
+                {
+                    return null;
+                }
+
+                // Oracle's INSTR(string, substring, [position], [occurrence]); the other dialects take no position here.
+                if (DialectScope.Current == RelationalInMemoryCompatibility.Oracle && args.Length > 2)
+                {
+                    return args.Take(4).Any(a => a is null) ? null : OracleInstr(Text(args[0]!), Text(args[1]!), (long)ToNumber(args[2]!), args.Length > 3 ? (long)ToNumber(args[3]!) : 1);
+                }
+
+                return (object)(long)(Text(args[0]!).IndexOf(Text(args[1]!), StringComparison.Ordinal) + 1);
 
             case "REPLACE":
-                return args.Any(a => a is null) ? null : ReplaceText(Text(args[0]!), Text(args[1]!), Text(args[2]!));
+                return ReplaceCall(args);
 
             case "SUBSTR":
             case "SUBSTRING":
@@ -1325,7 +1432,7 @@ internal static partial class Evaluator
                 };
 
             case "ROUND":
-                return args[0] is null ? null : Math.Round(SqlValue.ToDouble(ToNumber(args[0]!)), args.Length > 1 && args[1] is not null ? Math.Clamp(Convert.ToInt32(ToNumber(args[1]!), CultureInfo.InvariantCulture), 0, 15) : 0, MidpointRounding.AwayFromZero);
+                return args[0] is null ? null : RoundTo(ToNumber(args[0]!), args.Length > 1 && args[1] is not null ? Math.Clamp(Convert.ToInt32(ToNumber(args[1]!), CultureInfo.InvariantCulture), -28, 15) : 0);
 
             case "MIN" when args.Length > 1:
                 return args.Any(a => a is null) ? null : args.OrderBy(a => a, Comparer<object?>.Create((x, y) => SqlValue.Compare(x!, y!))).First();
@@ -1378,6 +1485,32 @@ internal static partial class Evaluator
         return trim(Text(args[0]!), chars);
     }
 
+    /// <summary>
+    /// ROUND to a number of decimal places, half away from zero. A negative count rounds to tens, hundreds and so on, so
+    /// ROUND(123.456, -1) is 120. An integer stays an integer when it is rounded to a whole unit.
+    /// </summary>
+    private static object RoundTo(object number, int digits)
+    {
+        if (digits >= 0)
+        {
+            return Math.Round(SqlValue.ToDouble(number), Math.Min(digits, 15), MidpointRounding.AwayFromZero);
+        }
+
+        var unit = 1m;
+        for (var i = 0; i < -digits; i++)
+        {
+            unit *= 10m;
+        }
+
+        if (number is long whole)
+        {
+            var rounded = Math.Round((decimal)whole / unit, MidpointRounding.AwayFromZero) * unit;
+            return rounded is >= long.MinValue and <= long.MaxValue ? (long)rounded : (double)rounded;
+        }
+
+        return Math.Round(SqlValue.ToDouble(number) / (double)unit, MidpointRounding.AwayFromZero) * (double)unit;
+    }
+
     private static object? Substring(object?[] args)
     {
         if (args[0] is null || args[1] is null || args.Length > 2 && args[2] is null)
@@ -1402,8 +1535,12 @@ internal static partial class Evaluator
         }
 
         // Positions are one-based. Zero is the position before the first character, so it shortens a length
-        // argument by one; a negative start counts from the end. The window is then clipped to the text.
-        var index = start > 0 ? start - 1 : start == 0 ? -1 : length + start;
+        // argument by one. A negative start counts from the end, except in PostgreSQL, where it is also a position before
+        // the text. The window is then clipped to the text.
+        var index = start > 0 ? start - 1
+            : DialectScope.Current == RelationalInMemoryCompatibility.PostgreSql ? start - 1
+            : start == 0 ? -1
+            : length + start;
         long begin;
         long end;
         if (args.Length < 3)
@@ -1767,6 +1904,25 @@ internal static partial class Evaluator
         return value;
     }
 
+    /// <summary>
+    /// PostgreSQL and SQL Server do not convert a text literal such as '1.5' or '1e3' to an integer: it is an error there. The
+    /// other dialects round or read the number. Only literals are checked; a decimal column is stored as text and is cast as a number.
+    /// </summary>
+    private static void RejectFractionalTextLiteral(CastExpr cast)
+    {
+        if (cast.Operand is not Literal { Value: string text } || cast.TypeName.EndsWith("[]", StringComparison.Ordinal)
+            || !cast.TypeName.Contains("INT", StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        var strict = DialectScope.Current == RelationalInMemoryCompatibility.PostgreSql || Dialect.IsSqlServerFamily(DialectScope.Current);
+        if (strict && !Regex.IsMatch(text, @"^\s*[+-]?\d+\s*$"))
+        {
+            throw new RelationalInMemoryException(RelationalInMemoryErrorCode.InvalidValue, $"Cannot cast '{text}' to an integer.") { Condition = "conversion" };
+        }
+    }
+
     private static object? Cast(object? value, string typeName)
     {
         if (value is null)
@@ -1840,6 +1996,16 @@ internal static partial class Evaluator
             && (Dialect.IsSqlServerFamily(DialectScope.Current) || DialectScope.Current is RelationalInMemoryCompatibility.MySql or RelationalInMemoryCompatibility.MariaDb))
         {
             return Encoding.UTF8.GetString(binary);
+        }
+
+        // PostgreSQL, Oracle and SQL Server reject text that is not a date when it is cast to DATE. The check reads ISO-style
+        // dates and date-times, which is what the engine stores; MySQL gives NULL instead and is left as it is.
+        var dialect = DialectScope.Current;
+        var strictDates = dialect is RelationalInMemoryCompatibility.PostgreSql or RelationalInMemoryCompatibility.Oracle || Dialect.IsSqlServerFamily(dialect);
+        if (baseName == "DATE" && strictDates && value is string dateText
+            && !DateTime.TryParse(dateText.Trim(), CultureInfo.InvariantCulture, DateTimeStyles.AllowWhiteSpaces, out _))
+        {
+            throw new RelationalInMemoryException(RelationalInMemoryErrorCode.InvalidValue, $"Cannot cast '{dateText}' to a date.") { Condition = "conversion" };
         }
 
         return Text(value);
@@ -2049,6 +2215,90 @@ internal static partial class Evaluator
     /// <summary>REPLACE: an empty search text leaves the string unchanged, as in SQLite, PostgreSQL and MySQL.</summary>
     private static string ReplaceText(string text, string search, string replacement) =>
         search.Length == 0 ? text : text.Replace(search, replacement, StringComparison.Ordinal);
+
+    /// <summary>
+    /// REPLACE(text, search [, replacement]). In Oracle an empty string is NULL, so a NULL search returns the text unchanged,
+    /// and an omitted or NULL replacement removes the matches. Elsewhere a NULL argument gives NULL.
+    /// </summary>
+    private static object? ReplaceCall(object?[] args)
+    {
+        var oracle = DialectScope.Current == RelationalInMemoryCompatibility.Oracle;
+        if (args[0] is null)
+        {
+            return null;
+        }
+
+        if (args[1] is null)
+        {
+            return oracle ? args[0] : null;
+        }
+
+        var replacement = args.Length > 2 ? args[2] : null;
+        if (replacement is null)
+        {
+            return oracle ? ReplaceText(Text(args[0]!), Text(args[1]!), string.Empty) : null;
+        }
+
+        return ReplaceText(Text(args[0]!), Text(args[1]!), Text(replacement));
+    }
+
+    /// <summary>
+    /// Oracle's INSTR: the one-based position of the <paramref name="occurrence"/>-th match that starts at or after
+    /// <paramref name="position"/>. A negative position counts back from the end and searches backwards. 0 when there is no match.
+    /// </summary>
+    private static long OracleInstr(string text, string search, long position, long occurrence)
+    {
+        if (position == 0 || occurrence < 1)
+        {
+            throw new RelationalInMemoryException(RelationalInMemoryErrorCode.InvalidValue, "argument is out of range");
+        }
+
+        long found = 0;
+        if (position > 0)
+        {
+            if (position - 1 > text.Length)
+            {
+                return 0;
+            }
+
+            var from = (int)(position - 1);
+            for (var n = 0; n < occurrence; n++)
+            {
+                var index = text.IndexOf(search, from, StringComparison.Ordinal);
+                if (index < 0)
+                {
+                    return 0;
+                }
+
+                found = index + 1;
+                from = index + 1;
+            }
+
+            return found;
+        }
+
+        // The last allowed start of a match, as a zero-based index, counted back from the end.
+        var limit = text.Length + position;
+        for (var n = 0; n < occurrence; n++)
+        {
+            if (limit < 0 || text.Length == 0)
+            {
+                return 0;
+            }
+
+            var last = (int)Math.Min(limit + search.Length - 1, text.Length - 1);
+            var index = text.LastIndexOf(search, last, StringComparison.Ordinal);
+            if (index < 0)
+            {
+                return 0;
+            }
+
+            found = index + 1;
+            limit = index - 1;
+        }
+
+        return found;
+    }
 
     /// <summary>UPPER and LOWER. SQLite maps only ASCII letters; the other dialects map every letter.</summary>
     private static string CaseMapped(string text, bool upper)

@@ -153,7 +153,8 @@ public class ScalarFunctionTests : SqlFeatureTestBase
     [TestMethod]
     public void Nvl_AndNvl2_SelectByNull()
     {
-        Assert.AreEqual("x", Value("NVL(NULL, 'x')"));
+        // NVL is an Oracle function (and of a few others), so the test runs in Oracle mode.
+        Assert.AreEqual("x", Value("NVL(NULL, 'x')", RelationalInMemoryCompatibility.Oracle));
         Assert.AreEqual("b", Value("NVL2(NULL, 'a', 'b')"));
         Assert.AreEqual("a", Value("NVL2('z', 'a', 'b')"));
     }

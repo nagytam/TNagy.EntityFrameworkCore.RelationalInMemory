@@ -153,7 +153,7 @@ internal sealed partial class Parser
             {
                 var haystack = Expression();
                 ExpectSymbol(")");
-                return new Call("INSTR", [haystack, needle], false, false);
+                return new Call("POSITION", [haystack, needle], false, false);
             }
         }
         else if (IsWord("OVERLAY"))

@@ -107,7 +107,9 @@ public class DialectSemanticsTests : RelationalInMemoryTestBase
     public void CastToInteger_RoundsOnlyWhereTheDialectDoes(RelationalInMemoryCompatibility compatibility, string expected)
     {
         using var context = Open(compatibility);
-        AssertRows(context, "SELECT CAST(3.7 AS INTEGER)", expected);
+        // The MySQL family has no INTEGER cast target; it casts to SIGNED.
+        var target = compatibility is MySql or MariaDb ? "SIGNED" : "INTEGER";
+        AssertRows(context, $"SELECT CAST(3.7 AS {target})", expected);
     }
 
     /// <summary>A DECIMAL(p, s) cast keeps its type, so dividing it by an integer is exact division. SQLite's NUMERIC affinity stores 7 as an integer, so it divides as an integer.</summary>

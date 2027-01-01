@@ -3864,6 +3864,35 @@ internal sealed partial class Parser
     private bool IsXmlMethod() =>
         IsSymbol(".") && (IsWord("VALUE", 1) || IsWord("QUERY", 1) || IsWord("EXIST", 1)) && IsSymbol("(", 2);
 
+    /// <summary>
+    /// The target type of a CAST. The MySQL family casts to SIGNED [INTEGER] and UNSIGNED [INTEGER], which are read as
+    /// BIGINT, and has no INT or INTEGER target: CAST(x AS INTEGER) is a syntax error there.
+    /// </summary>
+    private string CastTypeName()
+    {
+        var mysql = Dialect.IsMySqlFamily(_compatibility);
+        if (mysql && (IsWord("SIGNED") || IsWord("UNSIGNED")))
+        {
+            var unsigned = Advance().Text.Equals("UNSIGNED", StringComparison.OrdinalIgnoreCase);
+            AcceptWord("INTEGER");
+            return unsigned ? "BIGINT UNSIGNED" : "BIGINT";
+        }
+
+        var name = TypeName();
+        if (mysql && name.Split('(')[0].Trim().ToUpperInvariant() is "INT" or "INTEGER")
+        {
+            throw new RelationalInMemoryException(RelationalInMemoryErrorCode.SyntaxError, "You have an error in your SQL syntax near 'INTEGER' in CAST. Use SIGNED or UNSIGNED.");
+        }
+
+        return name;
+    }
+
+    /// <summary>The exact value of a fractional number token such as 0.1, or null for an integer or a number too large for a decimal.</summary>
+    private static decimal? ExactDecimalOf(Token token) =>
+        token.Value is double && decimal.TryParse(token.Text, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var exact)
+            ? exact
+            : null;
+
     private Expr Primary()
     {
         var token = Peek();
@@ -3871,7 +3900,7 @@ internal sealed partial class Parser
         {
             case TokenKind.Number:
                 _index++;
-                return new Literal(token.Value);
+                return new Literal(token.Value, ExactDecimalOf(token));
 
             case TokenKind.String:
                 _index++;
@@ -4031,7 +4060,7 @@ internal sealed partial class Parser
                 ExpectSymbol("(");
                 var operand = Expression();
                 ExpectWord("AS");
-                var typeName = TypeName();
+                var typeName = CastTypeName();
                 ExpectSymbol(")");
                 return new CastExpr(operand, typeName);
         }
