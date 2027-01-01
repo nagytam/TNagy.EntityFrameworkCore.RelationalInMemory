@@ -115,7 +115,7 @@ internal sealed partial class AlterTableRunner
             {
                 object?[] extended = [.. row, null];
                 var value = Evaluator.Eval(generated, new EvalContext(scope, extended, NoParameters, runner: null));
-                extended[^1] = SqlValue.Coerce(value, column.Affinity, column.Name, column.MaxLength);
+                extended[^1] = SqlValue.Coerce(value, column);
                 if (column.NotNull && extended[^1] is null)
                 {
                     throw NotNullViolation($"Column {column.Name} contains null values.");
@@ -622,7 +622,7 @@ internal sealed partial class AlterTableRunner
 
         var scope = RowEvaluator.ScopeOf(def);
         var value = Evaluator.Eval(expression, new EvalContext(scope, EvalContext.NoRow, NoParameters, runner: null));
-        return SqlValue.Coerce(value, column.Affinity, column.Name, column.MaxLength);
+        return SqlValue.Coerce(value, column);
     }
 
     /// <summary>Rebuilds a table with a new definition, mapping every row. The unique maps are rebuilt, so the new rows are checked.</summary>

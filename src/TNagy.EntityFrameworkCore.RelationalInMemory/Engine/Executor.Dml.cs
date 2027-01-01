@@ -176,7 +176,7 @@ internal sealed partial class Executor
                     foreach (var (column, value) in assignments[target.Source])
                     {
                         var definition = target.Table.Def.Columns[column];
-                        values[column] = SqlValue.Coerce(Evaluator.Eval(value, context), definition.Affinity, definition.Name, definition.MaxLength);
+                        values[column] = SqlValue.Coerce(Evaluator.Eval(value, context), definition);
                     }
                 }
             }
@@ -359,7 +359,7 @@ internal sealed partial class Executor
             for (var i = 0; i < columns.Length; i++)
             {
                 var column = def.Columns[columns[i]];
-                row[columns[i]] = SqlValue.Coerce(Evaluator.Eval(s.Sets[i].Value, context), column.Affinity, column.Name, column.MaxLength);
+                row[columns[i]] = SqlValue.Coerce(Evaluator.Eval(s.Sets[i].Value, context), column);
             }
 
             changes.Add((old, row));

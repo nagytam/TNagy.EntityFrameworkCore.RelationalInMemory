@@ -183,6 +183,7 @@ Rules that apply to the types:
 - **Exact decimals.** In every dialect except `Sqlite`, `decimal`, `numeric` and `NUMBER(p, s)` with a scale are stored as
   their exact text, so no digit is lost. In `Sqlite` mode they have NUMERIC affinity and are stored as numbers. Comparisons (`=`, `<`, `BETWEEN`, `IN`) with a decimal column read its text as a number, so `Balance > 5` is
   true for `10.50`. `ORDER BY`, `MIN` and `MAX` also order a decimal column by value.
+  A value written to a `decimal(p, s)` column, and a `CAST(x AS DECIMAL(p, s))`, is rounded to its scale, half away from zero (`1.005` becomes `1.01`), and a value with more than `p - s` digits before the point is rejected. `Sqlite` keeps the value as written.
 - **Integers.** Except in `Sqlite` and `Oracle` mode, `tinyint`, `smallint`, `mediumint` and `int` reject a value outside
   their range, on a write and in a `CAST`. `tinyint` is 0 to 255 in the SQL Server family and signed elsewhere.
 - **CHAR padding.** A `CHAR(n)` value is stored padded with spaces to `n` characters, except in `Sqlite` mode and the

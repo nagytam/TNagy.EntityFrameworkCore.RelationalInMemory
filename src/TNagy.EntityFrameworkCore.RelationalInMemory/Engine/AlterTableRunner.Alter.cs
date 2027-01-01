@@ -180,7 +180,7 @@ internal sealed partial class AlterTableRunner
         {
             var copy = (object?[])row.Clone();
             var value = Evaluator.Eval(expression, new EvalContext(scope, row, NoParameters, runner: null));
-            copy[index] = SqlValue.Coerce(value, column.Affinity, column.Name, column.MaxLength);
+            copy[index] = SqlValue.Coerce(value, column);
             return copy;
         }));
     }

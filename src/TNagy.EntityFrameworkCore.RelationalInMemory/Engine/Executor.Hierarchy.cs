@@ -202,7 +202,7 @@ internal sealed partial class Executor
             if (value != MinBound && value != MaxBound && key is ColumnRef column)
             {
                 var definition = parent.Columns[ColumnIndex(parent, column.Column)];
-                value = SqlValue.Coerce(value, definition.Affinity, definition.Name, definition.MaxLength);
+                value = SqlValue.Coerce(value, definition);
             }
 
             return (Expr)new Literal(value);

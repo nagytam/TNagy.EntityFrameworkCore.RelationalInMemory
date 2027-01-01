@@ -637,6 +637,25 @@ internal static class Dialect
     /// <summary>True when <c>||</c> is logical OR (the MySQL family by default), not string concatenation.</summary>
     public static bool PipesAreOr(RelationalInMemoryCompatibility c) => IsMySqlFamily(c);
 
+    /// <summary>
+    /// True when <c>+</c>, <c>-</c> and <c>*</c> on two 32-bit integers that overflow 32 bits is an error. The others
+    /// widen the result (the MySQL family, Oracle and Snowflake) or, like SQLite, keep it as a REAL.
+    /// </summary>
+    public static bool IntegerOverflowIsError32(RelationalInMemoryCompatibility c) =>
+        c is RelationalInMemoryCompatibility.PostgreSql or RelationalInMemoryCompatibility.SqlServer
+            or RelationalInMemoryCompatibility.AzureSynapse or RelationalInMemoryCompatibility.Redshift
+            or RelationalInMemoryCompatibility.CockroachDb or RelationalInMemoryCompatibility.Db2 or RelationalInMemoryCompatibility.H2
+            or RelationalInMemoryCompatibility.HsqlDb or RelationalInMemoryCompatibility.DuckDb or RelationalInMemoryCompatibility.Firebird
+            or RelationalInMemoryCompatibility.Derby or RelationalInMemoryCompatibility.SapHana or RelationalInMemoryCompatibility.Teradata
+            or RelationalInMemoryCompatibility.Informix;
+
+    /// <summary>
+    /// True when an integer result that overflows 64 bits becomes a fraction rather than an error: Oracle and Snowflake
+    /// compute with arbitrary-precision numbers.
+    /// </summary>
+    public static bool IntegerOverflowIsNumeric(RelationalInMemoryCompatibility c) =>
+        c is RelationalInMemoryCompatibility.Oracle or RelationalInMemoryCompatibility.Snowflake;
+
     /// <summary>True when <c>/</c> on two integers yields a fraction (the MySQL family and Oracle), not a truncated integer.</summary>
     public static bool DivideReturnsFraction(RelationalInMemoryCompatibility c) =>
         IsMySqlFamily(c) || c is RelationalInMemoryCompatibility.Oracle or RelationalInMemoryCompatibility.DuckDb or RelationalInMemoryCompatibility.Snowflake

@@ -1751,14 +1751,14 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
         {
             if (!listed.Contains(i) && def.Columns[i].Default is { } defaultExpr)
             {
-                row[i] = SqlValue.Coerce(Evaluator.Eval(defaultExpr, context), def.Columns[i].Affinity, def.Columns[i].Name, def.Columns[i].MaxLength);
+                row[i] = SqlValue.Coerce(Evaluator.Eval(defaultExpr, context), def.Columns[i]);
             }
         }
 
         for (var i = 0; i < targets.Length; i++)
         {
             var column = def.Columns[targets[i]];
-            row[targets[i]] = SqlValue.Coerce(Evaluator.Eval(values[i], context), column.Affinity, column.Name, column.MaxLength);
+            row[targets[i]] = SqlValue.Coerce(Evaluator.Eval(values[i], context), column);
         }
 
         return row;
@@ -1792,7 +1792,7 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
         {
             var index = WritableColumnIndex(def, column);
             var definition = def.Columns[index];
-            row[index] = SqlValue.Coerce(Evaluator.Eval(value, context), definition.Affinity, definition.Name, definition.MaxLength);
+            row[index] = SqlValue.Coerce(Evaluator.Eval(value, context), definition);
         }
 
         CheckRow(def, row);
@@ -1863,7 +1863,7 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
             {
                 var column = def.Columns[setColumns[k]];
                 var value = Evaluator.Eval(s.Sets[k].Value, context);
-                row[setColumns[k]] = SqlValue.Coerce(value, column.Affinity, column.Name, column.MaxLength);
+                row[setColumns[k]] = SqlValue.Coerce(value, column);
             }
 
             if (MoveRow(table, rowId, row))
@@ -1989,7 +1989,7 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
                 for (var k = 0; k < s.Sets.Count; k++)
                 {
                     var column = def.Columns[setColumns[k]];
-                    row[setColumns[k]] = SqlValue.Coerce(Evaluator.Eval(s.Sets[k].Value, context), column.Affinity, column.Name, column.MaxLength);
+                    row[setColumns[k]] = SqlValue.Coerce(Evaluator.Eval(s.Sets[k].Value, context), column);
                 }
 
                 CheckRow(def, row);
@@ -2094,7 +2094,7 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
             {
                 var index = WritableColumnIndex(def, column);
                 var definition = def.Columns[index];
-                row[index] = SqlValue.Coerce(Evaluator.Eval(value, context), definition.Affinity, definition.Name, definition.MaxLength);
+                row[index] = SqlValue.Coerce(Evaluator.Eval(value, context), definition);
             }
 
             CheckRow(def, row);
@@ -2349,7 +2349,7 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
             var column = table.Def.Columns[i];
             if (column.OnUpdate is { } onUpdate && Equals(row[i], old[i]) && !row.SequenceEqual(old))
             {
-                row[i] = SqlValue.Coerce(Value(onUpdate), column.Affinity, column.Name, column.MaxLength);
+                row[i] = SqlValue.Coerce(Value(onUpdate), column);
             }
         }
 
@@ -2640,7 +2640,7 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
         }
 
         var value = Evaluator.Eval(expression, new EvalContext(RowEvaluator.ScopeOf(def), EvalContext.NoRow, _parameters, this));
-        return SqlValue.Coerce(value, column.Affinity, column.Name, column.MaxLength);
+        return SqlValue.Coerce(value, column);
     }
 
     /// <summary>
@@ -2763,7 +2763,7 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
             if (def.Columns[i].Generated is { } generated)
             {
                 var scope = RowEvaluator.ScopeOf(def);
-                row[i] = SqlValue.Coerce(Evaluator.Eval(generated, new EvalContext(scope, row, _parameters, this)), def.Columns[i].Affinity, def.Columns[i].Name, def.Columns[i].MaxLength);
+                row[i] = SqlValue.Coerce(Evaluator.Eval(generated, new EvalContext(scope, row, _parameters, this)), def.Columns[i]);
             }
         }
 
