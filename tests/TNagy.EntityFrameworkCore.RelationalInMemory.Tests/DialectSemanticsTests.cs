@@ -110,6 +110,159 @@ public class DialectSemanticsTests : RelationalInMemoryTestBase
         AssertRows(context, "SELECT CAST(3.7 AS INTEGER)", expected);
     }
 
+    /// <summary>A DECIMAL(p, s) cast keeps its type, so dividing it by an integer is exact division. SQLite's NUMERIC affinity stores 7 as an integer, so it divides as an integer.</summary>
+    [TestMethod]
+    [DataRow(PostgreSql, "1")]
+    [DataRow(SqlServer, "1")]
+    [DataRow(MySql, "1")]
+    [DataRow(Oracle, "1")]
+    [DataRow(Db2, "1")]
+    [DataRow(Sqlite, "0")]
+    public void CastToDecimalWithSize_DividesAsADecimal(RelationalInMemoryCompatibility compatibility, string expected)
+    {
+        using var context = Open(compatibility);
+        AssertRows(context, "SELECT CAST(7 AS DECIMAL(5, 2)) / 2 > 3", expected);
+    }
+
+    /// <summary>A decimal column rounds a value to its declared scale, half away from zero. SQLite keeps the value as written.</summary>
+    [TestMethod]
+    [DataRow(PostgreSql, "1.01")]
+    [DataRow(SqlServer, "1.01")]
+    [DataRow(MySql, "1.01")]
+    [DataRow(Oracle, "1.01")]
+    [DataRow(Db2, "1.01")]
+    [DataRow(Sqlite, "1.005")]
+    public void DecimalColumn_RoundsToItsScale(RelationalInMemoryCompatibility compatibility, string expected)
+    {
+        using var context = Open(compatibility);
+        Exec(context, "CREATE TABLE money_rounding (amount DECIMAL(5, 2))");
+        Exec(context, "INSERT INTO money_rounding (amount) VALUES (1.005)");
+        AssertRows(context, "SELECT amount FROM money_rounding", expected);
+    }
+
+    /// <summary>A DECIMAL(p, s) cast rounds to the scale, half away from zero, as a decimal column does. SQLite keeps the value as written.</summary>
+    [TestMethod]
+    [DataRow(PostgreSql, "1.01")]
+    [DataRow(SqlServer, "1.01")]
+    [DataRow(MySql, "1.01")]
+    [DataRow(Oracle, "1.01")]
+    [DataRow(Db2, "1.01")]
+    [DataRow(Sqlite, "1.005")]
+    public void CastToDecimalWithSize_RoundsToItsScale(RelationalInMemoryCompatibility compatibility, string expected)
+    {
+        using var context = Open(compatibility);
+        AssertRows(context, "SELECT CAST(1.005 AS DECIMAL(5, 2))", expected);
+    }
+
+    /// <summary>A DECIMAL(p, s) cast of a value too large for the precision is an error, as it is for a column. SQLite accepts it.</summary>
+    [TestMethod]
+    [DataRow(PostgreSql)]
+    [DataRow(SqlServer)]
+    [DataRow(MySql)]
+    [DataRow(Oracle)]
+    [DataRow(Db2)]
+    public void CastToDecimalWithSize_RejectsAValueThatOverflowsItsPrecision(RelationalInMemoryCompatibility compatibility)
+    {
+        using var context = Open(compatibility);
+        Assert.ThrowsExactly<RelationalInMemoryException>(() => Exec(context, "SELECT CAST(12345.6 AS DECIMAL(5, 2))"));
+    }
+
+    /// <summary>
+    /// Two 32-bit integers that overflow 32 bits are an error in the dialects that have a 32-bit integer type that errors, and
+    /// widen to a larger integer in the MySQL family and Oracle. SQLite turns the result into a REAL.
+    /// </summary>
+    [TestMethod]
+    [DataRow(PostgreSql, true)]
+    [DataRow(SqlServer, true)]
+    [DataRow(Db2, true)]
+    [DataRow(MySql, false)]
+    [DataRow(Oracle, false)]
+    [DataRow(Sqlite, false)]
+    public void IntegerArithmetic_OverflowingThirtyTwoBits_IsAnErrorOnlyWhereTheDialectErrors(RelationalInMemoryCompatibility compatibility, bool errors)
+    {
+        using var context = Open(compatibility);
+        if (errors)
+        {
+            Assert.ThrowsExactly<RelationalInMemoryException>(() => Exec(context, "SELECT 2147483647 + 1"));
+        }
+        else
+        {
+            AssertRows(context, "SELECT 2147483647 + 1", "2147483648");
+        }
+    }
+
+    /// <summary>An int column is 32 bits, so its sum overflows there. A bigint column is wide enough for the same sum.</summary>
+    [TestMethod]
+    [DataRow(PostgreSql)]
+    [DataRow(SqlServer)]
+    public void IntegerArithmetic_OnAnIntColumn_OverflowsButABigintColumnDoesNot(RelationalInMemoryCompatibility compatibility)
+    {
+        using var context = Open(compatibility);
+        Exec(context, "CREATE TABLE narrow_ints (n INT)");
+        Exec(context, "CREATE TABLE wide_ints (n BIGINT)");
+        Exec(context, "INSERT INTO narrow_ints (n) VALUES (2147483647)");
+        Exec(context, "INSERT INTO wide_ints (n) VALUES (2147483647)");
+        AssertRows(context, "SELECT n + 1 FROM wide_ints", "2147483648");
+        Assert.ThrowsExactly<RelationalInMemoryException>(() => Exec(context, "SELECT n + 1 FROM narrow_ints"));
+    }
+
+    /// <summary>A sum that overflows 64 bits is an error in the dialects with fixed-width integers. Oracle computes with a larger number.</summary>
+    [TestMethod]
+    [DataRow(PostgreSql, true)]
+    [DataRow(MySql, true)]
+    [DataRow(SqlServer, true)]
+    [DataRow(Oracle, false)]
+    public void IntegerArithmetic_OverflowingSixtyFourBits_IsAnErrorUnlessTheDialectComputesExactly(RelationalInMemoryCompatibility compatibility, bool errors)
+    {
+        using var context = Open(compatibility);
+        if (errors)
+        {
+            Assert.ThrowsExactly<RelationalInMemoryException>(() => Exec(context, "SELECT 9223372036854775807 + 1"));
+        }
+        else
+        {
+            AssertRows(context, "SELECT 9223372036854775807 + 1 > 9223372036854775807", "1");
+        }
+    }
+
+    /// <summary>A value with more digits before the decimal point than the column allows is rejected. SQLite accepts it.</summary>
+    [TestMethod]
+    [DataRow(PostgreSql)]
+    [DataRow(SqlServer)]
+    [DataRow(MySql)]
+    [DataRow(Oracle)]
+    [DataRow(Db2)]
+    public void DecimalColumn_RejectsAValueThatOverflowsItsPrecision(RelationalInMemoryCompatibility compatibility)
+    {
+        using var context = Open(compatibility);
+        Exec(context, "CREATE TABLE money_overflow (amount DECIMAL(5, 2))");
+        Assert.ThrowsExactly<RelationalInMemoryException>(() => Exec(context, "INSERT INTO money_overflow (amount) VALUES (12345.6)"));
+    }
+
+    /// <summary>LENGTH counts bytes in the MySQL family and characters elsewhere. The accented letter is two bytes in UTF-8.</summary>
+    [TestMethod]
+    [DataRow(PostgreSql, "5")]
+    [DataRow(Oracle, "5")]
+    [DataRow(Sqlite, "5")]
+    [DataRow(MySql, "6")]
+    [DataRow(MariaDb, "6")]
+    public void Length_OfAccentedText_CountsBytesOnlyInTheMySqlFamily(RelationalInMemoryCompatibility compatibility, string expected)
+    {
+        using var context = Open(compatibility);
+        AssertRows(context, "SELECT LENGTH('héllo')", expected);
+    }
+
+    /// <summary>CHAR_LENGTH counts characters, so an emoji (a surrogate pair in UTF-16) counts once.</summary>
+    [TestMethod]
+    [DataRow(PostgreSql)]
+    [DataRow(MySql)]
+    [DataRow(Sqlite)]
+    public void CharLength_CountsASupplementaryCharacterOnce(RelationalInMemoryCompatibility compatibility)
+    {
+        using var context = Open(compatibility);
+        AssertRows(context, "SELECT CHAR_LENGTH('a😀')", "2");
+    }
+
     [TestMethod]
     [DataRow(PostgreSql)]
     [DataRow(Oracle)]

@@ -6,7 +6,7 @@ internal static class RowEvaluator
     private static readonly IReadOnlyDictionary<string, object?> NoParameters = new Dictionary<string, object?>();
 
     public static Scope ScopeOf(TableDef table, string? alias = null) =>
-        new(table.Columns.Select(c => new ScopeColumn(alias ?? table.Name, c.Name, c.Collation, ExactDecimal: IsNumeric(c))).ToList());
+        new(table.Columns.Select(c => new ScopeColumn(alias ?? table.Name, c.Name, c.Collation, ExactDecimal: IsNumeric(c), IntegerBits: StoreTypes.IntegerBitsOf(c.StoreType))).ToList());
 
     /// <summary>
     /// True when a column compares as a number: an exact decimal type in the other dialects, and a NUMERIC, INTEGER or REAL

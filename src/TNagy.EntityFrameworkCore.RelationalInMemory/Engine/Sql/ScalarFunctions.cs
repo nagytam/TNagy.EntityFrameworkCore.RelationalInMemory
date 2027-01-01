@@ -210,7 +210,7 @@ internal static partial class ScalarFunctions
             case "CHAR_LENGTH":
             case "CHARACTER_LENGTH":
                 Arity(name, args, 1, 1);
-                result = args[0] is null ? null : (long)S(args[0]!).Length;
+                result = args[0] is null ? null : CharacterCount(S(args[0]!));
                 return true;
 
             // SQL Server's LEN ignores trailing spaces.
@@ -450,6 +450,12 @@ internal static partial class ScalarFunctions
     // ---- fuzzy matching ----
 
     /// <summary>The number of single-character insertions, deletions and substitutions that turn one string into the other.</summary>
+    /// <summary>
+    /// The number of characters in a text: Unicode code points, so a supplementary character such as an emoji counts once.
+    /// Counting UTF-16 code units would count it twice.
+    /// </summary>
+    internal static long CharacterCount(string text) => text.EnumerateRunes().LongCount();
+
     private static int Levenshtein(string a, string b)
     {
         var previous = Enumerable.Range(0, b.Length + 1).ToArray();

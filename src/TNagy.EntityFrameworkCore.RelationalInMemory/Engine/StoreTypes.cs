@@ -264,6 +264,43 @@ internal static class StoreTypes
         return args.Count > 0 && args[0] > 0 ? args[0] : null;
     }
 
+    /// <summary>The bit width of a 32-bit integer type (int, integer, smallint, serial and their short names), or null for any other type.</summary>
+    public static int? IntegerBitsOf(string typeText)
+    {
+        if (typeText.Length == 0)
+        {
+            return null;
+        }
+
+        return BaseName(typeText).ToUpperInvariant() switch
+        {
+            "INT" or "INTEGER" or "INT4" or "SMALLINT" or "INT2" or "SERIAL" or "SMALLSERIAL" or "MEDIUMINT" or "TINYINT" => 32,
+            _ => null,
+        };
+    }
+
+    /// <summary>
+    /// The precision and scale of an exact decimal type that declares them: decimal(18, 2), numeric(10) (scale 0), or
+    /// NUMBER(10, 2) in Oracle. Null for any other type, and for a decimal declared without arguments.
+    /// </summary>
+    public static (int Precision, int Scale)? DecimalOf(string typeText)
+    {
+        var name = BaseName(typeText);
+        var args = Arguments(typeText);
+        if (args.Count == 0 || args[0] <= 0)
+        {
+            return null;
+        }
+
+        if (name.Equals("decimal", StringComparison.OrdinalIgnoreCase) || name.Equals("numeric", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("dec", StringComparison.OrdinalIgnoreCase))
+        {
+            return (args[0], args.Count > 1 ? args[1] : 0);
+        }
+
+        return name.Equals("number", StringComparison.OrdinalIgnoreCase) && args.Count > 1 ? (args[0], args[1]) : null;
+    }
+
     /// <summary>The integer size arguments of a type, such as 18 and 2 for decimal(18, 2). Non-numeric arguments, such as max, are skipped.</summary>
     public static List<int> Arguments(string typeText)
     {

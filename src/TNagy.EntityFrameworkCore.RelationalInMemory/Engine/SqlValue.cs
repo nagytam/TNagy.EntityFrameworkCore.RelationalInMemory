@@ -10,6 +10,53 @@ namespace TNagy.EntityFrameworkCore.RelationalInMemory.Engine;
 /// </remarks>
 internal static class SqlValue
 {
+    /// <summary>
+    /// Converts a value for storage in a column. On top of <see cref="Coerce(object?, ColumnAffinity, string, int?)"/>, an
+    /// exact decimal column with a declared scale rounds the value to that scale (half away from zero), and a value that
+    /// does not fit the declared precision is rejected. SQLite does not enforce either.
+    /// </summary>
+    public static object? Coerce(object? value, ColumnDef column)
+    {
+        var stored = Coerce(value, column.Affinity, column.Name, column.MaxLength);
+        if (stored is string text && column.Affinity == ColumnAffinity.Text && DialectScope.Current != RelationalInMemoryCompatibility.Sqlite
+            && StoreTypes.DecimalOf(column.StoreType) is var (precision, scale))
+        {
+            return FitDecimal(text, precision, scale, $"column '{column.Name}'", column.StoreType);
+        }
+
+        return stored;
+    }
+
+    internal static string FitDecimal(string text, int precision, int scale, string target, string storeType)
+    {
+        // A text that is not a number is kept as it is, as before. Only a number is rounded and checked.
+        if (scale > 28 || !decimal.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var number))
+        {
+            return text;
+        }
+
+        var rounded = Math.Round(number, scale, MidpointRounding.AwayFromZero);
+        if (precision - scale <= 28 && Math.Abs(rounded) >= Pow10(precision - scale))
+        {
+            throw new RelationalInMemoryException(
+                RelationalInMemoryErrorCode.InvalidValue,
+                $"The value {text} is out of range for {target} of type {storeType}: it has more than {precision - scale} digits before the decimal point.");
+        }
+
+        return rounded.ToString(CultureInfo.InvariantCulture);
+    }
+
+    private static decimal Pow10(int exponent)
+    {
+        var result = 1m;
+        for (var i = 0; i < exponent; i++)
+        {
+            result *= 10m;
+        }
+
+        return result;
+    }
+
     /// <summary>Converts a value to the CLR type stored for <paramref name="affinity"/>.</summary>
     public static object? Coerce(object? value, ColumnAffinity affinity, string column, int? maxLength = null)
     {

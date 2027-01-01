@@ -9,8 +9,11 @@ namespace TNagy.EntityFrameworkCore.RelationalInMemory.Engine.Sql;
 /// A column a row exposes. A hidden column is reachable only by its qualified name: it is left out of * and of
 /// unqualified references, as the right side of a USING join and the excluded row of an upsert are.
 /// </summary>
-/// <summary>A column of a scope. <see cref="RowId"/> marks SQLite's rowid, which is found by name but is not part of *.</summary>
-internal sealed record ScopeColumn(string Table, string Column, string? Collation = null, bool Hidden = false, bool RowId = false, bool ExactDecimal = false, bool Denied = false);
+/// <summary>
+/// A column of a scope. <see cref="RowId"/> marks SQLite's rowid, which is found by name but is not part of *.
+/// <see cref="IntegerBits"/> is 32 for an int-width column, and null when the width is not known.
+/// </summary>
+internal sealed record ScopeColumn(string Table, string Column, string? Collation = null, bool Hidden = false, bool RowId = false, bool ExactDecimal = false, bool Denied = false, int? IntegerBits = null);
 
 /// <summary>The columns a row exposes, in row order.</summary>
 internal sealed class Scope
@@ -526,7 +529,92 @@ internal static partial class Evaluator
                 return a is null || b is null ? null : ExtendedOperators.Apply(binary.Op, a, b, DialectScope.Current);
 
             default:
+                if (a is long x && b is long y && binary.Op is "+" or "-" or "*" && DialectScope.Current != RelationalInMemoryCompatibility.Sqlite)
+                {
+                    return CheckedIntegerArithmetic(binary, x, y, ctx);
+                }
+
                 return Arithmetic(binary.Op, a, b);
+        }
+    }
+
+    /// <summary>
+    /// Integer <c>+</c>, <c>-</c> and <c>*</c> with the overflow rules of the dialect. Two operands that are both 32-bit give
+    /// a 32-bit result, which overflows at 32 bits in the dialects that error there. A 64-bit overflow is an error, except in
+    /// the dialects that compute with arbitrary precision, where the result becomes a fraction.
+    /// </summary>
+    private static object CheckedIntegerArithmetic(BinaryOp binary, long x, long y, EvalContext? ctx)
+    {
+        var dialect = DialectScope.Current;
+        long result;
+        try
+        {
+            result = binary.Op switch
+            {
+                "+" => checked(x + y),
+                "-" => checked(x - y),
+                _ => checked(x * y),
+            };
+        }
+        catch (OverflowException)
+        {
+            if (Dialect.IntegerOverflowIsNumeric(dialect))
+            {
+                return binary.Op switch
+                {
+                    "+" => (double)x + y,
+                    "-" => (double)x - y,
+                    _ => (double)x * y,
+                };
+            }
+
+            throw new RelationalInMemoryException(RelationalInMemoryErrorCode.InvalidValue, "bigint out of range.") { Condition = "conversion" };
+        }
+
+        if (result is < int.MinValue or > int.MaxValue
+            && IntegerWidth(binary.Left, ctx) == 32 && IntegerWidth(binary.Right, ctx) == 32
+            && Dialect.IntegerOverflowIsError32(dialect))
+        {
+            throw new RelationalInMemoryException(RelationalInMemoryErrorCode.InvalidValue, "integer out of range.") { Condition = "conversion" };
+        }
+
+        return result;
+    }
+
+    /// <summary>
+    /// The bit width of an integer expression: 32 when it is certainly a 32-bit integer (an int column or cast, a literal that
+    /// fits, or arithmetic on those), and 64 otherwise. Unknown widths count as 64, so an overflow is never reported by mistake.
+    /// </summary>
+    private static int IntegerWidth(Expr expr, EvalContext? ctx)
+    {
+        switch (expr)
+        {
+            case Literal { Value: long value }:
+                return value is >= int.MinValue and <= int.MaxValue ? 32 : 64;
+
+            case UnaryOp { Op: "-" or "+" } unary:
+                return IntegerWidth(unary.Operand, ctx);
+
+            case BinaryOp { Op: "+" or "-" or "*" } binary:
+                return IntegerWidth(binary.Left, ctx) == 32 && IntegerWidth(binary.Right, ctx) == 32 ? 32 : 64;
+
+            case CastExpr cast:
+                return StoreTypes.IntegerBitsOf(cast.TypeName) ?? 64;
+
+            case ColumnRef column when ctx is not null:
+                for (var current = ctx; current is not null; current = current.Outer)
+                {
+                    var index = current.Scope.Resolve(column.Table, column.Column);
+                    if (index >= 0)
+                    {
+                        return current.Scope.Columns[index].IntegerBits ?? 64;
+                    }
+                }
+
+                return 64;
+
+            default:
+                return 64;
         }
     }
 
@@ -1190,9 +1278,11 @@ internal static partial class Evaluator
                 return args[0] switch
                 {
                     null => null,
-                    // The length of a blob is its byte count; the text of a value is not.
+                    // The length of a blob is its byte count. MySQL and MariaDB count the bytes of a text too (UTF-8); the
+                    // other dialects count its characters.
                     byte[] bytes => (object)(long)bytes.Length,
-                    _ => (long)Text(args[0]!).Length,
+                    _ when Dialect.IsMySqlFamily(DialectScope.Current) => (long)Encoding.UTF8.GetByteCount(Text(args[0]!)),
+                    _ => ScalarFunctions.CharacterCount(Text(args[0]!)),
                 };
 
             case "UPPER":
@@ -1695,6 +1785,8 @@ internal static partial class Evaluator
         {
             return JsonValues.Normalize(value);
         }
+        // Size arguments and qualifiers do not change the type: DECIMAL(5, 2) is DECIMAL for the cast.
+        var baseName = StoreTypes.BaseName(upper);
         if (DialectScope.Current == RelationalInMemoryCompatibility.Sqlite)
         {
             if (upper == "BLOB")
@@ -1703,7 +1795,7 @@ internal static partial class Evaluator
             }
 
             // NUMERIC keeps a value that is a whole number as an INTEGER, and any other number as a REAL.
-            if (upper == "NUMERIC" && ToNumber(value) is var number)
+            if (baseName is "NUMERIC" or "DECIMAL" or "DEC" && ToNumber(value) is var number)
             {
                 return number is double d && d == Math.Floor(d) && Math.Abs(d) < 9.2e18 ? (object)(long)d : number;
             }
@@ -1729,7 +1821,16 @@ internal static partial class Evaluator
                 : (long)fraction;
         }
 
-        if (upper is "REAL" or "DOUBLE" or "FLOAT" or "NUMERIC" or "DECIMAL")
+        // A DECIMAL(p, s) cast rounds to the scale, half away from zero, and rejects a value too large for the precision, as a
+        // decimal column does. The result is still carried as a double.
+        if (baseName is "DECIMAL" or "NUMERIC" or "DEC" && StoreTypes.DecimalOf(typeName) is var (precision, scale))
+        {
+            var number = CastOperand(value);
+            var text = number is long whole ? whole.ToString(CultureInfo.InvariantCulture) : SqlValue.ToDouble(number).ToString("R", CultureInfo.InvariantCulture);
+            return double.Parse(SqlValue.FitDecimal(text, precision, scale, "the cast", typeName), CultureInfo.InvariantCulture);
+        }
+
+        if (baseName is "REAL" or "DOUBLE" or "FLOAT" or "NUMERIC" or "DECIMAL" or "DEC")
         {
             return SqlValue.ToDouble(CastOperand(value));
         }

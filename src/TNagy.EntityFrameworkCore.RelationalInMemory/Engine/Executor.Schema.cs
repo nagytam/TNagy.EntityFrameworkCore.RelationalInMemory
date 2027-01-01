@@ -337,7 +337,7 @@ internal sealed partial class Executor
         var table = _catalog.GetForWrite(name);
         foreach (var source in rows)
         {
-            var row = source.Select((v, i) => SqlValue.Coerce(v, table.Def.Columns[i].Affinity, table.Def.Columns[i].Name, table.Def.Columns[i].MaxLength)).ToArray();
+            var row = source.Select((v, i) => SqlValue.Coerce(v, table.Def.Columns[i])).ToArray();
             table.AssignSequence(row);
             WriteInsert(table, row);
         }

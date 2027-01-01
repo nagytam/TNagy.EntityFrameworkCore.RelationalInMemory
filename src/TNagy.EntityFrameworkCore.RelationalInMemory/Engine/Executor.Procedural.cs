@@ -65,7 +65,7 @@ internal sealed partial class Executor
 
         var index = WritableColumnIndex(def, s.Column);
         var column = def.Columns[index];
-        row[index] = SqlValue.Coerce(Value(s.Value), column.Affinity, column.Name, column.MaxLength);
+        row[index] = SqlValue.Coerce(Value(s.Value), column);
         // A trigger function reads NEW.column as a variable, which follows the row.
         if (_parameters is IDictionary<string, object?> variables && variables.ContainsKey("new." + column.Name))
         {
