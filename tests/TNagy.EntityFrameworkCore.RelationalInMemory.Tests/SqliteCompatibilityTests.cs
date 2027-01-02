@@ -358,6 +358,26 @@ public class SqliteCompatibilityTests : SqlFeatureTestBase
     }
 
     [TestMethod]
+    public void Sqlite_EncodingIsChosenOnlyBeforeTheFirstTable()
+    {
+        using var context = OpenEngine();
+        Exec(context, "PRAGMA encoding = 'UTF-16'");
+        AssertRows(Read(context, "PRAGMA encoding"), "UTF-16le");
+        Exec(context, "CREATE TABLE e (v TEXT)");
+        Exec(context, "PRAGMA encoding = 'UTF-8'");
+        AssertRows(Read(context, "PRAGMA encoding"), "UTF-16le");
+    }
+
+    [TestMethod]
+    [Timeout(20000)]
+    public void Sqlite_OuterLimitStopsAnEndlessRecursiveCte()
+    {
+        using var context = Open();
+        AssertRows(Read(context, "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) SELECT i FROM n LIMIT 3"), "1", "2", "3");
+        AssertRows(Read(context, "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) SELECT i FROM n LIMIT 2 OFFSET 2"), "3", "4");
+    }
+
+    [TestMethod]
     public void WithoutRowId_CreatesATableThatRequiresAPrimaryKeyValue()
     {
         using var context = Open();

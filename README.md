@@ -975,9 +975,9 @@ See [ALTER support](#alter-support) for what renaming and dropping a column do.
     path and joins, without costs or row estimates.
 - **SQLite gaps still open.** A `WITHOUT ROWID` table is accepted: it needs a primary key whose columns cannot be NULL, and an INTEGER
   primary key is not a rowid alias, and `rowid`, `_rowid_` and `oid` are unknown columns on it. `PRAGMA user_version` is stored with the database and rolls back with
-  its transaction. `PRAGMA integrity_check` and `quick_check` return `ok`, and `PRAGMA encoding` returns `UTF-8`.
-  A recursive common table expression that never ends stops only when its own compound has a `LIMIT`; a `LIMIT` that
-  only the outer query applies does not stop it.
+  its transaction. `PRAGMA integrity_check` and `quick_check` read every table and report NULLs in NOT NULL columns, duplicate unique keys, and index entries that disagree with the rows. They do not check foreign keys or CHECK constraints (`PRAGMA foreign_key_check` does check foreign keys). `PRAGMA encoding` can be set to UTF-8, UTF-16le or UTF-16be only before the database has a table, as in SQLite.
+  A recursive common table expression that never ends stops when its own compound has a `LIMIT`, or when the outer query is
+  `SELECT` of plain columns `FROM` it with a `LIMIT`. Other outer queries, such as ones with a `WHERE` or `ORDER BY`, do not stop it.
 - **Several statements in one command** (`SELECT 1; SELECT 2`) work in the PostgreSQL, SQL Server, MySQL, SQLite, DuckDB,
   H2, Snowflake and Teradata dialects and their relatives; the others refuse them. See
   [Commands with several statements](docs/DATABASE-FEATURES.md#commands-with-several-statements). The whole command runs

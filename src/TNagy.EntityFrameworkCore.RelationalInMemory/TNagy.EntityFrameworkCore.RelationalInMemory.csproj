@@ -41,4 +41,8 @@
     <PackageReference Include="Microsoft.EntityFrameworkCore.Relational" Version="11.0.1" />
   </ItemGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="TNagy.EntityFrameworkCore.RelationalInMemory.Tests" />
+  </ItemGroup>
+
 </Project>

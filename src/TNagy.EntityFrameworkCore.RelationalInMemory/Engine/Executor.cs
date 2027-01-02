@@ -718,14 +718,44 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
     /// Runs a WITH clause. Each common table expression is bound in order, so later ones can read earlier ones. A name bound
     /// here hides a table of the same name for the query only.
     /// </summary>
-    private QueryResult With(WithStmt with, EvalContext? outer) =>
-        BindCtes(with.Ctes, with.Recursive, outer, () => RunQuery(with.Body, outer));
+    private QueryResult With(WithStmt with, EvalContext? outer)
+    {
+        var (name, budget) = OuterLimitBudget(with, outer);
+        return BindCtes(with.Ctes, with.Recursive, outer, () => RunQuery(with.Body, outer), name, budget);
+    }
+
+    /// <summary>
+    /// In SQLite, SELECT cols FROM cte LIMIT n over one recursive CTE needs only n (plus OFFSET) rows of it, so the recursion
+    /// stops once it has them. Any other shape needs every row, so it gets no budget.
+    /// </summary>
+    private (string? Name, long? Budget) OuterLimitBudget(WithStmt with, EvalContext? outer)
+    {
+        if (DialectScope.Current != RelationalInMemoryCompatibility.Sqlite || with.Ctes is not [var cte]
+            || with.Body is not SelectStmt body || body.Limit is null || body.From is not { Table: { } table, Subquery: null }
+            || !string.Equals(table, cte.Name, StringComparison.OrdinalIgnoreCase) || body.Joins.Count > 0 || body.Where is not null
+            || body.GroupBy.Count > 0 || body.GroupingSets is not null || body.Having is not null || body.OrderBy.Count > 0
+            || body.Distinct || body.DistinctOn is not null || body.WithTies || body.TopPercent || body.Hierarchy is not null
+            || body.Locking is not null || !body.Items.All(item => item.Star || item.Expr is ColumnRef))
+        {
+            return (null, null);
+        }
+
+        var take = ToLimit(body.Limit, outer);
+        if (take is null or < 0)
+        {
+            return (null, null);
+        }
+
+        var skip = body.Offset is null ? 0L : Math.Max(0L, ToLimit(body.Offset, outer) ?? 0L);
+        return (cte.Name, take.Value + skip);
+    }
 
     /// <summary>
     /// Binds the common table expressions in order, then runs the body with them visible. A name bound here hides a table
     /// of the same name for the body only.
     /// </summary>
-    private QueryResult BindCtes(IReadOnlyList<CteDef> ctes, bool recursive, EvalContext? outer, Func<QueryResult> body)
+    private QueryResult BindCtes(IReadOnlyList<CteDef> ctes, bool recursive, EvalContext? outer, Func<QueryResult> body,
+        string? budgetFor = null, long? budget = null)
     {
         var saved = _ctes;
         _ctes = new Dictionary<string, QueryResult>(saved, StringComparer.OrdinalIgnoreCase);
@@ -734,7 +764,7 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
             foreach (var cte in ctes)
             {
                 var result = (recursive || IsImplicitlyRecursive(cte)) && cte.Query is SetOpStmt { Kind: "UNION" } union
-                    ? RecursiveCte(cte, union, outer)
+                    ? RecursiveCte(cte, union, outer, string.Equals(cte.Name, budgetFor, StringComparison.OrdinalIgnoreCase) ? budget : null)
                     : RunQuery(cte.Query, outer);
                 _ctes[cte.Name] = Named(result, cte);
             }
@@ -770,7 +800,7 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
     /// right operand) then runs over the rows the previous step added, until a step adds none. UNION drops a row that was
     /// already produced, which is what ends a cycle; UNION ALL keeps every row.
     /// </summary>
-    private QueryResult RecursiveCte(CteDef cte, SetOpStmt union, EvalContext? outer)
+    private QueryResult RecursiveCte(CteDef cte, SetOpStmt union, EvalContext? outer, long? outerBudget = null)
     {
         // The anchor may not read the expression itself, so the name is bound to no rows while it runs.
         _ctes[cte.Name] = new QueryResult(cte.Columns?.ToArray() ?? [], [], 0);
@@ -801,6 +831,12 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
             var take = ToLimit(union.Limit, outer);
             var skip = union.Offset is null ? 0L : Math.Max(0L, ToLimit(union.Offset, outer) ?? 0L);
             wanted = take is >= 0 ? take.Value + skip : null;
+        }
+
+        // An outer LIMIT needs only its own rows, so the recursion may stop once it has them.
+        if (outerBudget is { } needed)
+        {
+            wanted = wanted is { } own ? Math.Min(own, needed) : needed;
         }
 
         for (var depth = 1; working.Count > 0 && (wanted is null || produced.Count < wanted); depth++)
@@ -3359,15 +3395,40 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
             return QueryResult.Empty();
         }
 
-        // A database that is not corrupt passes its checks, and an in-memory database is always UTF-8.
+        // The checks read every table: NOT NULL columns, unique keys, and whether each index agrees with the rows.
         if (name is "integrity_check" or "quick_check")
         {
-            return new QueryResult([name], [["ok"]], 0);
+            var problems = _catalog.Tables
+                .OrderBy(table => table.Def.Name, StringComparer.OrdinalIgnoreCase)
+                .SelectMany(table => table.IntegrityProblems())
+                .Select(problem => new object?[] { problem })
+                .ToList();
+            List<object?[]> results = problems.Count == 0 ? [new object?[] { "ok" }] : problems;
+            return new QueryResult([name], results, 0);
         }
 
-        if (name == "encoding" && pragma.Value is null)
+        // SQLite's encoding can be chosen only before the database has a table; later settings are ignored.
+        if (name == "encoding")
         {
-            return new QueryResult(["encoding"], [["UTF-8"]], 0);
+            if (pragma.Value is not null)
+            {
+                var requested = Convert.ToString(pragma.Value, System.Globalization.CultureInfo.InvariantCulture)?.ToUpperInvariant();
+                var encoding = requested switch
+                {
+                    "UTF-8" or "UTF8" => "UTF-8",
+                    "UTF-16" or "UTF-16LE" or "UTF16LE" => "UTF-16le",
+                    "UTF-16BE" or "UTF16BE" => "UTF-16be",
+                    _ => null,
+                };
+                if (encoding is not null && !_catalog.Tables.Any())
+                {
+                    _catalog.Encoding = encoding;
+                }
+
+                return QueryResult.Empty();
+            }
+
+            return new QueryResult(["encoding"], [[_catalog.Encoding]], 0);
         }
 
         if (!string.Equals(pragma.Name, "foreign_key_check", StringComparison.OrdinalIgnoreCase))

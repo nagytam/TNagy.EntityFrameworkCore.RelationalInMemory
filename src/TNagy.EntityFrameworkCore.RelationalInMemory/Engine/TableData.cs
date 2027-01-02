@@ -420,6 +420,78 @@ internal sealed class TableData
         }
     }
 
+    /// <summary>
+    /// The problems PRAGMA integrity_check reports for this table: a NULL in a NOT NULL column, a duplicate unique key, and an
+    /// index entry that disagrees with the rows. An empty list means the table is consistent.
+    /// </summary>
+    internal List<string> IntegrityProblems()
+    {
+        var problems = new List<string>();
+        var table = Def.Name;
+        for (var i = 0; i < Def.Columns.Count; i++)
+        {
+            var column = Def.Columns[i];
+            if (!column.NotNull)
+            {
+                continue;
+            }
+
+            foreach (var (rowId, row) in _rows)
+            {
+                if (row[i] is null)
+                {
+                    problems.Add($"NULL value in {table}.{column.Name} (row {rowId})");
+                }
+            }
+        }
+
+        foreach (var (name, columns) in LookupIndexes())
+        {
+            var unique = name == PrimaryKeyMap || Def.Indexes.Any(index => index.Name == name && index.Unique);
+            var expected = new Dictionary<object?[], List<long>>(KeyComparer.Instance);
+            foreach (var (rowId, row) in _rows)
+            {
+                if (KeyOf(columns, row) is not { } key)
+                {
+                    continue;
+                }
+
+                if (!expected.TryGetValue(key, out var ids))
+                {
+                    expected[key] = ids = [];
+                }
+
+                ids.Add(rowId);
+            }
+
+            foreach (var (key, ids) in expected)
+            {
+                if (unique && ids.Count > 1)
+                {
+                    problems.Add($"duplicate key in {name} of {table}: rows {string.Join(", ", ids)}");
+                }
+
+                if (!RowIdsWhere(name, key).SequenceEqual(ids))
+                {
+                    problems.Add($"index {name} of {table} disagrees with the rows for key ({string.Join(", ", key)})");
+                }
+            }
+
+            if (_lookups.TryGetValue(name, out var map))
+            {
+                foreach (var (key, ids) in map)
+                {
+                    if (!ids.IsEmpty && !expected.ContainsKey(key))
+                    {
+                        problems.Add($"index {name} of {table} has an entry with no matching row: ({string.Join(", ", key)})");
+                    }
+                }
+            }
+        }
+
+        return problems;
+    }
+
     private static bool SameColumns(IReadOnlyCollection<string> columns, IReadOnlyCollection<string> other) =>
         columns.Count == other.Count
         && columns.All(c => other.Any(o => string.Equals(c, o, StringComparison.OrdinalIgnoreCase)));
