@@ -177,6 +177,11 @@ internal sealed class InMemoryDatabase
                 merged.UserVersion = working.UserVersion;
             }
 
+            if (@base.Encoding != working.Encoding)
+            {
+                merged.Encoding = working.Encoding;
+            }
+
             foreach (var name in changed)
             {
                 var table = working.Find(name);

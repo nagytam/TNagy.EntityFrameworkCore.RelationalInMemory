@@ -100,12 +100,16 @@ internal sealed class Catalog
     /// <summary>SQLite's PRAGMA user_version: a number the application stores in the database. Rolled back with the transaction.</summary>
     public long UserVersion { get; set; }
 
+    /// <summary>SQLite's database encoding: UTF-8, UTF-16le or UTF-16be. It changes only while the database has no tables.</summary>
+    public string Encoding { get; set; } = "UTF-8";
+
     public IEnumerable<TableData> Tables => _tables.Values;
 
     public Catalog Clone() => new(new Dictionary<string, TableData>(_tables, StringComparer.OrdinalIgnoreCase), new Dictionary<string, object>(_objects, StringComparer.OrdinalIgnoreCase), Sequences, _created)
     {
         _undo = _undo,
         UserVersion = UserVersion,
+        Encoding = Encoding,
     };
 
     /// <summary>What a rollback must take back by hand: changes to the sequences, which the copies of a catalog share.</summary>
