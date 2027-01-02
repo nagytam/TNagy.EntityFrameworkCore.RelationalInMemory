@@ -364,8 +364,12 @@ public class SqliteCompatibilityTests : SqlFeatureTestBase
         Exec(context, "CREATE TABLE w (k TEXT PRIMARY KEY, v INTEGER) WITHOUT ROWID");
         Exec(context, "INSERT INTO w (k, v) VALUES ('a', 1)");
         AssertRows(Read(context, "SELECT k, v FROM w"), "a|1");
-        AssertRows(Read(context, "SELECT rowid FROM w"), "1");
         Assert.AreEqual(RelationalInMemoryErrorCode.NotNullViolation, ExpectEngineError(context, "INSERT INTO w (k, v) VALUES (NULL, 2)").Code);
+        // A WITHOUT ROWID table has no rowid, _rowid_ or oid, so those names are unknown columns.
+        foreach (var name in new[] { "rowid", "_rowid_", "oid" })
+        {
+            Assert.IsNotNull(ExpectEngineError(context, $"SELECT {name} FROM w"));
+        }
     }
 
     [TestMethod]

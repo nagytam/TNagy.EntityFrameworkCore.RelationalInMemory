@@ -2418,6 +2418,7 @@ internal sealed partial class Parser
         {
             PrimaryKeyTiming = parts.PrimaryKeyTiming,
             Versioning = versioning,
+            WithoutRowId = withoutRowId,
         };
         return new CreateTableStmt(definition, ifNotExists) { Like = likes };
     }

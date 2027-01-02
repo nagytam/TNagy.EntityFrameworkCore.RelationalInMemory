@@ -15,7 +15,8 @@ internal sealed partial class Executor
 
     private SelectStmt? _foundRowsSelect;
     private bool _foundRowsRecorded;
-    private int _maxRecursion;
+    /// <summary>The MAXRECURSION of the running OPTION clause; -1 when the statement has none, so the dialect's default applies.</summary>
+    private int _maxRecursion = -1;
 
     private (Scope Scope, List<object?[]> Rows) CorrelatedSource(SelectStmt s, EvalContext? outer)
     {
@@ -116,13 +117,15 @@ internal sealed partial class Executor
         }
     }
 
+    /// <summary>SQL Server stops a recursion after 100 steps unless OPTION (MAXRECURSION n) sets another limit; 0 means none.</summary>
     private void CheckRecursion(int depth, int rows)
     {
-        if (_maxRecursion > 0 && depth > _maxRecursion && rows > 0)
+        var limit = _maxRecursion >= 0 ? _maxRecursion : Dialect.IsSqlServerFamily(DialectScope.Current) ? 100 : 0;
+        if (limit > 0 && depth > limit && rows > 0)
         {
             throw new RelationalInMemoryException(
                 RelationalInMemoryErrorCode.InvalidValue,
-                $"The maximum recursion {_maxRecursion} has been exhausted before statement completion.");
+                $"The maximum recursion {limit} has been exhausted before statement completion.");
         }
     }
 

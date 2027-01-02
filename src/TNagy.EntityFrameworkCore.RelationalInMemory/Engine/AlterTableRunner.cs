@@ -586,7 +586,7 @@ internal sealed partial class AlterTableRunner
         }
 
         var columns = def.Columns.Select(c => c with { Autoincrement = false }).ToList();
-        var updated = new TableDef(def.Name, columns, null, def.ForeignKeys, def.Checks, def.Indexes) { Versioning = def.Versioning };
+        var updated = new TableDef(def.Name, columns, null, def.ForeignKeys, def.Checks, def.Indexes) { Versioning = def.Versioning, WithoutRowId = def.WithoutRowId };
         Install(Rebuild(current, updated, row => row));
     }
 
@@ -668,7 +668,7 @@ internal sealed partial class AlterTableRunner
             checks ?? def.Checks,
             indexes ?? def.Indexes)
         {
-            Versioning = def.Versioning,
+            Versioning = def.Versioning, WithoutRowId = def.WithoutRowId,
             PrimaryKeyTiming = primaryKeyTiming ?? def.PrimaryKeyTiming,
         };
 

@@ -52,7 +52,7 @@ internal sealed partial class Executor
             throw Invalid($"Duplicate column name: {duplicate.Key}");
         }
 
-        return new TableDef(definition.Name, columns, primaryKey, definition.ForeignKeys, checks, indexes) { Versioning = definition.Versioning, PrimaryKeyTiming = definition.PrimaryKeyTiming };
+        return new TableDef(definition.Name, columns, primaryKey, definition.ForeignKeys, checks, indexes) { Versioning = definition.Versioning, WithoutRowId = definition.WithoutRowId, PrimaryKeyTiming = definition.PrimaryKeyTiming };
     }
 
     private QueryResult AlterSchema(AlterSchemaStmt s)

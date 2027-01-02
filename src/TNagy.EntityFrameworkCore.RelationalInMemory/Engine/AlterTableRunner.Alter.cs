@@ -61,7 +61,7 @@ internal sealed partial class AlterTableRunner
         if (primaryKey && !OtherTablesReferencing(table).Any(t => t.Def.ForeignKeys.Any(fk => Same(fk.PrincipalTable, table)))
             && !updated.ForeignKeys.Any(RefersBack))
         {
-            updated = new TableDef(updated.Name, updated.Columns, null, updated.ForeignKeys, updated.Checks, updated.Indexes) { Versioning = updated.Versioning };
+            updated = new TableDef(updated.Name, updated.Columns, null, updated.ForeignKeys, updated.Checks, updated.Indexes) { Versioning = updated.Versioning, WithoutRowId = updated.WithoutRowId };
         }
 
         Install(_catalog.Get(table).WithDefinition(updated));
