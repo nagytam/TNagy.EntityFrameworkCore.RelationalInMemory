@@ -119,6 +119,18 @@ public class QuerySyntaxTests : SqlFeatureTestBase
     }
 
     [TestMethod]
+    public void SqlServer_RecursionStopsAfter100StepsUnlessMaxRecursionSaysOtherwise()
+    {
+        using var context = OpenStaff(Ms);
+        const string Upto = "WITH n AS (SELECT 1 AS i UNION ALL SELECT i + 1 FROM n WHERE i < {0}) SELECT COUNT(*) FROM n";
+
+        AssertRows(Read(context, string.Format(Upto, 101)), "101");
+        Fails(context, string.Format(Upto, 102), RelationalInMemoryErrorCode.InvalidValue);
+        AssertRows(Read(context, string.Format(Upto, 200) + " OPTION (MAXRECURSION 0)"), "200");
+        AssertRows(Read(context, string.Format(Upto, 102) + " OPTION (MAXRECURSION 101)"), "102");
+    }
+
+    [TestMethod]
     public void MySqlWithRollup_ListsSubtotalsAfterTheirRows()
     {
         using var context = OpenStaff(My);

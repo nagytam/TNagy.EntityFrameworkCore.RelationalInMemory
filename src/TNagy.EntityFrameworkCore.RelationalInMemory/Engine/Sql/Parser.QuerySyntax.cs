@@ -161,7 +161,7 @@ internal sealed partial class Parser
         "IGNORE_NONCLUSTERED_COLUMNSTORE_INDEX", "PARAMETERIZATION", "LABEL", "TABLE", "DISABLE",
     };
 
-    /// <summary>Reads OPTION (...) when it follows. Returns the MAXRECURSION value, 0 when there is none, or null without the clause.</summary>
+    /// <summary>Reads OPTION (...) when it follows. Returns the MAXRECURSION value, or null when the clause or that hint is absent.</summary>
     private int? OptionClause()
     {
         if (!(IsSqlServerDialect && IsWord("OPTION") && IsSymbol("(", 1)))
@@ -170,7 +170,7 @@ internal sealed partial class Parser
         }
 
         _index += 2;
-        var recursion = 0;
+        int? recursion = null;
         do
         {
             var hint = Peek().Text;
@@ -204,7 +204,7 @@ internal sealed partial class Parser
     private QueryStmt Query()
     {
         var query = QueryExpression();
-        return OptionClause() is > 0 and { } recursion ? new OptionQueryStmt(query, recursion) : query;
+        return OptionClause() is { } recursion ? new OptionQueryStmt(query, recursion) : query;
     }
 
     /// <summary>OPTION after UPDATE, DELETE or MERGE; a MAXRECURSION read by an INSERT's query is lifted over its WITH clause.</summary>
@@ -215,7 +215,7 @@ internal sealed partial class Parser
             return new OptionStmt(statement, inner.MaxRecursion);
         }
 
-        return statement is not QueryStmt && OptionClause() is > 0 and { } recursion ? new OptionStmt(statement, recursion) : statement;
+        return statement is not QueryStmt && OptionClause() is { } recursion ? new OptionStmt(statement, recursion) : statement;
     }
 
     // ---- MySQL ----

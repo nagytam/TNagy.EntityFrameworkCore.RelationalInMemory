@@ -66,7 +66,7 @@ internal static class RowEvaluator
     }
 
     private static IReadOnlyList<string> RowIdNames(TableDef table) =>
-        DialectScope.Current == RelationalInMemoryCompatibility.Sqlite
+        DialectScope.Current == RelationalInMemoryCompatibility.Sqlite && !table.WithoutRowId
             ? RowIdColumnNames.Where(name => table.ColumnIndex(name) < 0).ToList()
             : [];
 

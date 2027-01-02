@@ -673,7 +673,7 @@ internal sealed partial class Executor
         }
 
         // Rebuilding checks the rows against a unique index again.
-        _catalog.Replace(table.WithDefinition(new TableDef(def.Name, def.Columns, def.PrimaryKey, def.ForeignKeys, def.Checks, indexes) { Versioning = def.Versioning }));
+        _catalog.Replace(table.WithDefinition(new TableDef(def.Name, def.Columns, def.PrimaryKey, def.ForeignKeys, def.Checks, indexes) { Versioning = def.Versioning, WithoutRowId = def.WithoutRowId }));
         return QueryResult.Empty();
     }
 

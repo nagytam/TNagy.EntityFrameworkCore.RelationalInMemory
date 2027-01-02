@@ -2978,7 +2978,7 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
             def.Checks,
             def.Indexes.Append(s.Definition).ToList())
         {
-            Versioning = def.Versioning,
+            Versioning = def.Versioning, WithoutRowId = def.WithoutRowId,
             PrimaryKeyTiming = def.PrimaryKeyTiming,
         };
 
@@ -3125,7 +3125,7 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
             def.Checks,
             def.Indexes.Where(i => !ReferenceEquals(i, owner.Index)).ToList())
         {
-            Versioning = def.Versioning,
+            Versioning = def.Versioning, WithoutRowId = def.WithoutRowId,
             PrimaryKeyTiming = def.PrimaryKeyTiming,
         };
 
@@ -3201,7 +3201,7 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
             foreignKeys.Add(fk with { PrincipalColumns = principalColumns });
         }
 
-        return new TableDef(def.Name, def.Columns, def.PrimaryKey, foreignKeys, def.Checks, def.Indexes) { Versioning = def.Versioning, PrimaryKeyTiming = def.PrimaryKeyTiming };
+        return new TableDef(def.Name, def.Columns, def.PrimaryKey, foreignKeys, def.Checks, def.Indexes) { Versioning = def.Versioning, WithoutRowId = def.WithoutRowId, PrimaryKeyTiming = def.PrimaryKeyTiming };
     }
 
     private static void RequireColumns(TableDef table, IEnumerable<string> names)

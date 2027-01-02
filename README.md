@@ -961,8 +961,7 @@ See [ALTER support](#alter-support) for what renaming and dropping a column do.
   - Queries: in `GRAPH_TABLE`, unbounded quantifiers and several paths in one `MATCH`, and a view over it. Flashback
     queries on tables that are not system-versioned (no history is kept) and by SCN. In `MODEL`, `AUTOMATIC ORDER`,
     `ITERATE`, reference models and rule `ORDER BY`; in `MATCH_RECOGNIZE`, `SUBSET`, `PERMUTE`, anchors and exclusions;
-    `FOR XML EXPLICIT`; set-returning JSON functions in the select list. SQL Server's default recursion limit of 100 is
-    not applied, only an explicit `MAXRECURSION`.
+    `FOR XML EXPLICIT`; set-returning JSON functions in the select list.
   - Search and specialised data: full-text search configurations other than `simple`, `english`, `german` and `swedish`; spheres, reference systems and shapes
     other than points, lines and polygons in spatial functions; JSON relational duality views; change event streaming.
   - Functions: PostgreSQL range types, interval values outside date arithmetic, and filters in JSON paths. `CHECKSUM`,
@@ -975,7 +974,7 @@ See [ALTER support](#alter-support) for what renaming and dropping a column do.
     nothing; `ANALYZE`, `VACUUM` and similar statements are accepted and do nothing; `EXPLAIN` reports each table's access
     path and joins, without costs or row estimates.
 - **SQLite gaps still open.** A `WITHOUT ROWID` table is accepted: it needs a primary key whose columns cannot be NULL, and an INTEGER
-  primary key is not a rowid alias, but its rows still have an internal rowid that `rowid` reads. `PRAGMA user_version` is stored with the database and rolls back with
+  primary key is not a rowid alias, and `rowid`, `_rowid_` and `oid` are unknown columns on it. `PRAGMA user_version` is stored with the database and rolls back with
   its transaction. `PRAGMA integrity_check` and `quick_check` return `ok`, and `PRAGMA encoding` returns `UTF-8`.
   A recursive common table expression that never ends stops only when its own compound has a `LIMIT`; a `LIMIT` that
   only the outer query applies does not stop it.

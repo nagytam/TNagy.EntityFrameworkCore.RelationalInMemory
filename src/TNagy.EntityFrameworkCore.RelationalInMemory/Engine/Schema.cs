@@ -387,6 +387,9 @@ internal sealed class TableDef
     /// <summary>The system-versioning settings, or null for an ordinary table.</summary>
     public SystemVersioning? Versioning { get; init; }
 
+    /// <summary>True for a SQLite WITHOUT ROWID table, which has no rowid, _rowid_ or oid.</summary>
+    public bool WithoutRowId { get; init; }
+
     /// <summary>When the primary key is checked; see <see cref="KeyTiming"/>.</summary>
     public KeyTiming PrimaryKeyTiming { get; init; }
 
