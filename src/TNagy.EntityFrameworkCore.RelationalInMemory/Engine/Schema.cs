@@ -61,6 +61,9 @@ internal sealed record ColumnDef(
     /// <summary>The domain the column was declared with, which ALTER DOMAIN changes it through.</summary>
     internal string? Domain { get; init; }
 
+    /// <summary>True when the column belongs to a SQLite STRICT table, whose values must fit the declared type.</summary>
+    internal bool Strict { get; init; }
+
     /// <summary>True when the column itself says NOT NULL, not only its domain.</summary>
     internal bool DeclaredNotNull { get; init; }
 

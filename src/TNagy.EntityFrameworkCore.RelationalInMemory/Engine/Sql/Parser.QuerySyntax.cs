@@ -64,6 +64,7 @@ internal sealed partial class Parser
     {
         "JSON_EACH" => _compatibility is RelationalInMemoryCompatibility.Sqlite or RelationalInMemoryCompatibility.PostgreSql or RelationalInMemoryCompatibility.CockroachDb,
         "JSON_TREE" => IsSqliteSyntax,
+        "PRAGMA_TABLE_INFO" or "PRAGMA_INDEX_LIST" or "PRAGMA_FOREIGN_KEY_LIST" => IsSqliteSyntax,
         "JSONB_EACH" or "JSON_EACH_TEXT" or "JSONB_EACH_TEXT" or "JSON_OBJECT_KEYS" or "JSONB_OBJECT_KEYS"
             or "JSON_TO_RECORD" or "JSONB_TO_RECORD" or "JSON_TO_RECORDSET" or "JSONB_TO_RECORDSET"
             or "JSON_POPULATE_RECORD" or "JSONB_POPULATE_RECORD" or "JSON_POPULATE_RECORDSET" or "JSONB_POPULATE_RECORDSET"

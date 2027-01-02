@@ -974,12 +974,9 @@ See [ALTER support](#alter-support) for what renaming and dropping a column do.
     lock, `OF` changes nothing, and `SKIP LOCKED` is refused while another writer holds the lock); table hints change
     nothing; `ANALYZE`, `VACUUM` and similar statements are accepted and do nothing; `EXPLAIN` reports each table's access
     path and joins, without costs or row estimates.
-- **SQLite gaps still open.** `?`, `?NNN` and `$name` parameters are refused (use `@name` or `:name`). `STRICT` tables
-  are refused. A `WITHOUT ROWID` table is accepted: it needs a primary key whose columns cannot be NULL, and an INTEGER
-  primary key is not a rowid alias, but its rows still have an internal rowid that `rowid` reads. Table-valued pragmas
-  such as `pragma_table_info('t')` are refused. `PRAGMA user_version` is stored with the database and rolls back with
+- **SQLite gaps still open.** A `WITHOUT ROWID` table is accepted: it needs a primary key whose columns cannot be NULL, and an INTEGER
+  primary key is not a rowid alias, but its rows still have an internal rowid that `rowid` reads. `PRAGMA user_version` is stored with the database and rolls back with
   its transaction. `PRAGMA integrity_check` and `quick_check` return `ok`, and `PRAGMA encoding` returns `UTF-8`.
-  `UPDATE OR FAIL` and `UPDATE OR ROLLBACK` are refused.
   A recursive common table expression that never ends stops only when its own compound has a `LIMIT`; a `LIMIT` that
   only the outer query applies does not stop it.
 - **Several statements in one command** (`SELECT 1; SELECT 2`) work in the PostgreSQL, SQL Server, MySQL, SQLite, DuckDB,
@@ -988,8 +985,7 @@ See [ALTER support](#alter-support) for what renaming and dropping a column do.
   before the reader is returned, so a later statement's error is raised by `ExecuteReader`, not by `NextResult`, and SQL
   Server's continuing after some errors is not emulated. A SQL Server `CREATE PROCEDURE` or `CREATE TRIGGER` must be alone
   in its command. `GO` is not SQL and is not accepted.
-- `format()` in PostgreSQL has `%s`, `%I`, `%L` and `%%`, with positions, widths and `-`; a width taken from an argument (`*`)
-  is not supported.
+- `format()` in PostgreSQL has `%s`, `%I`, `%L` and `%%`, with positions, widths, `-` and widths taken from an argument (`*` and `*n$`).
 - Query plans are not computed. An equality lookup on the key of the primary key or of an unfiltered index (`WHERE col = value`,
   ANDed with other conditions) reads only the matching rows; every other query scans the table. Filtered indexes are not used
   for lookups, and a lookup is skipped when the column has a COLLATE or the constant is not the column's storage type.
@@ -1159,7 +1155,10 @@ These are either outside what the provider can support or are not tested yet:
 - Isolation levels other than Serializable and ReadUncommitted. SQLite does not provide the others.
 - Deferred foreign key constraints and `ON UPDATE` actions. EF Core does not configure them, and SQLite
   checks foreign keys at the end of each statement.
-- EF Core optimistic concurrency tokens, stored procedure mapping, and value converters.
+- EF Core optimistic concurrency tokens, and value converters. Stored procedure mapping works for insert, update and delete, and for
+  generated keys read from a result set. `EXEC @variable = procedure` stores the procedure's RETURN value, and SQL Server's
+  `@@ROWCOUNT` reads the last write of the running procedure. A mapped update or delete that reports its rows affected
+  (`HasRowsAffectedReturnValue`) raises EF Core's concurrency conflict when an update affects no row. Delete is not tested this way.
 - Concurrent writers across contexts. Shared-cache mode can return `SQLITE_LOCKED` (see Limitations).
 - Exact type fidelity. Decimal and date values are stored with SQLite's type affinity.
 

@@ -17,6 +17,11 @@ internal static class SqlValue
     /// </summary>
     public static object? Coerce(object? value, ColumnDef column)
     {
+        if (column.Strict && value is not null)
+        {
+            value = StrictValue(value, column);
+        }
+
         var stored = Coerce(value, column.Affinity, column.Name, column.MaxLength);
         if (stored is string text && column.Affinity == ColumnAffinity.Text && DialectScope.Current != RelationalInMemoryCompatibility.Sqlite
             && StoreTypes.DecimalOf(column.StoreType) is var (precision, scale))
@@ -26,6 +31,55 @@ internal static class SqlValue
 
         return stored;
     }
+
+    /// <summary>
+    /// SQLite's STRICT rule: a value is converted to the declared type only when that loses nothing, and is otherwise
+    /// rejected. ANY keeps the value as it is.
+    /// </summary>
+    private static object StrictValue(object value, ColumnDef column)
+    {
+        var declared = column.StoreType.ToUpperInvariant();
+        object? converted = declared switch
+        {
+            "ANY" => value,
+            "INT" or "INTEGER" => value switch
+            {
+                long => value,
+                double d when d == Math.Floor(d) && Math.Abs(d) < 9.2e18 => (long)d,
+                string s when SqliteNumber(s) is long l => l,
+                string s when SqliteNumber(s) is double d2 && d2 == Math.Floor(d2) && Math.Abs(d2) < 9.2e18 => (long)d2,
+                _ => null,
+            },
+            "REAL" => value switch
+            {
+                long l => (double)l,
+                double => value,
+                string s when SqliteNumber(s) is { } number => SqliteToReal(number),
+                _ => null,
+            },
+            "TEXT" => value switch
+            {
+                string => value,
+                long l => l.ToString(CultureInfo.InvariantCulture),
+                double d => Evaluator.SqliteRealText(d),
+                _ => null,
+            },
+            _ => value is byte[] ? value : null,
+        };
+
+        return converted ?? throw new RelationalInMemoryException(
+            RelationalInMemoryErrorCode.InvalidValue,
+            $"cannot store {StorageClassName(value)} value in {column.StoreType} column '{column.Name}' of a STRICT table.");
+    }
+
+    private static string StorageClassName(object value) => value switch
+    {
+        long => "INTEGER",
+        double => "REAL",
+        string => "TEXT",
+        byte[] => "BLOB",
+        _ => value.GetType().Name,
+    };
 
     internal static string FitDecimal(string text, int precision, int scale, string target, string storeType)
     {

@@ -51,7 +51,7 @@ internal sealed partial class Executor
                 result = ConnectionState?.FetchStatus ?? -1L;
                 return true;
             case "@@ROWCOUNT":
-                result = ConnectionState?.Changes ?? 0L;
+                result = _statementRowCount ?? ConnectionState?.Changes ?? 0L;
                 return true;
             case "@@IDENTITY" or "SCOPE_IDENTITY" or "LAST_INSERT_ID":
                 result = ConnectionState?.LastInsertRowId;

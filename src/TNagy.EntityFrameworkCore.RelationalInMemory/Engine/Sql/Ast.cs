@@ -304,6 +304,9 @@ internal sealed record InsertStmt(
 
     /// <summary>True when a view above has CASCADED CHECK OPTION, so every view below is checked too.</summary>
     public bool CascadeChecks { get; init; }
+
+    /// <summary>SQLite's INSERT OR FAIL or INSERT OR ROLLBACK: "FAIL" or "ROLLBACK"; null for the other actions.</summary>
+    public string? ConflictAction { get; init; }
 }
 
 /// <summary>UPDATE table SET column = value, ... [WHERE ...] [RETURNING ...].</summary>
@@ -317,7 +320,7 @@ internal sealed record UpdateStmt(
 {
     public RowLimit? RowLimit { get; init; }
 
-    /// <summary>SQLite's conflict action: "IGNORE" (UPDATE OR IGNORE), "REPLACE" or "ABORT"; null when the statement has none.</summary>
+    /// <summary>SQLite's conflict action: "IGNORE" (UPDATE OR IGNORE), "REPLACE", "ABORT", "FAIL" or "ROLLBACK"; null when the statement has none.</summary>
     public string? ConflictAction { get; init; }
 
     /// <summary>MySQL's UPDATE t1, t2 or UPDATE t1 JOIN t2: <see cref="From"/> holds every table, the written ones too.</summary>
@@ -574,7 +577,11 @@ internal sealed record CreateProcedureStmt(string Name, IReadOnlyList<ProcedureP
 internal sealed record DropProcedureStmt(string Name, bool IfExists) : Statement;
 
 /// <summary>EXEC or CALL. Each argument is positional (Name is null) or named (@name = value).</summary>
-internal sealed record ExecStmt(string Name, IReadOnlyList<(string? Name, Expr Value)> Args, IReadOnlySet<int>? OutputArgs = null) : Statement;
+internal sealed record ExecStmt(string Name, IReadOnlyList<(string? Name, Expr Value)> Args, IReadOnlySet<int>? OutputArgs = null) : Statement
+{
+    /// <summary>The variable that EXEC @variable = procedure stores the procedure's RETURN value in, or null.</summary>
+    public string? ReturnTarget { get; init; }
+}
 
 /// <summary>SQL Server's OUTPUT list, whose items read the rows of the inserted and deleted pseudo-tables.</summary>
 internal sealed class OutputList : List<SelectItem>;

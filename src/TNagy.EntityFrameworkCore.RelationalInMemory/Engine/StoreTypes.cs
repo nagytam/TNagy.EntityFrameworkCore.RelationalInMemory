@@ -130,7 +130,8 @@ internal static class StoreTypes
     {
         var end = typeText.IndexOf('(', StringComparison.Ordinal);
         var head = end < 0 ? typeText : typeText[..end];
-        return head.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)[0];
+        var words = head.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        return words.Length == 0 ? string.Empty : words[0];
     }
 
     /// <summary>

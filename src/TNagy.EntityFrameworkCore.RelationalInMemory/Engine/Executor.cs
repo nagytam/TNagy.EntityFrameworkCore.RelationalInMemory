@@ -35,6 +35,9 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
     /// <summary>True inside a transaction, where DEFERRABLE INITIALLY DEFERRED keys wait for the commit.</summary>
     internal bool DeferForeignKeys { get; init; }
 
+    /// <summary>The rows the last write of this executor changed, which @@ROWCOUNT reads; null before any write.</summary>
+    private long? _statementRowCount;
+
     public QueryResult Run(Statement statement)
     {
         DemandFor(statement);
@@ -43,6 +46,12 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
         try
         {
             var result = Intercept(statement) ?? Dispatch(statement);
+            if (statement is InsertStmt or UpdateStmt or DeleteStmt or MergeStmt)
+            {
+                // @@ROWCOUNT inside procedural code reads the last write of that code, not the connection's last write.
+                _statementRowCount = result.RowsAffected;
+            }
+
             CheckDeferrableKeys();
             return result;
         }
@@ -362,6 +371,14 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
         var result = inner.Run(new BlockStmt(procedure.Body));
         DropTableVariables(bindings);
         var outputs = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
+        if (s.ReturnTarget is { } returnTarget)
+        {
+            // EXEC @variable = procedure stores the procedure's RETURN value in the variable, as SQL Server does.
+            var returnValue = inner._returnValue;
+            outputs[returnTarget] = returnValue;
+            ((IDictionary<string, object?>)_parameters)[returnTarget] = returnValue;
+        }
+
         for (var i = 0; i < s.Args.Count; i++)
         {
             var (name, expr) = s.Args[i];
@@ -1631,6 +1648,15 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
 
     // ---- INSERT / UPDATE / DELETE ----
 
+    /// <summary>The error an OR FAIL statement keeps after the rows before it are written.</summary>
+    internal RelationalInMemoryException? PartialFailure { get; private set; }
+
+    /// <summary>The errors a constraint breaks: the ones an INSERT or UPDATE can fail with on a row.</summary>
+    internal static bool IsConstraintViolation(RelationalInMemoryErrorCode code) => code is
+        RelationalInMemoryErrorCode.UniqueViolation or RelationalInMemoryErrorCode.PrimaryKeyViolation
+        or RelationalInMemoryErrorCode.NotNullViolation or RelationalInMemoryErrorCode.CheckViolation
+        or RelationalInMemoryErrorCode.ForeignKeyViolation;
+
     private QueryResult Insert(InsertStmt s)
     {
         var table = _catalog.GetForWrite(s.Table);
@@ -1677,66 +1703,74 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
 
         var constant = new EvalContext(new Scope([]), EvalContext.NoRow, _parameters, this);
         var inserted = new List<object?[]>();
-        foreach (var values in source)
+        try
         {
-            if (values.Count != targets.Length)
+            foreach (var values in source)
             {
-                throw new RelationalInMemoryException(
-                    RelationalInMemoryErrorCode.InvalidValue,
-                    $"{values.Count} values for {targets.Length} columns in table {def.Name}.");
-            }
-
-            var row = NewRow(def, targets, values, constant);
-            AssignRootSequence(def, row);
-            table.AssignSequence(row);
-            var into = Route(table, row);
-            if (s.ReplaceConflicts)
-            {
-                // REPLACE deletes each existing row that holds a key the new row takes, then inserts the new row.
-                while (into.FindConflict(row, null) is long replaced)
+                if (values.Count != targets.Length)
                 {
-                    if (Visible(into, [replaced], "DELETE").Count == 0)
-                    {
-                        throw Denied($"The row to replace is hidden by the row level security policy of table {def.Name}.");
-                    }
-
-                    DeleteRow(into.Def.Name, replaced);
+                    throw new RelationalInMemoryException(
+                        RelationalInMemoryErrorCode.InvalidValue,
+                        $"{values.Count} values for {targets.Length} columns in table {def.Name}.");
                 }
-            }
-            else if (s.Upsert is not null || s.IgnoreConflicts)
-            {
-                var conflict = into.FindConflict(row, target);
-                if (conflict is long existing)
+
+                var row = NewRow(def, targets, values, constant);
+                AssignRootSequence(def, row);
+                table.AssignSequence(row);
+                var into = Route(table, row);
+                if (s.ReplaceConflicts)
                 {
-                    // DO UPDATE changes the existing row; DO NOTHING and OR IGNORE leave it, and skip the new row.
-                    if (s.Upsert is { DoNothing: false } update && UpdateExisting(into, existing, row, update) is { } updated)
+                    // REPLACE deletes each existing row that holds a key the new row takes, then inserts the new row.
+                    while (into.FindConflict(row, null) is long replaced)
                     {
-                        inserted.Add(updated);
+                        if (Visible(into, [replaced], "DELETE").Count == 0)
+                        {
+                            throw Denied($"The row to replace is hidden by the row level security policy of table {def.Name}.");
+                        }
+
+                        DeleteRow(into.Def.Name, replaced);
+                    }
+                }
+                else if (s.Upsert is not null || s.IgnoreConflicts)
+                {
+                    var conflict = into.FindConflict(row, target);
+                    if (conflict is long existing)
+                    {
+                        // DO UPDATE changes the existing row; DO NOTHING and OR IGNORE leave it, and skip the new row.
+                        if (s.Upsert is { DoNothing: false } update && UpdateExisting(into, existing, row, update) is { } updated)
+                        {
+                            inserted.Add(updated);
+                        }
+
+                        continue;
                     }
 
+                    // OR IGNORE also skips a row that breaks a NOT NULL or CHECK constraint.
+                    if (s.IgnoreConflicts && !ConstraintsHold(into.Def, row))
+                    {
+                        continue;
+                    }
+                }
+
+                CheckRow(into.Def, row);
+                if (s.Returning is not null && Policies(def, "SELECT", newRow: false) is { } shown && !shown(row))
+                {
+                    throw Denied($"The new row would be hidden by the row level security policy of table {def.Name}.");
+                }
+
+                if (!WriteInsert(into, row))
+                {
                     continue;
                 }
 
-                // OR IGNORE also skips a row that breaks a NOT NULL or CHECK constraint.
-                if (s.IgnoreConflicts && !ConstraintsHold(into.Def, row))
-                {
-                    continue;
-                }
+                inserted.Add(row);
+                _writtenRows.Add((into.Def, row));
             }
-
-            CheckRow(into.Def, row);
-            if (s.Returning is not null && Policies(def, "SELECT", newRow: false) is { } shown && !shown(row))
-            {
-                throw Denied($"The new row would be hidden by the row level security policy of table {def.Name}.");
-            }
-
-            if (!WriteInsert(into, row))
-            {
-                continue;
-            }
-
-            inserted.Add(row);
-            _writtenRows.Add((into.Def, row));
+        }
+        catch (RelationalInMemoryException error) when (s.ConflictAction == "FAIL" && IsConstraintViolation(error.Code))
+        {
+            // OR FAIL keeps the rows written before the violation, and the statement still fails with the violation.
+            PartialFailure = error;
         }
 
         return Returning(s.Returning, def, inserted.Select(r => ((object?[]?)null, (object?[]?)r, "INSERT")), inserted.Count);
@@ -1848,45 +1882,53 @@ internal sealed partial class Executor : ISubqueryRunner, ISequenceHost
 
         var updated = new List<object?[]>();
         var replaced = new List<object?[]>();
-        foreach (var rowId in Limited(table, MatchingRowIds(table, s.Where, s.Alias, "UPDATE"), s.RowLimit, s.Alias))
+        try
         {
-            // A REPLACE may have deleted this row while an earlier row was written.
-            if (!table.Rows.ContainsKey(rowId))
+            foreach (var rowId in Limited(table, MatchingRowIds(table, s.Where, s.Alias, "UPDATE"), s.RowLimit, s.Alias))
             {
-                continue;
-            }
+                // A REPLACE may have deleted this row while an earlier row was written.
+                if (!table.Rows.ContainsKey(rowId))
+                {
+                    continue;
+                }
 
-            var old = table.Rows[rowId];
-            var context = new EvalContext(scope, RowEvaluator.WithRowId(def, old, rowId), _parameters, this);
-            var row = (object?[])old.Clone();
-            for (var k = 0; k < s.Sets.Count; k++)
-            {
-                var column = def.Columns[setColumns[k]];
-                var value = Evaluator.Eval(s.Sets[k].Value, context);
-                row[setColumns[k]] = SqlValue.Coerce(value, column);
-            }
+                var old = table.Rows[rowId];
+                var context = new EvalContext(scope, RowEvaluator.WithRowId(def, old, rowId), _parameters, this);
+                var row = (object?[])old.Clone();
+                for (var k = 0; k < s.Sets.Count; k++)
+                {
+                    var column = def.Columns[setColumns[k]];
+                    var value = Evaluator.Eval(s.Sets[k].Value, context);
+                    row[setColumns[k]] = SqlValue.Coerce(value, column);
+                }
 
-            if (MoveRow(table, rowId, row))
-            {
-                continue;
-            }
+                if (MoveRow(table, rowId, row))
+                {
+                    continue;
+                }
 
-            if (s.ConflictAction is not null && !ResolveUpdateConflict(table, rowId, row, s.ConflictAction))
-            {
-                continue;
-            }
+                if (s.ConflictAction is not null && !ResolveUpdateConflict(table, rowId, row, s.ConflictAction))
+                {
+                    continue;
+                }
 
-            CheckRow(def, row);
-            CheckReferencedKeyChange(def, old, row);
-            table.AssignSequence(row);
-            if (!WriteUpdate(table, rowId, row))
-            {
-                continue;
-            }
+                CheckRow(def, row);
+                CheckReferencedKeyChange(def, old, row);
+                table.AssignSequence(row);
+                if (!WriteUpdate(table, rowId, row))
+                {
+                    continue;
+                }
 
-            updated.Add(row);
-            replaced.Add(old);
-            _writtenRows.Add((def, row));
+                updated.Add(row);
+                replaced.Add(old);
+                _writtenRows.Add((def, row));
+            }
+        }
+        catch (RelationalInMemoryException error) when (s.ConflictAction == "FAIL" && IsConstraintViolation(error.Code))
+        {
+            // OR FAIL keeps the rows written before the violation, and the statement still fails with the violation.
+            PartialFailure = error;
         }
 
         return Returning(s.Returning, def, updated.Select((r, i) => ((object?[]?)replaced[i], (object?[]?)r, "UPDATE")), updated.Count, s.Alias);

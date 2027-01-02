@@ -77,12 +77,17 @@ internal sealed partial class Parser
             return "ABORT";
         }
 
-        if (AcceptWord("FAIL") || AcceptWord("ROLLBACK"))
+        if (AcceptWord("FAIL"))
         {
-            throw NotSupported("UPDATE OR FAIL and UPDATE OR ROLLBACK are not supported. Use ABORT, IGNORE or REPLACE.");
+            return "FAIL";
         }
 
-        throw Error("Expected IGNORE, REPLACE or ABORT after UPDATE OR.");
+        if (AcceptWord("ROLLBACK"))
+        {
+            return "ROLLBACK";
+        }
+
+        throw Error("Expected IGNORE, REPLACE, ABORT, FAIL or ROLLBACK after UPDATE OR.");
     }
 
     private static bool NamesSource(FromItems items, string name) =>
