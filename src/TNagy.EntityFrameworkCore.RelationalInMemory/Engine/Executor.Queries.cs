@@ -33,8 +33,22 @@ internal sealed partial class Executor
         return passed;
     }
 
+    /// <summary>The columns of a SQLite table-valued pragma, as the PRAGMA statement returns them (see Introspect); null for other functions.</summary>
+    private static string[]? PragmaTableFunctionColumns(string name) => name switch
+    {
+        "PRAGMA_TABLE_INFO" => ["cid", "name", "type", "notnull", "dflt_value", "pk"],
+        "PRAGMA_INDEX_LIST" => ["seq", "name", "unique", "origin", "partial"],
+        "PRAGMA_FOREIGN_KEY_LIST" => ["id", "seq", "table", "from", "to", "on_update", "on_delete", "match"],
+        _ => null,
+    };
+
     private List<ScopeColumn> TableFunctionColumns(FromSource source)
     {
+        if (PragmaTableFunctionColumns(source.Function!.Name) is { } pragmaColumns)
+        {
+            return pragmaColumns.Select(c => new ScopeColumn(source.Alias, c)).ToList();
+        }
+
         if (JsonFunctionColumns(source) is { } jsonColumns)
         {
             return jsonColumns;
@@ -92,6 +106,13 @@ internal sealed partial class Executor
         if (args.Length == 0 || args.Any(a => a is null))
         {
             return (scope, rows);
+        }
+
+        if (PragmaTableFunctionColumns(call.Name) is not null)
+        {
+            // pragma_table_info('t') and its relatives return the rows of the matching PRAGMA statement.
+            var pragma = call.Name["PRAGMA_".Length..].ToLowerInvariant();
+            return (scope, Introspect(pragma, Convert.ToString(args[0], CultureInfo.InvariantCulture) ?? string.Empty).Rows);
         }
 
         switch (call.Name)

@@ -307,9 +307,15 @@ public sealed partial class RelationalInMemoryCommand : DbCommand
         }
 
         var parameters = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
+        var position = 0;
         foreach (RelationalInMemoryParameter parameter in _parameters)
         {
-            parameters[ParameterKey(parameter.ParameterName)] = ToEngineValue(parameter.Value);
+            // An unnamed parameter is bound by its position, as SQLite binds its ? placeholders.
+            position++;
+            var key = parameter.ParameterName.Length == 0
+                ? position.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                : ParameterKey(parameter.ParameterName);
+            parameters[key] = ToEngineValue(parameter.Value);
         }
 
         connection.Session.CommandTimeout = CommandTimeout;
@@ -320,7 +326,13 @@ public sealed partial class RelationalInMemoryCommand : DbCommand
             {
                 if (parameter.Direction != ParameterDirection.Input && outputs.TryGetValue(ParameterKey(parameter.ParameterName), out var value))
                 {
-                    parameter.Value = value ?? DBNull.Value;
+                    // EF reads an Int32 output, such as a rows-affected count, and rejects any other type.
+                    parameter.Value = value switch
+                    {
+                        null => DBNull.Value,
+                        long number when parameter.DbType == DbType.Int32 => checked((int)number),
+                        _ => value,
+                    };
                 }
             }
         }

@@ -25,6 +25,11 @@ public sealed class BatchAreaFixTests : SqlFeatureTestBase
     [DataRow("format('[%-4s][%4s]', 'a', 'b')", "[a   ][   b]")]
     [DataRow("format('%I %I %I', 'abc', 'Ab c', 'select')", "abc \"Ab c\" \"select\"")]
     [DataRow("format('%L %L %L[%s]', 'o''k', 5, NULL, NULL)", "'o''k' '5' NULL[]")]
+    [DataRow("format('[%*s]', 5, 'a')", "[    a]")]
+    [DataRow("format('[%*s]', -4, 'a')", "[a   ]")]
+    [DataRow("format('[%-*s]', 4, 'a')", "[a   ]")]
+    [DataRow("format('[%*2$s]', 'x', 3)", "[  x]")]
+    [DataRow("format('[%*s]', NULL, 'a')", "[a]")]
     public void PostgreSql_Format(string expression, string expected)
     {
         using var context = Open(Pg);
@@ -36,6 +41,13 @@ public sealed class BatchAreaFixTests : SqlFeatureTestBase
     {
         using var context = Open(Pg);
         Assert.AreEqual(RelationalInMemoryErrorCode.InvalidValue, ExpectEngineError(context, "SELECT format('%s %s', 1)").Code);
+    }
+
+    [TestMethod]
+    public void PostgreSql_Format_WidthArgumentMustBeAnInteger()
+    {
+        using var context = Open(Pg);
+        Assert.AreEqual(RelationalInMemoryErrorCode.InvalidValue, ExpectEngineError(context, "SELECT format('%*s', 'x', 'a')").Code);
     }
 
     [TestMethod]

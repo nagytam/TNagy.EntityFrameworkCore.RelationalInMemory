@@ -57,7 +57,39 @@ internal static partial class FormatFunctions
                 i++;
             }
 
-            var width = number ?? Number(format, ref i) ?? 0;
+            // A width of * takes the next argument, or *n$ the argument n; it is read before the value, and a negative width left-aligns.
+            int width;
+            if (number is null && i < format.Length && format[i] == '*')
+            {
+                i++;
+                int widthArgument;
+                if (Number(format, ref i) is { } widthPosition)
+                {
+                    if (i >= format.Length || format[i] != '$')
+                    {
+                        throw ScalarFunctions.Invalid("Expected $ after the format() width position.");
+                    }
+
+                    i++;
+                    widthArgument = widthPosition;
+                }
+                else
+                {
+                    widthArgument = next++;
+                }
+
+                width = WidthOf(args, widthArgument);
+                if (width < 0)
+                {
+                    left = true;
+                    width = -width;
+                }
+            }
+            else
+            {
+                width = number ?? Number(format, ref i) ?? 0;
+            }
+
             if (i >= format.Length)
             {
                 throw ScalarFunctions.Invalid("Unterminated format() type specifier.");
@@ -87,6 +119,23 @@ internal static partial class FormatFunctions
         }
 
         return text.ToString();
+    }
+
+    /// <summary>The width an argument gives: a NULL gives no width, and an integer the width itself.</summary>
+    private static int WidthOf(object?[] args, int index)
+    {
+        if (index < 1 || index >= args.Length)
+        {
+            throw ScalarFunctions.Invalid("Too few arguments for format().");
+        }
+
+        return args[index] switch
+        {
+            null => 0,
+            long width when width is >= -1_000_000 and <= 1_000_000 => (int)width,
+            long => throw ScalarFunctions.Invalid("A format() width is out of range."),
+            _ => throw ScalarFunctions.Invalid("The format() width must be an integer."),
+        };
     }
 
     private static int? Number(string format, ref int i)

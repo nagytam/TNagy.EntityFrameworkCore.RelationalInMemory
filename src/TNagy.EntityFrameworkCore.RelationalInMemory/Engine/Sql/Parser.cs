@@ -24,6 +24,9 @@ internal sealed partial class Parser
 
     private bool IsSqliteSyntax => _compatibility == RelationalInMemoryCompatibility.Sqlite;
 
+    /// <summary>The column types a SQLite STRICT table may declare.</summary>
+    private static readonly HashSet<string> StrictColumnTypes = new(["INT", "INTEGER", "REAL", "TEXT", "BLOB", "ANY"], StringComparer.OrdinalIgnoreCase);
+
     /// <summary>Looks up a type made by CREATE TYPE or CREATE DOMAIN; null when the parser has no catalog.</summary>
     private Func<string, UserTypeDef?>? _userTypes;
 
@@ -1351,6 +1354,7 @@ internal sealed partial class Parser
         // REPLACE INTO is the SQLite and MySQL spelling of INSERT OR REPLACE.
         var replace = AcceptWord("REPLACE");
         var ignore = false;
+        string? conflictAction = null;
         if (!replace)
         {
             ExpectWord("INSERT");
@@ -1369,13 +1373,17 @@ internal sealed partial class Parser
                 {
                     // ABORT is the default: the statement stops at the first conflict and changes nothing.
                 }
-                else if (AcceptWord("FAIL") || AcceptWord("ROLLBACK"))
+                else if (AcceptWord("FAIL"))
                 {
-                    throw NotSupported("INSERT OR FAIL and INSERT OR ROLLBACK are not supported. Use ABORT, IGNORE or REPLACE.");
+                    conflictAction = "FAIL";
+                }
+                else if (AcceptWord("ROLLBACK"))
+                {
+                    conflictAction = "ROLLBACK";
                 }
                 else
                 {
-                    throw Error("Expected IGNORE, REPLACE or ABORT after INSERT OR.");
+                    throw Error("Expected IGNORE, REPLACE, ABORT, FAIL or ROLLBACK after INSERT OR.");
                 }
             }
         }
@@ -1404,14 +1412,14 @@ internal sealed partial class Parser
         if (AcceptWord("DEFAULT"))
         {
             ExpectWord("VALUES");
-            return new InsertStmt(table, columns, [[]], output ?? Returning(), ReplaceConflicts: replace);
+            return new InsertStmt(table, columns, [[]], output ?? Returning(), ReplaceConflicts: replace) { ConflictAction = conflictAction };
         }
 
         if (StartsQuery() || IsSymbol("(") && StartsQuery(1))
         {
             var query = Query();
             var queryUpsert = Upsert();
-            return new InsertStmt(table, columns, [], output ?? Returning(), query, queryUpsert, ignore, replace);
+            return new InsertStmt(table, columns, [], output ?? Returning(), query, queryUpsert, ignore, replace) { ConflictAction = conflictAction };
         }
 
         ExpectWord("VALUES");
@@ -1431,7 +1439,7 @@ internal sealed partial class Parser
         while (AcceptSymbol(","));
 
         var upsert = Upsert();
-        return new InsertStmt(table, columns, rows, output ?? Returning(), null, upsert, ignore, replace);
+        return new InsertStmt(table, columns, rows, output ?? Returning(), null, upsert, ignore, replace) { ConflictAction = conflictAction };
     }
 
     /// <summary>ON CONFLICT [(target)] DO NOTHING | DO UPDATE SET column = value, ... [WHERE condition]. Null when absent.</summary>
@@ -1911,6 +1919,14 @@ internal sealed partial class Parser
             Advance();
         }
 
+        // EXEC @variable = procedure stores the RETURN value in the variable.
+        string? returnTarget = null;
+        if (keyword && Peek().Kind == TokenKind.Parameter && IsSymbol("=", 1))
+        {
+            returnTarget = Advance().Text;
+            _index++;
+        }
+
         var name = Identifier();
         while (AcceptSymbol("."))
         {
@@ -1945,7 +1961,7 @@ internal sealed partial class Parser
             while (AcceptSymbol(","));
         }
 
-        return new ExecStmt(name, args, outputs);
+        return new ExecStmt(name, args, outputs) { ReturnTarget = returnTarget };
     }
 
     private (string? Name, Expr Value) Argument()
@@ -2320,10 +2336,36 @@ internal sealed partial class Parser
 
         // SQLite WITHOUT ROWID: the table needs a primary key, whose columns cannot be NULL. No column is the rowid alias,
         // so an INTEGER primary key does not generate a missing value.
-        var withoutRowId = _compatibility == RelationalInMemoryCompatibility.Sqlite && AcceptWord("WITHOUT");
+        // SQLite's table options, WITHOUT ROWID and STRICT, separated by commas.
+        var withoutRowId = false;
+        var strict = false;
+        if (_compatibility == RelationalInMemoryCompatibility.Sqlite)
+        {
+            while (true)
+            {
+                if (AcceptWord("WITHOUT"))
+                {
+                    ExpectWord("ROWID");
+                    withoutRowId = true;
+                }
+                else if (AcceptWord("STRICT"))
+                {
+                    strict = true;
+                }
+                else
+                {
+                    break;
+                }
+
+                if (!AcceptSymbol(","))
+                {
+                    break;
+                }
+            }
+        }
+
         if (withoutRowId)
         {
-            ExpectWord("ROWID");
             if (parts.PrimaryKey is null)
             {
                 throw new RelationalInMemoryException(RelationalInMemoryErrorCode.SyntaxError, $"PRIMARY KEY missing on table {parts.Name}");
@@ -2352,7 +2394,27 @@ internal sealed partial class Parser
         var versioning = SystemVersioningClause(parts);
         SkipTableOptions();
         SkipStorageOptions();
-        var definition = new TableDef(parts.Name, parts.Columns, parts.PrimaryKey, parts.ForeignKeys, parts.Checks, parts.Indexes)
+        IReadOnlyList<ColumnDef> columns = parts.Columns;
+        if (strict)
+        {
+            // A STRICT table gives every column one of SQLite's six types, and its values are checked against it on write.
+            foreach (var column in parts.Columns)
+            {
+                if (column.StoreType.Length == 0)
+                {
+                    throw Error($"missing datatype for {parts.Name}.{column.Name}");
+                }
+
+                if (!StrictColumnTypes.Contains(column.StoreType))
+                {
+                    throw Error($"unknown datatype for {parts.Name}.{column.Name}: \"{column.StoreType}\"");
+                }
+            }
+
+            columns = parts.Columns.Select(c => c with { Strict = true }).ToList();
+        }
+
+        var definition = new TableDef(parts.Name, columns, parts.PrimaryKey, parts.ForeignKeys, parts.Checks, parts.Indexes)
         {
             PrimaryKeyTiming = parts.PrimaryKeyTiming,
             Versioning = versioning,

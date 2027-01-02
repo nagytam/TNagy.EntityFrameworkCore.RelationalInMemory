@@ -32,6 +32,9 @@ internal sealed class Lexer
     private readonly RelationalInMemoryCompatibility _compatibility;
     private int _pos;
 
+    /// <summary>The largest SQLite parameter number used so far in this statement; a bare ? takes the next one.</summary>
+    private int _largestParameter;
+
     public Lexer(string sql, RelationalInMemoryCompatibility compatibility)
     {
         _sql = sql ?? throw new ArgumentNullException(nameof(sql));
@@ -138,6 +141,41 @@ internal sealed class Lexer
                 _pos = close;
                 return new Token(TokenKind.Parameter, number, number, start, _pos);
             }
+        }
+
+        // SQLite's placeholders. ? takes the number after the largest one used so far, ?NNN takes NNN, and $name is a
+        // named parameter. Each is bound the same way as @name and :name, or by position for an unnamed ADO.NET parameter.
+        if (c == '?' && _compatibility == RelationalInMemoryCompatibility.Sqlite)
+        {
+            var close = _pos + 1;
+            while (close < _sql.Length && char.IsAsciiDigit(_sql[close]))
+            {
+                close++;
+            }
+
+            var number = _largestParameter + 1;
+            if (close > _pos + 1 && !int.TryParse(_sql.AsSpan(_pos + 1, close - _pos - 1), NumberStyles.None, CultureInfo.InvariantCulture, out number))
+            {
+                throw Error("The parameter number is too large.", start);
+            }
+
+            _largestParameter = Math.Max(_largestParameter, number);
+            _pos = close;
+            var text = number.ToString(CultureInfo.InvariantCulture);
+            return new Token(TokenKind.Parameter, text, text, start, _pos);
+        }
+
+        if (c == '$' && _compatibility == RelationalInMemoryCompatibility.Sqlite && _pos + 1 < _sql.Length
+            && (char.IsLetter(_sql[_pos + 1]) || _sql[_pos + 1] == '_'))
+        {
+            _pos++;
+            while (_pos < _sql.Length && (char.IsLetterOrDigit(_sql[_pos]) || _sql[_pos] == '_'))
+            {
+                _pos++;
+            }
+
+            var name = _sql[(start + 1).._pos];
+            return new Token(TokenKind.Parameter, name, name, start, _pos);
         }
 
         // In the MySQL family a double quote starts a string (ANSI_QUOTES is off); elsewhere it quotes an identifier.

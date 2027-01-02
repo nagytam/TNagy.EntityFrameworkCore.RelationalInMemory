@@ -27,6 +27,123 @@ public class SqliteCompatibilityTests : SqlFeatureTestBase
         return context;
     }
 
+    private static List<object?[]> ReadWithParameters(DbContext context, string sql, params (string Name, object Value)[] parameters)
+    {
+        using var command = context.Database.GetDbConnection().CreateCommand();
+        command.CommandText = sql;
+        foreach (var (name, value) in parameters)
+        {
+            var parameter = command.CreateParameter();
+            parameter.ParameterName = name;
+            parameter.Value = value;
+            command.Parameters.Add(parameter);
+        }
+
+        return ReadAll(command);
+    }
+
+    [TestMethod]
+    public void Placeholder_QuestionMark_BindsUnnamedParametersInOrder()
+    {
+        using var context = Open();
+        var connection = context.Database.GetDbConnection();
+        using var command = connection.CreateCommand();
+        command.CommandText = "SELECT b FROM t WHERE a = ? AND id = ?";
+        command.Parameters.Add(command.CreateParameter());
+        command.Parameters.Add(command.CreateParameter());
+        command.Parameters[0].Value = 20L;
+        command.Parameters[1].Value = 2L;
+        AssertRows(ReadAll(command), "y");
+    }
+
+    [TestMethod]
+    public void Placeholder_QuestionMarkWithNumber_BindsThatNumber()
+    {
+        // ?2 is the second value however often it is used; a bare ? after ?2 takes number 3.
+        using var context = Open();
+        AssertRows(
+            ReadWithParameters(context, "SELECT ?2, ?1, ?2 + ? FROM t WHERE id = 1", ("1", 5L), ("2", 7L), ("3", 100L)),
+            "7|5|107");
+    }
+
+    [TestMethod]
+    public void Placeholder_DollarName_BindsTheNamedParameter()
+    {
+        using var context = Open();
+        AssertRows(ReadWithParameters(context, "SELECT b FROM t WHERE id = $key", ("@key", 2L)), "y");
+    }
+
+    [TestMethod]
+    public void Placeholder_QuestionMarkInsideAString_IsText()
+    {
+        using var context = Open();
+        AssertRows(Read(context, "SELECT 'a?b', '$x'"), "a?b|$x");
+    }
+
+    [TestMethod]
+    public void Strict_ConvertsValuesThatLoseNothing_ToTheDeclaredType()
+    {
+        using var context = Open();
+        Exec(context, "CREATE TABLE s (id INTEGER PRIMARY KEY, n INT, r REAL, t TEXT, b BLOB, a ANY) STRICT");
+        Exec(context, "INSERT INTO s (id, n, r, t, b, a) VALUES (1, '5', 2, 7, x'01', 'any')");
+        Exec(context, "INSERT INTO s (id, n, r, t, b, a) VALUES (2, 3.0, '2.5', 'x', x'02', 9)");
+        AssertRows(Read(context, "SELECT n, typeof(n), r, typeof(r), t, typeof(t) FROM s WHERE id = 1"), "5|integer|2|real|7|text");
+        AssertRows(Read(context, "SELECT typeof(a), a FROM s WHERE id = 1"), "text|any");
+        AssertRows(Read(context, "SELECT n, r, typeof(a) FROM s WHERE id = 2"), "3|2.5|integer");
+    }
+
+    [TestMethod]
+    public void Strict_RejectsAValueThatDoesNotFitTheType()
+    {
+        using var context = Open();
+        Exec(context, "CREATE TABLE s (id INTEGER PRIMARY KEY, n INT, b BLOB) STRICT");
+        Assert.AreEqual(RelationalInMemoryErrorCode.InvalidValue, ExpectEngineError(context, "INSERT INTO s (id, n) VALUES (1, 'abc')").Code);
+        Assert.AreEqual(RelationalInMemoryErrorCode.InvalidValue, ExpectEngineError(context, "INSERT INTO s (id, n) VALUES (2, 2.5)").Code);
+        Assert.AreEqual(RelationalInMemoryErrorCode.InvalidValue, ExpectEngineError(context, "INSERT INTO s (id, b) VALUES (3, 'text')").Code);
+        Exec(context, "INSERT INTO s (id, n) VALUES (4, 1)");
+        Assert.AreEqual(RelationalInMemoryErrorCode.InvalidValue, ExpectEngineError(context, "UPDATE s SET n = 'x' WHERE id = 4").Code);
+        AssertRows(Read(context, "SELECT n FROM s WHERE id = 4"), "1");
+    }
+
+    [TestMethod]
+    public void Strict_TableDeclaresOnlySqliteTypes()
+    {
+        using var context = Open();
+        Assert.AreEqual(RelationalInMemoryErrorCode.SyntaxError, ExpectEngineError(context, "CREATE TABLE s (v VARCHAR(20)) STRICT").Code);
+        Assert.AreEqual(RelationalInMemoryErrorCode.SyntaxError, ExpectEngineError(context, "CREATE TABLE s (v) STRICT").Code);
+    }
+
+    [TestMethod]
+    public void Strict_CanBeCombinedWithWithoutRowId()
+    {
+        using var context = Open();
+        Exec(context, "CREATE TABLE s (k TEXT PRIMARY KEY, v INT) WITHOUT ROWID, STRICT");
+        Exec(context, "INSERT INTO s (k, v) VALUES ('a', '4')");
+        AssertRows(Read(context, "SELECT v FROM s"), "4");
+        Exec(context, "CREATE TABLE s2 (k TEXT PRIMARY KEY, v INT) STRICT, WITHOUT ROWID");
+        AssertRows(Read(context, "SELECT count(*) FROM s2"), "0");
+    }
+
+    [TestMethod]
+    public void PragmaTableFunction_TableInfo_ReturnsTheColumnsAsARowSource()
+    {
+        using var context = Open();
+        AssertRows(Read(context, "SELECT name, pk FROM pragma_table_info('t') WHERE pk > 0"), "id|1");
+        AssertRows(Read(context, "SELECT count(*) FROM pragma_table_info('t')"), "3");
+        AssertRows(Read(context, "SELECT p.name FROM pragma_table_info('t') AS p ORDER BY p.cid DESC"), "b", "a", "id");
+    }
+
+    [TestMethod]
+    public void PragmaTableFunction_IndexList_MatchesThePragmaStatement()
+    {
+        using var context = Open();
+        Exec(context, "CREATE INDEX t_a ON t (a)");
+        var statement = Read(context, "PRAGMA index_list(t)");
+        var function = Read(context, "SELECT seq, name, \"unique\", origin, partial FROM pragma_index_list('t')");
+        Assert.AreEqual(statement.Count, function.Count);
+        AssertRows(function, statement.Select(Render).ToArray());
+    }
+
     [TestMethod]
     public void RecursiveCte_LimitInsideTheRecursion_StopsTheRecursion()
     {
@@ -107,11 +224,39 @@ public class SqliteCompatibilityTests : SqlFeatureTestBase
     }
 
     [TestMethod]
-    public void InsertOrFail_AndRollback_AreRefusedNotRunAsAbort()
+    public void InsertOrFail_KeepsTheRowsBeforeTheViolation_AndStillFails()
     {
         using var context = Open();
-        Assert.AreEqual(RelationalInMemoryErrorCode.NotSupported, ExpectEngineError(context, "INSERT OR FAIL INTO t (id, a) VALUES (7, 9)").Code);
-        Assert.AreEqual(RelationalInMemoryErrorCode.NotSupported, ExpectEngineError(context, "INSERT OR ROLLBACK INTO t (id, a) VALUES (7, 9)").Code);
+        Exec(context, "CREATE TABLE f (id INTEGER PRIMARY KEY, v TEXT)");
+        Exec(context, "INSERT INTO f (id, v) VALUES (1, 'one')");
+        var abort = ExpectEngineError(context, "INSERT INTO f (id, v) VALUES (1, 'dup')").Code;
+        var error = ExpectEngineError(context, "INSERT OR FAIL INTO f (id, v) VALUES (2, 'two'), (1, 'dup'), (3, 'three')");
+        Assert.AreEqual(abort, error.Code);
+        AssertRows(Read(context, "SELECT id FROM f ORDER BY id"), "1", "2");
+    }
+
+    [TestMethod]
+    public void InsertOrRollback_InsideATransaction_UndoesTheWholeTransaction()
+    {
+        using var context = Open();
+        Exec(context, "CREATE TABLE f (id INTEGER PRIMARY KEY, v TEXT)");
+        Exec(context, "INSERT INTO f (id, v) VALUES (1, 'one')");
+        Exec(context, "BEGIN");
+        Exec(context, "INSERT INTO f (id, v) VALUES (5, 'five')");
+        var abort = ExpectEngineError(context, "INSERT INTO f (id, v) VALUES (1, 'dup')").Code;
+        Assert.AreEqual(abort, ExpectEngineError(context, "INSERT OR ROLLBACK INTO f (id, v) VALUES (1, 'dup')").Code);
+        AssertRows(Read(context, "SELECT id FROM f ORDER BY id"), "1");
+    }
+
+    [TestMethod]
+    public void InsertOrRollback_OutsideATransaction_ActsAsAbort()
+    {
+        using var context = Open();
+        Exec(context, "CREATE TABLE f (id INTEGER PRIMARY KEY, v TEXT)");
+        Exec(context, "INSERT INTO f (id, v) VALUES (1, 'one')");
+        var abort = ExpectEngineError(context, "INSERT INTO f (id, v) VALUES (1, 'dup')").Code;
+        Assert.AreEqual(abort, ExpectEngineError(context, "INSERT OR ROLLBACK INTO f (id, v) VALUES (7, 'seven'), (1, 'dup')").Code);
+        AssertRows(Read(context, "SELECT id FROM f ORDER BY id"), "1");
     }
 
     [TestMethod]
@@ -142,11 +287,27 @@ public class SqliteCompatibilityTests : SqlFeatureTestBase
     }
 
     [TestMethod]
-    public void UpdateOrFailAndRollback_AreRefused()
+    public void UpdateOrFail_KeepsTheRowsBeforeTheViolation_AndStillFails()
     {
         using var context = Open();
-        Assert.AreEqual(RelationalInMemoryErrorCode.NotSupported, ExpectEngineError(context, "UPDATE OR FAIL t SET a = 1").Code);
-        Assert.AreEqual(RelationalInMemoryErrorCode.NotSupported, ExpectEngineError(context, "UPDATE OR ROLLBACK t SET a = 1").Code);
+        Exec(context, "CREATE TABLE u (id INTEGER PRIMARY KEY, v INTEGER UNIQUE)");
+        Exec(context, "INSERT INTO u (id, v) VALUES (1, 10), (2, 20), (3, 30)");
+        var abort = ExpectEngineError(context, "UPDATE u SET v = 5").Code;
+        Assert.AreEqual(abort, ExpectEngineError(context, "UPDATE OR FAIL u SET v = 5").Code);
+        AssertRows(Read(context, "SELECT id, v FROM u ORDER BY id"), "1|5", "2|20", "3|30");
+    }
+
+    [TestMethod]
+    public void UpdateOrRollback_InsideATransaction_UndoesTheWholeTransaction()
+    {
+        using var context = Open();
+        Exec(context, "CREATE TABLE u (id INTEGER PRIMARY KEY, v INTEGER UNIQUE)");
+        Exec(context, "INSERT INTO u (id, v) VALUES (1, 10), (2, 20), (3, 30)");
+        Exec(context, "BEGIN");
+        Exec(context, "INSERT INTO u (id, v) VALUES (4, 40)");
+        var abort = ExpectEngineError(context, "UPDATE u SET v = 5").Code;
+        Assert.AreEqual(abort, ExpectEngineError(context, "UPDATE OR ROLLBACK u SET v = 5").Code);
+        AssertRows(Read(context, "SELECT id FROM u ORDER BY id"), "1", "2", "3");
     }
 
     [TestMethod]

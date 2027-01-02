@@ -666,12 +666,29 @@ internal sealed partial class InMemorySession : IDisposable
                 DeferForeignKeys = !transaction.ImmediateForeignKeys,
                 SessionCursors = Dialect.IsSqlServerFamily(_compatibility),
             };
-            var result = executor.Run(statement);
+            QueryResult result;
+            try
+            {
+                result = executor.Run(statement);
+            }
+            catch (RelationalInMemoryException error) when (IsRollbackConflict(statement, error))
+            {
+                // OR ROLLBACK ends the transaction with the violation, so every change of the transaction is undone.
+                Rollback();
+                throw;
+            }
+
             _returned = executor.RanReturn;
             RecordChanges(statement, result);
             KeepTemps(working, transaction.Working!);
             transaction.Working = working;
             _database.ActiveWorking = working;
+            // OR FAIL keeps the rows it wrote before the violation, and then fails with it.
+            if (executor.PartialFailure is { } partial)
+            {
+                throw partial;
+            }
+
             return result;
         }
 
@@ -694,6 +711,11 @@ internal sealed partial class InMemorySession : IDisposable
             // Outside a transaction every statement commits by itself.
             EndTempsAtCommit();
             _database.Publish(baseCatalog, working);
+            if (executor.PartialFailure is { } partial)
+            {
+                throw partial;
+            }
+
             return result;
         }
         finally
@@ -701,6 +723,10 @@ internal sealed partial class InMemorySession : IDisposable
             _database.WriterLock.Release();
         }
     }
+
+    private static bool IsRollbackConflict(Statement statement, RelationalInMemoryException error) =>
+        statement is InsertStmt { ConflictAction: "ROLLBACK" } or UpdateStmt { ConflictAction: "ROLLBACK" }
+        && Executor.IsConstraintViolation(error.Code);
 
     /// <summary>The rows a write changed, for SQLite's changes() and total_changes().</summary>
     private void RecordChanges(Statement statement, QueryResult result)
