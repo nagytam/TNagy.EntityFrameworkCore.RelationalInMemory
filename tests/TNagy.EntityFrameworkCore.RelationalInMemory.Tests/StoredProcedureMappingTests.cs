@@ -187,7 +187,6 @@ public sealed class StoredProcedureMappingTests : RelationalInMemoryTestBase
 
         var first = ScalarOf(context, "DECLARE @r INT; EXEC @r = update_thing 1, 'uno'; SELECT @r");
         var second = ScalarOf(context, "DECLARE @r INT; EXEC @r = update_thing 7, 'x'; SELECT @r");
-        System.IO.File.WriteAllText("/tmp/claude-1000/s/718797902117/scratchpad/ret.txt", $"first={first} ({first?.GetType().Name}) second={second} ({second?.GetType().Name})");
         Assert.AreEqual(1L, Convert.ToInt64(first));
         Assert.AreEqual(0L, Convert.ToInt64(second));
     }
